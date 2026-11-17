@@ -47,33 +47,119 @@ services:
       - postgres
       - servicebus
 
-  worker:
+  worker-user-register:
     build:
       context: ./worker
       dockerfile: Dockerfile
-    container_name: finance-tracker-worker
-    env_file:
-      - .env
+    container_name: finance-tracker-worker-user-register
+    command: ["python", "-m", "app.jobs.user_register"]
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
       SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
       ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
       REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
+      FEATURE_USER_REGISTER_ENABLED: ${FEATURE_USER_REGISTER_ENABLED:-true}
     depends_on:
-      - postgres
-      - servicebus
+      postgres:
+        condition: service_healthy
+      servicebus:
+        condition: service_started
 
-  frontend:
+  worker-user-login:
     build:
-      context: ./frontend
+      context: ./worker
       dockerfile: Dockerfile
-    container_name: finance-tracker-frontend
+    container_name: finance-tracker-worker-user-login
+    command: ["python", "-m", "app.jobs.user_login"]
     environment:
-      API_BASE_URL: ${API_BASE_URL:-http://localhost:8000}
-    ports:
-      - "4200:4200"
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
+      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
+      FEATURE_USER_LOGIN_ENABLED: ${FEATURE_USER_LOGIN_ENABLED:-true}
     depends_on:
-      - backend
+      postgres:
+        condition: service_healthy
+      servicebus:
+        condition: service_started
+
+  worker-budget-save:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    container_name: finance-tracker-worker-budget-save
+    command: ["python", "-m", "app.jobs.budget_save"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
+      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
+      FEATURE_BUDGET_SAVE_ENABLED: ${FEATURE_BUDGET_SAVE_ENABLED:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      servicebus:
+        condition: service_started
+
+  worker-bill-add:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    container_name: finance-tracker-worker-bill-add
+    command: ["python", "-m", "app.jobs.bill_add"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
+      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
+      FEATURE_BILL_ADD_ENABLED: ${FEATURE_BILL_ADD_ENABLED:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      servicebus:
+        condition: service_started
+
+  worker-credit-card-payment:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    container_name: finance-tracker-worker-credit-card-payment
+    command: ["python", "-m", "app.jobs.credit_card_payment"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
+      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
+      FEATURE_CREDIT_CARD_PAYMENT_ENABLED: ${FEATURE_CREDIT_CARD_PAYMENT_ENABLED:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      servicebus:
+        condition: service_started
+
+  worker-savings-add:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    container_name: finance-tracker-worker-savings-add
+    command: ["python", "-m", "app.jobs.savings_add"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
+      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
+      FEATURE_SAVINGS_ADD_ENABLED: ${FEATURE_SAVINGS_ADD_ENABLED:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      servicebus:
+        condition: service_started
 
 volumes:
   postgres_data:

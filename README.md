@@ -136,15 +136,32 @@ The current Terraform file is intentionally minimal and uses these names as the 
 - `finance-replies` — Azure Service Bus Queue
 - `kv-finance-tracker-dev` — Azure Key Vault
 
-### Azure Container App mapping
+### Azure Container App and Job mapping
 
-In Azure, each integration should be deployed as its own Azure Container App, with its own entrypoint file:
+For a portfolio project on a free Azure account, the lowest-cost pattern is to keep the API and frontend as Azure Container Apps and run each integration as its own Azure Container App Job instead of a single always-on worker.
 
 - `finance-tracker-backend` → Azure Container App for the API → entrypoint: `backend/app/main.py`
-- `finance-tracker-worker` → Azure Container App for message processing → entrypoint: `worker/app/main.py`
 - `finance-tracker-frontend` → Azure Container App for the UI → entrypoint: `frontend/src/main.ts`
+- `finance-tracker-job-user-register` → Container App Job for `user.register`
+- `finance-tracker-job-bill-add` → Container App Job for `bill.add`
+- `finance-tracker-job-budget-save` → Container App Job for `budget.save`
+- `finance-tracker-job-credit-card-payment` → Container App Job for `creditcard.payment`
+- `finance-tracker-job-savings-add` → Container App Job for `savings.add`
 
-This matches the local Docker Compose split and keeps each service independently deployable and scalable.
+This is cheaper than a single always-on worker because jobs can be scaled to zero and disabled individually with feature flags. It also matches the requirement that each integration get its own job entry.
+
+### Feature flags for Azure jobs
+
+Feature flags should be configured as environment variables or App Settings and checked before a job is triggered or before a route publishes to the topic.
+
+- `FEATURE_JOB_EXECUTION_ENABLED=true`
+- `FEATURE_USER_REGISTER_ENABLED=true`
+- `FEATURE_BILL_ADD_ENABLED=true`
+- `FEATURE_BUDGET_SAVE_ENABLED=true`
+- `FEATURE_CREDIT_CARD_PAYMENT_ENABLED=true`
+- `FEATURE_SAVINGS_ADD_ENABLED=true`
+
+When a flag is `false`, the job should skip processing, return a friendly disabled message, or avoid publishing work for that integration. This gives a simple way to turn jobs off during portfolio demos or when staying under the Azure credit budget.
 
 ### Recommended additional Azure resources
 
@@ -163,6 +180,12 @@ These are the environment keys you will eventually map into `.env` or Azure App 
 - `SERVICEBUS_CONNECTION_STRING`
 - `ACTION_TOPIC=finance-actions`
 - `REPLY_QUEUE=finance-replies`
+- `FEATURE_JOB_EXECUTION_ENABLED=true`
+- `FEATURE_USER_REGISTER_ENABLED=true`
+- `FEATURE_BILL_ADD_ENABLED=true`
+- `FEATURE_BUDGET_SAVE_ENABLED=true`
+- `FEATURE_CREDIT_CARD_PAYMENT_ENABLED=true`
+- `FEATURE_SAVINGS_ADD_ENABLED=true`
 - `DATADOG_API_KEY`
 - `DATADOG_SITE`
 - `AZURE_KEY_VAULT_URL`

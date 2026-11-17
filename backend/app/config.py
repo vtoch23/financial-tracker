@@ -17,6 +17,14 @@ class Settings(BaseSettings):
     action_topic: str = "finance-actions"
     reply_queue: str = "finance-replies"
 
+    feature_job_execution_enabled: bool = True
+    feature_user_register_enabled: bool = True
+    feature_user_login_enabled: bool = True
+    feature_budget_save_enabled: bool = True
+    feature_bill_add_enabled: bool = True
+    feature_credit_card_payment_enabled: bool = True
+    feature_savings_add_enabled: bool = True
+
     datadog_api_key: str = "replace-me"
     datadog_site: str = "datadoghq.com"
 
