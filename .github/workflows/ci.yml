@@ -28,9 +28,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
 
-      - name: Run pylint
-        run: |
-          PYTHONPATH=backend pylint --disable=all --enable=E,F backend/app backend/tests --output-format=text
+      - name: Run make lint
+        run: make lint
 
   backend-type-check:
     name: "backend type-check"
@@ -52,9 +51,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
 
-      - name: Run pyright
-        run: |
-          PYTHONPATH=backend pyright backend
+      - name: Run make check-pyright
+        run: make check-pyright
 
   backend-tests:
     name: "backend tests"
@@ -80,8 +78,8 @@ jobs:
         run: |
           PYTHONPATH=backend pytest backend/tests -q
 
-  frontend-tests:
-    name: "frontend tests"
+  frontend-build:
+    name: "frontend build"
     needs: [backend-lint]
     runs-on: ubuntu-latest
 
@@ -100,6 +98,5 @@ jobs:
         run: |
           npm ci --prefix frontend --no-audit --no-fund
 
-      - name: Run frontend smoke tests
-        run: |
-          npm run test:ci --prefix frontend
+      - name: Run browserless frontend build check
+        run: make check-frontend

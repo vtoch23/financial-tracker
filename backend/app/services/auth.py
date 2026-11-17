@@ -20,7 +20,11 @@ _PASSWORD_HASHER = PasswordHasher()
 
 def _create_token(user_id: int, email: str, *, token_type: str) -> str:
     now = datetime.now(timezone.utc)
-    ttl_minutes = settings.jwt_refresh_token_ttl_minutes if token_type == "refresh" else settings.jwt_access_token_ttl_minutes
+    ttl_minutes = (
+        settings.jwt_refresh_token_ttl_minutes
+        if token_type == "refresh"
+        else settings.jwt_access_token_ttl_minutes
+    )
     payload = {
         "sub": str(user_id),
         "email": email,
