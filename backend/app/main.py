@@ -1,14 +1,20 @@
 from contextlib import asynccontextmanager
 
 import structlog
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
 
 from app.config import settings
 from app.core.errors import AppError, ValidationError
 from app.core.logging import configure_logging
-from app.services.auth import authenticate_user, register_user
+from app.services.auth import (
+    AuthenticatedUser,
+    authenticate_user,
+    get_current_user_from_token,
+    refresh_tokens,
+    register_user,
+)
 from app.services.publisher import publish_action
 from app.services.summary import get_dashboard_summary
 
@@ -36,6 +42,22 @@ class LoginPayload(BaseModel):
     password: str = Field(..., min_length=8)
 
 
+class RefreshPayload(BaseModel):
+    refresh_token: str
+
+
+def _require_user_from_request(request: Request) -> AuthenticatedUser:
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail={"message": "Missing or invalid bearer token", "details": {}})
+
+    token = header.split(" ", 1)[1].strip()
+    user = get_current_user_from_token(token)
+    if user is None:
+        raise HTTPException(status_code=401, detail={"message": "Invalid or expired token", "details": {}})
+    return user
+
+
 @app.get("/health")
 async def healthcheck() -> dict:
     return {"status": "ok", "service": settings.app_name}
@@ -50,7 +72,11 @@ async def dashboard_summary() -> dict:
 async def register(payload: RegisterPayload) -> dict:
     try:
         result = register_user(payload.email, payload.password)
-        return {"user": result["user"], "token": result["token"]}
+        return {
+            "user": result["user"],
+            "access_token": result["access_token"],
+            "refresh_token": result["refresh_token"],
+        }
     except ValueError as exc:
         raise ValidationError(str(exc), details={"email": payload.email}) from exc
 
@@ -60,14 +86,32 @@ async def login(payload: LoginPayload) -> dict:
     result = authenticate_user(payload.email, payload.password)
     if result is None:
         raise HTTPException(status_code=401, detail={"message": "Invalid email or password", "details": {}})
-    return {"user": result["user"], "token": result["token"]}
+    return {
+        "user": result["user"],
+        "access_token": result["access_token"],
+        "refresh_token": result["refresh_token"],
+    }
+
+
+@app.post("/api/auth/refresh")
+async def refresh(payload: RefreshPayload) -> dict:
+    try:
+        tokens = refresh_tokens(payload.refresh_token)
+        return {
+            "access_token": tokens["access_token"],
+            "refresh_token": tokens["refresh_token"],
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail={"message": str(exc), "details": {}}) from exc
 
 
 @app.post("/api/actions/{action_name}")
-async def publish_action_route(action_name: str, payload: dict) -> dict:
+async def publish_action_route(action_name: str, payload: dict, request: Request) -> dict:
     try:
-        result = await publish_action(action_name, payload, user_id="placeholder-user")
-        return {"status": "accepted", "result": result}
+        user = _require_user_from_request(request)
+        user_id = user["id"]
+        result = await publish_action(action_name, payload, user_id=str(user_id))
+        return {"status": "accepted", "user_id": user_id, "result": result}
     except AppError as exc:
         raise HTTPException(status_code=exc.status_code, detail={"message": exc.message, "details": exc.details}) from exc
 

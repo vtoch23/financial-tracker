@@ -1,38 +1,41 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
-import os
 from datetime import datetime, timedelta, timezone
 
 import jwt
+from argon2 import PasswordHasher
+from typing_extensions import TypedDict
 
 from app.config import settings
 
+
+class AuthenticatedUser(TypedDict):
+    id: int
+    email: str
+
+
 _USERS: dict[str, dict[str, str | int]] = {}
+_PASSWORD_HASHER = PasswordHasher()
 
 
-def _hash_password(password: str) -> str:
-    salt = os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
-    return f"{salt.hex()}:{digest.hex()}"
-
-
-def _verify_password(password: str, stored_hash: str) -> bool:
-    salt_hex, expected_hex = stored_hash.split(":", 1)
-    salt = bytes.fromhex(salt_hex)
-    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
-    return hmac.compare_digest(derived.hex(), expected_hex)
-
-
-def _create_token(user_id: int, email: str) -> str:
+def _create_token(user_id: int, email: str, *, token_type: str) -> str:
+    now = datetime.now(timezone.utc)
+    ttl_minutes = settings.jwt_refresh_token_ttl_minutes if token_type == "refresh" else settings.jwt_access_token_ttl_minutes
     payload = {
         "sub": str(user_id),
         "email": email,
-        "exp": datetime.now(timezone.utc) + timedelta(hours=24),
-        "iat": datetime.now(timezone.utc),
+        "type": token_type,
+        "exp": now + timedelta(minutes=ttl_minutes),
+        "iat": now,
     }
-    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+def _decode_token(token: str) -> dict | None:
+    try:
+        return jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+        return None
 
 
 def register_user(email: str, password: str) -> dict[str, object]:
@@ -44,10 +47,16 @@ def register_user(email: str, password: str) -> dict[str, object]:
     user = {
         "id": user_id,
         "email": normalized_email,
-        "password_hash": _hash_password(password),
+        "password_hash": _PASSWORD_HASHER.hash(password),
     }
     _USERS[normalized_email] = user
-    return {"user": {"id": user_id, "email": normalized_email}, "token": _create_token(user_id, normalized_email)}
+    access_token = _create_token(user_id, normalized_email, token_type="access")
+    refresh_token = _create_token(user_id, normalized_email, token_type="refresh")
+    return {
+        "user": {"id": user_id, "email": normalized_email},
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+    }
 
 
 def authenticate_user(email: str, password: str) -> dict[str, object] | None:
@@ -56,7 +65,37 @@ def authenticate_user(email: str, password: str) -> dict[str, object] | None:
     if user is None:
         return None
 
-    if not _verify_password(password, str(user["password_hash"])):
+    try:
+        if not _PASSWORD_HASHER.verify(str(user["password_hash"]), password):
+            return None
+    except Exception:
         return None
 
-    return {"user": {"id": user["id"], "email": normalized_email}, "token": _create_token(int(user["id"]), normalized_email)}
+    access_token = _create_token(int(user["id"]), normalized_email, token_type="access")
+    refresh_token = _create_token(int(user["id"]), normalized_email, token_type="refresh")
+    return {
+        "user": {"id": user["id"], "email": normalized_email},
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+    }
+
+
+def refresh_tokens(refresh_token: str) -> dict[str, str]:
+    payload = _decode_token(refresh_token)
+    if payload is None or payload.get("type") != "refresh":
+        raise ValueError("Invalid refresh token")
+
+    user_id = int(payload["sub"])
+    email = str(payload["email"])
+    return {
+        "access_token": _create_token(user_id, email, token_type="access"),
+        "refresh_token": _create_token(user_id, email, token_type="refresh"),
+    }
+
+
+def get_current_user_from_token(token: str) -> AuthenticatedUser | None:
+    payload = _decode_token(token)
+    if payload is None or payload.get("type") != "access":
+        return None
+
+    return {"id": int(payload["sub"]), "email": str(payload["email"])}
