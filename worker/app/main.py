@@ -1,7 +1,7 @@
 import structlog
 from fastapi import FastAPI
 
-from worker.app.config import settings
+from app.config import settings
 
 logger = structlog.get_logger()
 app = FastAPI(title="Finance Tracker Worker", version="0.1.0")

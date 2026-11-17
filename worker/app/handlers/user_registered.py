@@ -1,4 +1,4 @@
-from worker.app.handlers.base import ActionContext, BaseHandler
+from app.handlers.base import ActionContext, BaseHandler
 
 
 class UserRegisteredHandler(BaseHandler):
