@@ -70,7 +70,15 @@ curl http://localhost:8000/api/dashboard/summary
 
 Frontend:
 
-Open http://localhost:4200 in a browser and confirm the dashboard loads.
+Run the production build and check the output:
+
+```bash
+cd frontend
+npm run build
+npm run serve
+```
+
+Then open http://localhost:4200 in a browser and confirm the dashboard loads.
 
 ## Run commands in this repo
 
@@ -84,7 +92,7 @@ make install
 make backend        # start the FastAPI API
 make frontend       # start the Angular app
 make test-backend   # run backend pytest suite
-make test-frontend  # run frontend tests in headless mode
+make test-frontend  # run the browserless Angular build check
 make test           # run both backend and frontend checks
 make docker-up
 make docker-down

@@ -1,17 +1,17 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
-import { DashboardComponent } from './dashboard.component';
+import { CompactDashboardComponent } from './compact-dashboard.component';
 
-describe('DashboardComponent', () => {
-  let component: DashboardComponent;
-  let fixture: ComponentFixture<DashboardComponent>;
+describe('CompactDashboardComponent', () => {
+  let fixture: ComponentFixture<CompactDashboardComponent>;
+  let component: CompactDashboardComponent;
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
-      imports: [DashboardComponent],
+      imports: [CompactDashboardComponent],
     }).compileComponents();
 
-    fixture = TestBed.createComponent(DashboardComponent);
+    fixture = TestBed.createComponent(CompactDashboardComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();
   });
@@ -20,11 +20,11 @@ describe('DashboardComponent', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should render the dashboard heading and quick actions', () => {
+  it('should render the compact monthly workspace and income controls', () => {
     const heading = fixture.nativeElement.querySelector('h1');
-    const actionButtons = fixture.nativeElement.querySelectorAll('button');
+    const incomeHeading = fixture.nativeElement.querySelector('#income-heading');
 
-    expect(heading.textContent).toContain('Monthly dashboard');
-    expect(actionButtons.length).toBeGreaterThan(0);
+    expect(heading.textContent).toContain('My finances');
+    expect(incomeHeading.textContent).toContain('Income');
   });
 });

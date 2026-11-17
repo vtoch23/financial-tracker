@@ -15,7 +15,11 @@ ACTION_DEFINITIONS = (
     ActionDefinition("user.logged_in", "user-login", "feature_user_login_enabled"),
     ActionDefinition("budget.save", "budget-save", "feature_budget_save_enabled"),
     ActionDefinition("bill.add", "bill-add", "feature_bill_add_enabled"),
-    ActionDefinition("creditcard.payment", "credit-card-payment", "feature_credit_card_payment_enabled"),
+    ActionDefinition(
+        "creditcard.payment",
+        "credit-card-payment",
+        "feature_credit_card_payment_enabled",
+    ),
     ActionDefinition("savings.add", "savings-add", "feature_savings_add_enabled"),
 )
 

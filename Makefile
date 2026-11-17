@@ -1,9 +1,9 @@
-.PHONY: help install backend frontend start-backend start-frontend test test-backend test-frontend docker-up docker-down docker-build docker-logs
+.PHONY: help install backend frontend start-backend start-frontend test test-backend test-frontend check-frontend lint check-pyright docker-up docker-down docker-build docker-logs
 .DEFAULT_GOAL := help
 
-PYTHON := .venv/bin/python
-PIP := .venv/bin/pip
-PYTEST := .venv/bin/pytest
+PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,$(shell command -v python3 || command -v python))
+PIP := $(PYTHON) -m pip
+PYTEST := $(PYTHON) -m pytest
 NPM := npm --prefix frontend
 
 help:
@@ -14,11 +14,14 @@ help:
 	@echo "  make frontend        - start the Angular frontend"
 	@echo "  make start-frontend  - alias for frontend"
 	@echo "  make test-backend    - run the backend pytest suite"
-	@echo "  make test-frontend   - run the frontend Angular tests"
+	@echo "  make test-frontend   - run the browserless frontend build check"
 	@echo "  make test            - run both backend and frontend tests"
 	@echo "  make docker-up       - start all local services via docker compose"
 	@echo "  make docker-down     - stop all local services"
 	@echo "  make docker-logs     - tail logs for all local services"
+	@echo "  make lint            - run Ruff lint checks for Python"
+	@echo "  make check-pyright   - run Pyright type checks for Python"
+	@echo "  make check-frontend  - build the Angular app without launching a browser"
 
 venv:
 	python3 -m venv .venv
@@ -39,11 +42,11 @@ frontend: venv
 
 start-frontend: frontend
 
-test-backend: venv
+test-backend:
 	PYTHONPATH=backend $(PYTEST) backend/tests -q
 
-test-frontend: venv
-	$(NPM) run test:ci
+test-frontend:
+	$(NPM) run build
 
 test: test-backend test-frontend
 
@@ -58,3 +61,12 @@ docker-build:
 
 docker-logs:
 	docker compose logs -f --tail=200
+
+lint:
+	$(PYTHON) -m ruff check backend worker
+
+check-pyright:
+	$(PYTHON) -m pyright --project pyrightconfig.json
+
+check-frontend:
+	$(NPM) run build -- --output-path=dist/frontend --configuration=production

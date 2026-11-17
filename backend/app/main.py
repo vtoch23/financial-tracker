@@ -50,12 +50,18 @@ class RefreshPayload(BaseModel):
 def _require_user_from_request(request: Request) -> AuthenticatedUser:
     header = request.headers.get("Authorization", "")
     if not header.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail={"message": "Missing or invalid bearer token", "details": {}})
+        raise HTTPException(
+            status_code=401,
+            detail={"message": "Missing or invalid bearer token", "details": {}},
+        )
 
     token = header.split(" ", 1)[1].strip()
     user = get_current_user_from_token(token)
     if user is None:
-        raise HTTPException(status_code=401, detail={"message": "Invalid or expired token", "details": {}})
+        raise HTTPException(
+            status_code=401,
+            detail={"message": "Invalid or expired token", "details": {}},
+        )
     return user
 
 
@@ -86,7 +92,10 @@ async def register(payload: RegisterPayload) -> dict:
 async def login(payload: LoginPayload) -> dict:
     result = authenticate_user(payload.email, payload.password)
     if result is None:
-        raise HTTPException(status_code=401, detail={"message": "Invalid email or password", "details": {}})
+        raise HTTPException(
+            status_code=401,
+            detail={"message": "Invalid email or password", "details": {}},
+        )
     return {
         "user": result["user"],
         "access_token": result["access_token"],
@@ -129,9 +138,15 @@ async def publish_action_route(action_name: str, payload: dict, request: Request
         result = await publish_action(action_name, payload, user_id=str(user_id))
         return {"status": "accepted", "user_id": user_id, "result": result}
     except AppError as exc:
-        raise HTTPException(status_code=exc.status_code, detail={"message": exc.message, "details": exc.details}) from exc
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"message": exc.message, "details": exc.details},
+        ) from exc
 
 
 @app.exception_handler(AppError)
 async def app_error_handler(_, exc: AppError):
-    return JSONResponse(status_code=exc.status_code, content={"message": exc.message, "details": exc.details})
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"message": exc.message, "details": exc.details},
+    )

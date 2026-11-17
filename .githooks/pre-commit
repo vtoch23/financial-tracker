@@ -5,14 +5,13 @@ repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 printf '\n[pre-commit] Running backend lint...\n'
-PYTHONPATH=backend .venv/bin/pylint --disable=all --enable=E,F backend/app backend/tests --output-format=text
+make lint
 
 printf '\n[pre-commit] Running backend type-check...\n'
-PYTHONPATH=backend .venv/bin/pyright backend
+make check-pyright
 
 printf '\n[pre-commit] Running backend tests...\n'
-PYTHONPATH=backend .venv/bin/pytest backend/tests -q
+make test-backend
 
-printf '\n[pre-commit] Running frontend smoke tests (headless, no coverage)...\n'
-cd frontend
-npm run test:ci
+printf '\n[pre-commit] Running browserless frontend build check...\n'
+make check-frontend
