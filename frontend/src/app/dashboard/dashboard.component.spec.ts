@@ -20,11 +20,13 @@ describe('DashboardComponent', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should render the dashboard heading and quick actions', () => {
+  it('should render the monthly workspace and income controls', () => {
     const heading = fixture.nativeElement.querySelector('h1');
-    const actionButtons = fixture.nativeElement.querySelectorAll('button');
+    const incomeHeading = fixture.nativeElement.querySelector('#income-heading');
+    const addButtons = fixture.nativeElement.querySelectorAll('button');
 
-    expect(heading.textContent).toContain('Monthly dashboard');
-    expect(actionButtons.length).toBeGreaterThan(0);
+    expect(heading.textContent).toContain('My budget');
+    expect(incomeHeading.textContent).toContain('Income');
+    expect(addButtons.length).toBeGreaterThan(0);
   });
 });
