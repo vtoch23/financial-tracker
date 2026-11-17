@@ -3,10 +3,12 @@ from contextlib import asynccontextmanager
 import structlog
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, EmailStr, Field
 
 from app.config import settings
-from app.core.errors import AppError
+from app.core.errors import AppError, ValidationError
 from app.core.logging import configure_logging
+from app.services.auth import authenticate_user, register_user
 from app.services.publisher import publish_action
 from app.services.summary import get_dashboard_summary
 
@@ -24,6 +26,16 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Finance Tracker API", version="0.1.0", lifespan=lifespan)
 
 
+class RegisterPayload(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=8)
+
+
+class LoginPayload(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=8)
+
+
 @app.get("/health")
 async def healthcheck() -> dict:
     return {"status": "ok", "service": settings.app_name}
@@ -32,6 +44,23 @@ async def healthcheck() -> dict:
 @app.get("/api/dashboard/summary")
 async def dashboard_summary() -> dict:
     return get_dashboard_summary()
+
+
+@app.post("/api/auth/register", status_code=201)
+async def register(payload: RegisterPayload) -> dict:
+    try:
+        result = register_user(payload.email, payload.password)
+        return {"user": result["user"], "token": result["token"]}
+    except ValueError as exc:
+        raise ValidationError(str(exc), details={"email": payload.email}) from exc
+
+
+@app.post("/api/auth/login")
+async def login(payload: LoginPayload) -> dict:
+    result = authenticate_user(payload.email, payload.password)
+    if result is None:
+        raise HTTPException(status_code=401, detail={"message": "Invalid email or password", "details": {}})
+    return {"user": result["user"], "token": result["token"]}
 
 
 @app.post("/api/actions/{action_name}")

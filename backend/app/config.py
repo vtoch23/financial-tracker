@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     debug: bool = False
 
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/finance_tracker"
-    jwt_secret: str = "replace-with-secure-secret"
+    jwt_secret: str = "replace-with-secure-secret-32-chars-minimum"
     servicebus_connection_string: str = (
         "Endpoint=sb://localhost/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me"
     )
