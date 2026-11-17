@@ -26,8 +26,18 @@ def test_dashboard_summary_endpoint() -> None:
 
 
 def test_action_publish_endpoint() -> None:
+    register_response = client.post(
+        "/api/auth/register",
+        json={"email": "api-action@example.com", "password": "StrongPass123!"},
+    )
+    access_token = register_response.json()["access_token"]
+
     payload = {"amount": 125.5, "category": "housing"}
-    response = client.post("/api/actions/add_expense", json=payload)
+    response = client.post(
+        "/api/actions/add_expense",
+        headers={"Authorization": f"Bearer {access_token}"},
+        json=payload,
+    )
 
     assert response.status_code == 200
     body = response.json()

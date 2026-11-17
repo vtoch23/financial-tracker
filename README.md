@@ -81,15 +81,17 @@ This repo includes a Makefile for the common local commands.
 ```bash
 make help
 make install
-make backend
-make frontend
+make backend        # start the FastAPI API
+make frontend       # start the Angular app
+make test-backend   # run backend pytest suite
+make test-frontend  # run frontend tests in headless mode
+make test           # run both backend and frontend checks
 make docker-up
 make docker-down
 make docker-logs
-make test-backend
-make test-frontend
-make test
 ```
+
+> Important: use `make backend` to start the API and `make test-backend` to run tests. Do not pass `backend` as an argument to `make test` or `make test-backend`.
 
 ### Local Docker Compose flow
 
@@ -118,6 +120,7 @@ This starts the same service split used for Azure Container Apps:
 source .venv/bin/activate
 PYTHONPATH=backend .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 PYTHONPATH=backend .venv/bin/pytest backend/tests -q
+cd frontend && npm run test:ci
 cd frontend && npm run start -- --host 0.0.0.0 --port 4200
 ```
 

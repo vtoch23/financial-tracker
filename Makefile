@@ -13,12 +13,12 @@ help:
 	@echo "  make start-backend   - alias for backend"
 	@echo "  make frontend        - start the Angular frontend"
 	@echo "  make start-frontend  - alias for frontend"
-	@echo "  make docker-up       - start all local services via docker compose"
-	@echo "  make docker-down     - stop all local services"
-	@echo "  make docker-logs     - tail logs for all local services"
 	@echo "  make test-backend    - run the backend pytest suite"
 	@echo "  make test-frontend   - run the frontend Angular tests"
 	@echo "  make test            - run both backend and frontend tests"
+	@echo "  make docker-up       - start all local services via docker compose"
+	@echo "  make docker-down     - stop all local services"
+	@echo "  make docker-logs     - tail logs for all local services"
 
 venv:
 	python3 -m venv .venv
@@ -43,7 +43,7 @@ test-backend: venv
 	PYTHONPATH=backend $(PYTEST) backend/tests -q
 
 test-frontend: venv
-	$(NPM) run test -- --watch=false --browsers=ChromeHeadlessNoSandbox
+	$(NPM) run test:ci
 
 test: test-backend test-frontend
 
