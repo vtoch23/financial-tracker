@@ -1,9 +1,9 @@
 .PHONY: help install backend frontend start-backend start-frontend test test-backend test-frontend check-frontend lint check-pyright docker-up docker-down docker-build docker-logs
 .DEFAULT_GOAL := help
 
-PYTHON := .venv/bin/python
-PIP := .venv/bin/pip
-PYTEST := .venv/bin/pytest
+PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,$(shell command -v python3 || command -v python))
+PIP := $(PYTHON) -m pip
+PYTEST := $(PYTHON) -m pytest
 NPM := npm --prefix frontend
 
 help:
@@ -42,7 +42,7 @@ frontend: venv
 
 start-frontend: frontend
 
-test-backend: venv
+test-backend:
 	PYTHONPATH=backend $(PYTEST) backend/tests -q
 
 test-frontend:
