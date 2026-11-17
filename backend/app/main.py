@@ -8,6 +8,7 @@ from pydantic import BaseModel, EmailStr, Field
 from app.config import settings
 from app.core.errors import AppError, ValidationError
 from app.core.logging import configure_logging
+from app.services.action_catalog import get_action_definition, is_action_enabled
 from app.services.auth import (
     AuthenticatedUser,
     authenticate_user,
@@ -110,6 +111,21 @@ async def publish_action_route(action_name: str, payload: dict, request: Request
     try:
         user = _require_user_from_request(request)
         user_id = user["id"]
+
+        try:
+            get_action_definition(action_name)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"message": "Unknown action", "details": {"action": action_name}},
+            ) from exc
+
+        if not is_action_enabled(action_name, settings):
+            raise HTTPException(
+                status_code=403,
+                detail={"message": "Action is disabled", "details": {"action": action_name}},
+            )
+
         result = await publish_action(action_name, payload, user_id=str(user_id))
         return {"status": "accepted", "user_id": user_id, "result": result}
     except AppError as exc:

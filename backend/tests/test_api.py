@@ -34,7 +34,7 @@ def test_action_publish_endpoint() -> None:
 
     payload = {"amount": 125.5, "category": "housing"}
     response = client.post(
-        "/api/actions/add_expense",
+        "/api/actions/bill.add",
         headers={"Authorization": f"Bearer {access_token}"},
         json=payload,
     )
@@ -42,5 +42,5 @@ def test_action_publish_endpoint() -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "accepted"
-    assert body["result"]["action"] == "add_expense"
+    assert body["result"]["action"] == "bill.add"
     assert body["result"]["payload"] == payload
