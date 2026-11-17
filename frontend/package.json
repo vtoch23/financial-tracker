@@ -6,7 +6,8 @@
     "start": "ng serve --host 0.0.0.0 --port 4200",
     "build": "ng build",
     "watch": "ng build --watch --configuration development",
-    "test": "ng test --watch=false"
+    "test": "ng test --watch=false",
+    "test:ci": "ng test --watch=false --browsers=ChromeHeadlessNoSandbox --progress=false --code-coverage=false"
   },
   "dependencies": {
     "@angular/animations": "^17.3.12",
