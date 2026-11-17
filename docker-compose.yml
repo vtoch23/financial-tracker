@@ -1,0 +1,79 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: finance-tracker-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-finance_tracker}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d finance_tracker"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  servicebus:
+    image: mcr.microsoft.com/azure-messaging/servicebus-emulator:latest
+    container_name: finance-tracker-servicebus
+    environment:
+      ACCEPT_EULA: "Y"
+      SQL_SERVER_CONNECTION_STRING: "Server=tcp:localhost,1433;Initial Catalog=ServiceBusEmulator;User ID=sa;Password=YourStrong!Passw0rd;TrustServerCertificate=True;"
+    ports:
+      - "5671:5671"
+      - "5672:5672"
+    depends_on:
+      - postgres
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: finance-tracker-backend
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
+      JWT_SECRET: ${JWT_SECRET:-replace-with-secure-secret}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
+      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - servicebus
+
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    container_name: finance-tracker-worker
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
+      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+    depends_on:
+      - postgres
+      - servicebus
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: finance-tracker-frontend
+    environment:
+      API_BASE_URL: ${API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "4200:4200"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
