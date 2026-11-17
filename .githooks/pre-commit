@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+printf '\n[pre-commit] Running backend lint...\n'
+PYTHONPATH=backend .venv/bin/pylint --disable=all --enable=E,F backend/app backend/tests --output-format=text
+
+printf '\n[pre-commit] Running backend type-check...\n'
+PYTHONPATH=backend .venv/bin/pyright backend
+
+printf '\n[pre-commit] Running backend tests...\n'
+PYTHONPATH=backend .venv/bin/pytest backend/tests -q
+
+printf '\n[pre-commit] Running frontend tests (headless)...\n'
+cd frontend
+npm run test
