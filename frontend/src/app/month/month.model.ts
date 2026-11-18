@@ -1,0 +1,100 @@
+export type AccountKind = 'current' | 'savings' | 'credit_card' | 'cash';
+export type EntryKind = 'income' | 'expense';
+
+export interface Account {
+  id: string;
+  name: string;
+  kind: AccountKind;
+  /** When set, this account is topped up by a transfer from that account, sized to its own expenses. */
+  fundedBy: string | null;
+}
+
+/** An income or expense line. Amounts are pounds in the UI and converted to pence at the edge. */
+export interface Entry {
+  kind: EntryKind;
+  key: string; // stable slug, survives renames ('rent', or 'c_<id>' for custom fields)
+  label: string;
+  amount: number;
+  accountId: string;
+  isCustom: boolean;
+}
+
+/**
+ * A pot that carries forward: savings, tax saved, or the credit card. Only the carried-in base is
+ * stored; this month's movement comes from the linked expense line (see LINKED_EXPENSES).
+ */
+export interface Balance {
+  key: 'savings' | 'tax_saved' | 'credit_card';
+  label: string;
+  base: number; // carried in from the previous month (editable)
+}
+
+export interface MonthState {
+  month: string; // YYYY-MM
+  revision: number;
+  accounts: Account[];
+  entries: Entry[];
+  balances: Balance[];
+}
+
+export const ACCOUNT_KINDS: { value: AccountKind; label: string }[] = [
+  { value: 'current', label: 'Current' },
+  { value: 'savings', label: 'Savings' },
+  { value: 'credit_card', label: 'Credit card' },
+  { value: 'cash', label: 'Cash' },
+];
+
+export function newId(): string {
+  return crypto.randomUUID();
+}
+
+export function customKey(): string {
+  return 'c_' + newId().replace(/-/g, '').slice(0, 12);
+}
+
+const DEFAULT_EXPENSES: [string, string][] = [
+  ['transport', 'Transport'],
+  ['rent', 'Rent'],
+  ['gym', 'Gym'],
+  ['groceries', 'Groceries'],
+  ['netflix', 'Netflix'],
+  ['tax', 'Tax'], // adds to "Tax saved"
+  ['savings', 'Savings'], // adds to "Savings"
+  ['credit_card', 'Credit card'], // payment, reduces "Credit card remaining"
+];
+
+/** A brand new month: everything zero, names editable, no demo data. */
+export function createEmptyMonth(month: string): MonthState {
+  const main: Account = { id: newId(), name: 'Main account', kind: 'current', fundedBy: null };
+  return {
+    month,
+    revision: 0,
+    accounts: [main],
+    entries: [
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false },
+      ...DEFAULT_EXPENSES.map(
+        ([key, label]): Entry => ({ kind: 'expense', key, label, amount: 0, accountId: main.id, isCustom: false }),
+      ),
+    ],
+    balances: [
+      { key: 'savings', label: 'Savings', base: 0 },
+      { key: 'tax_saved', label: 'Tax saved', base: 0 },
+      { key: 'credit_card', label: 'Credit card remaining', base: 0 },
+    ],
+  };
+}
+
+export function cloneMonth(state: MonthState): MonthState {
+  return structuredClone(state);
+}
+
+export function shiftMonth(key: string, by: number): string {
+  const [year, month] = key.split('-').map(Number);
+  const d = new Date(year, month - 1 + by, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function monthLabel(key: string): string {
+  const [year, month] = key.split('-').map(Number);
+  return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' }).format(new Date(year, month - 1, 1));
+}
