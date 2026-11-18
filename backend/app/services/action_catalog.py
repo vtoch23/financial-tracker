@@ -6,21 +6,17 @@ from app.config import Settings
 @dataclass(frozen=True)
 class ActionDefinition:
     name: str
+    kind: str  # "command" (requested by the UI) or "event" (something that happened)
     subscription: str
     feature_setting: str
 
 
 ACTION_DEFINITIONS = (
-    ActionDefinition("user.registered", "user-register", "feature_user_register_enabled"),
-    ActionDefinition("user.logged_in", "user-login", "feature_user_login_enabled"),
-    ActionDefinition("budget.save", "budget-save", "feature_budget_save_enabled"),
-    ActionDefinition("bill.add", "bill-add", "feature_bill_add_enabled"),
+    ActionDefinition("month.save", "command", "month-save", "feature_month_save_enabled"),
     ActionDefinition(
-        "creditcard.payment",
-        "credit-card-payment",
-        "feature_credit_card_payment_enabled",
+        "user.registered", "event", "user-register", "feature_user_registered_enabled"
     ),
-    ActionDefinition("savings.add", "savings-add", "feature_savings_add_enabled"),
+    ActionDefinition("user.logged_in", "event", "user-login", "feature_user_logged_in_enabled"),
 )
 
 

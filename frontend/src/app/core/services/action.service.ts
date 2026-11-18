@@ -1,13 +1,171 @@
-import { Injectable } from '@angular/core';
+import { Injectable, signal } from '@angular/core';
 
+import { environment } from '../../../environments/environment';
+import { MonthSavePayload } from '../../month/month-payload';
+import { LINKED_EXPENSES } from '../../month/month-calc';
+import { Account, AccountKind, Balance, Entry, MonthState, createEmptyMonth, newId } from '../../month/month.model';
+
+export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
+
+export interface CommandResult {
+  commandId: string;
+  status: CommandStatus;
+  error?: string | null;
+}
+
+interface ServerMonth {
+  month: string;
+  status: 'draft' | 'saved';
+  revision: number;
+  accounts: { id: string; name: string; kind: AccountKind; fundedByAccountId: string | null }[];
+  entries: { kind: 'income' | 'expense'; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean }[];
+  balances: { key: Balance['key']; label: string; basePence: number; deltaPence: number }[];
+  fields: { kind: 'income' | 'expense'; key: string; label: string; accountId: string | null }[];
+}
+
+const TOKEN_KEY = 'ft.accessToken';
+const EMAIL_KEY = 'ft.email';
+
+/** Talks to the FastAPI gateway. The browser never sees Azure credentials, only a JWT. */
 @Injectable({ providedIn: 'root' })
 export class ActionService {
-  async sendAction(action: string, payload: Record<string, unknown>) {
-    return {
-      action,
-      payload,
-      status: 'accepted',
-      correlationId: 'placeholder-correlation-id',
-    };
+  readonly email = signal<string | null>(this.read(EMAIL_KEY));
+
+  get signedIn(): boolean {
+    return this.read(TOKEN_KEY) !== null;
   }
+
+  async register(email: string, password: string): Promise<void> {
+    await this.authenticate('/api/auth/register', email, password);
+  }
+
+  async login(email: string, password: string): Promise<void> {
+    await this.authenticate('/api/auth/login', email, password);
+  }
+
+  signOut(): void {
+    this.write(TOKEN_KEY, null);
+    this.write(EMAIL_KEY, null);
+    this.email.set(null);
+  }
+
+  /** Command: the gateway answers 202 immediately; a job persists it; we poll the status table. */
+  async saveMonth(payload: MonthSavePayload, idempotencyKey: string = crypto.randomUUID()): Promise<CommandResult> {
+    const accepted = await this.request<{ commandId: string; status: CommandStatus }>(
+      'POST',
+      `/api/months/${payload.month.slice(0, 7)}/save`,
+      payload,
+      { 'Idempotency-Key': idempotencyKey },
+    );
+    return this.waitForCommand(accepted.commandId);
+  }
+
+  async loadMonths(): Promise<MonthState[]> {
+    const list = await this.request<{ month: string }[]>('GET', '/api/months');
+    const months = await Promise.all(list.map((m) => this.request<ServerMonth>('GET', `/api/months/${m.month}`)));
+    return months.map(toMonthState);
+  }
+
+  private async waitForCommand(commandId: string): Promise<CommandResult> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const result = await this.request<CommandResult>('GET', `/api/commands/${commandId}`);
+      if (result.status !== 'pending') return result;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    return { commandId, status: 'pending' };
+  }
+
+  private async authenticate(path: string, email: string, password: string): Promise<void> {
+    const body = await this.request<{ access_token: string; user: { email: string } }>(
+      'POST',
+      path,
+      { email, password },
+      {},
+      false,
+    );
+    this.write(TOKEN_KEY, body.access_token);
+    this.write(EMAIL_KEY, body.user.email);
+    this.email.set(body.user.email);
+  }
+
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+    auth = true,
+  ): Promise<T> {
+    const token = this.read(TOKEN_KEY);
+    const response = await fetch(environment.apiBaseUrl + path, {
+      method,
+      headers: {
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(auth && token ? { Authorization: `Bearer ${token}` } : {}),
+        ...headers,
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (response.status === 401 && auth) this.signOut();
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      const message = detail?.message ?? detail?.detail?.message ?? `Request failed (${response.status})`;
+      throw new Error(typeof message === 'string' ? message : 'Request failed');
+    }
+    return response.json() as Promise<T>;
+  }
+
+  // localStorage can throw (private windows, blocked storage): degrade to "not signed in".
+  private read(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  private write(key: string, value: string | null): void {
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function toMonthState(server: ServerMonth): MonthState {
+  const accounts: Account[] = server.accounts.map(({ id, name, kind, fundedByAccountId }) => ({ id, name, kind, fundedBy: fundedByAccountId }));
+  const fallbackAccount = accounts[0]?.id ?? newId();
+
+  // A carried-forward draft has balances but no entries yet: rebuild its lines from field definitions.
+  const entries: Entry[] = server.entries.length
+    ? server.entries.map((e) => ({ ...e, amount: e.amountPence / 100 }))
+    : server.fields.map((f) => ({
+        kind: f.kind,
+        key: f.key,
+        label: f.label,
+        amount: 0,
+        accountId: f.accountId ?? fallbackAccount,
+        isCustom: f.key.startsWith('c_'),
+      }));
+
+  const template = createEmptyMonth(server.month);
+
+  // Months saved before Tax/Savings/Credit card became default lines: recreate them from the
+  // stored balance movement so no figure is lost.
+  const labels: Record<string, string> = { savings: 'Savings', tax: 'Tax', credit_card: 'Credit card' };
+  for (const [expenseKey, balanceKey] of Object.entries(LINKED_EXPENSES)) {
+    if (entries.some((e) => e.kind === 'expense' && e.key === expenseKey)) continue;
+    // Only recreate a line when old data carried an amount; otherwise the user removed it on purpose.
+    const legacy = server.entries.length ? (server.balances.find((b) => b.key === balanceKey)?.deltaPence ?? 0) : 0;
+    if (legacy === 0) continue;
+    entries.push({ kind: 'expense', key: expenseKey, label: labels[expenseKey], amount: legacy / 100, accountId: fallbackAccount, isCustom: false });
+  }
+
+  const balances: Balance[] = template.balances.map((b) => {
+    const found = server.balances.find((s) => s.key === b.key);
+    return found ? { key: b.key, label: found.label, base: found.basePence / 100 } : { ...b };
+  });
+
+  return { month: server.month, revision: server.revision, accounts: accounts.length ? accounts : template.accounts, entries, balances };
 }

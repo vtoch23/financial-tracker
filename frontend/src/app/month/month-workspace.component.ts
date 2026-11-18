@@ -1,0 +1,486 @@
+import { CurrencyPipe } from '@angular/common';
+import { Component, HostListener, effect, inject, untracked } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+
+import { ActionService } from '../core/services/action.service';
+import { LINKED_EXPENSES, accountTotals, calculateMonth, toSignedPence } from './month-calc';
+import { buildMonthPayload } from './month-payload';
+import {
+  ACCOUNT_KINDS,
+  Account,
+  Balance,
+  Entry,
+  EntryKind,
+  MonthState,
+  cloneMonth,
+  createEmptyMonth,
+  customKey,
+  monthLabel,
+  newId,
+  shiftMonth,
+} from './month.model';
+
+type SaveState = 'idle' | 'saving' | 'done' | 'error';
+
+function todayKey(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+@Component({
+  selector: 'app-month-workspace',
+  standalone: true,
+  imports: [FormsModule, CurrencyPipe],
+  template: `
+    <main class="mx-auto max-w-[1380px] px-4 py-4 sm:px-6 lg:px-8">
+      <header class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p class="text-[10px] font-bold uppercase tracking-[0.2em] text-indigo-600">Monthly budget</p>
+          <h1 class="text-2xl font-black tracking-tight text-slate-950">My finances</h1>
+        </div>
+
+        <div class="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoBack" (click)="previousMonth()" aria-label="Previous month">←</button>
+          <div class="min-w-[138px] text-center">
+            <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Viewing</p>
+            <p class="text-sm font-black text-slate-800">{{ label }}</p>
+          </div>
+          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoForward" (click)="nextMonth()" aria-label="Next month">→</button>
+        </div>
+      </header>
+
+      <div class="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
+        <div class="space-y-4">
+          <!-- Accounts: what goes in and what comes out of each -->
+          <section aria-labelledby="accounts-heading">
+            <div class="mb-2 flex items-center justify-between">
+              <h2 id="accounts-heading" class="text-sm font-black text-slate-900">Accounts</h2>
+              <button type="button" class="flex h-8 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addAccount()">
+                <span class="text-base leading-none">+</span> Account
+              </button>
+            </div>
+
+            <div class="grid gap-3 md:grid-cols-2">
+              @for (account of state.accounts; track account.id) {
+                <article class="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm" [attr.aria-label]="account.name + ' account'">
+                  <div class="mb-2 flex items-center gap-2">
+                    <input class="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1 text-sm font-black text-slate-900 outline-none hover:border-slate-200 focus:border-indigo-400" [(ngModel)]="account.name" (ngModelChange)="markChanged()" [attr.aria-label]="'Account name'" />
+                    <select class="h-7 rounded-lg border border-slate-200 bg-white px-1 text-[11px] font-semibold text-slate-600" [(ngModel)]="account.kind" (ngModelChange)="markChanged()" aria-label="Account type">
+                      @for (k of kinds; track k.value) { <option [ngValue]="k.value">{{ k.label }}</option> }
+                    </select>
+                    @if (state.accounts.length > 1) {
+                      <button type="button" class="h-7 w-7 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeAccount(account.id)" [attr.aria-label]="'Remove ' + account.name">×</button>
+                    }
+                  </div>
+
+                  @if (state.accounts.length > 1) {
+                    <label class="mb-2 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Funded from
+                      <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600 disabled:opacity-50" [ngModel]="account.fundedBy" (ngModelChange)="setFunding(account, $event)" [disabled]="fundsOthers(account.id)" [attr.title]="fundsOthers(account.id) ? 'This account funds another one' : null" aria-label="Funded from">
+                        <option [ngValue]="null">Its own income</option>
+                        @for (o of fundingOptions(account); track o.id) { <option [ngValue]="o.id">{{ o.name }}</option> }
+                      </select>
+                    </label>
+                  }
+
+                  @for (group of groups; track group.kind) {
+                    <div class="mb-2">
+                      <div class="mb-1 flex items-center justify-between">
+                        <p class="text-[10px] font-bold uppercase tracking-wider" [class]="group.kind === 'income' ? 'text-emerald-700' : 'text-slate-400'">{{ group.title }}</p>
+                        <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addEntry(account.id, group.kind)">+ {{ group.add }}</button>
+                      </div>
+                      <div class="space-y-1.5">
+                        @if (group.kind === 'income' && account.fundedBy) {
+                          <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" [attr.title]="'Covers the expenses below, moved from ' + accountName(account.fundedBy)">
+                            <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Move to here</span>
+                            <span class="text-base font-black text-indigo-900" data-testid="transfer-in">{{ pounds(accountTotals(account.id).transferInPence) | currency:'GBP':'symbol':'1.0-2' }}</span>
+                          </div>
+                        }
+                        @if (group.kind === 'expense') {
+                          @for (funded of fundedAccounts(account.id); track funded.id) {
+                            <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5">
+                              <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Move to {{ funded.name }}</span>
+                              <span class="text-base font-black text-indigo-900" data-testid="transfer-out">{{ pounds(accountTotals(funded.id).transferInPence) | currency:'GBP':'symbol':'1.0-2' }}</span>
+                            </div>
+                          }
+                        }
+                        @for (entry of entriesFor(account.id, group.kind); track entry.key) {
+                          <div class="flex h-10 items-center gap-2 rounded-xl border px-2.5 focus-within:ring-2 focus-within:ring-indigo-100" [class]="entry.isCustom ? 'border-dashed border-indigo-300 bg-indigo-50/30' : 'border-slate-200'">
+                            @if (entry.isCustom) {
+                              <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" [attr.aria-label]="'Custom field name'" />
+                            } @else {
+                              <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-slate-500">{{ entry.label }}</span>
+                            }
+                            <span class="text-sm font-bold text-slate-400">£</span>
+                            <input class="w-20 border-0 bg-transparent text-right text-base font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
+                            @if (entry.isCustom || entry.kind === 'expense') {
+                              <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label">×</button>
+                            }
+                          </div>
+                        } @empty {
+                          @if (!hasTransferRow(account, group.kind)) {
+                            <p class="px-1 text-[11px] text-slate-400">Nothing yet</p>
+                          }
+                        }
+                      </div>
+                    </div>
+                  }
+
+                  <dl class="mt-2 grid grid-cols-3 gap-2 border-t border-slate-100 pt-2 text-center">
+                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700">{{ pounds(inOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">Out</dt><dd class="text-sm font-black text-slate-900">{{ pounds(outOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">Net</dt><dd class="text-sm font-black" [class]="accountTotals(account.id).netPence < 0 ? 'text-rose-600' : 'text-slate-900'">{{ pounds(accountTotals(account.id).netPence) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+                  </dl>
+                </article>
+              }
+            </div>
+          </section>
+        </div>
+
+        <aside class="lg:sticky lg:top-4">
+          <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="Month totals">
+            <div class="border-b border-slate-200 px-4 py-3"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Month totals</p></div>
+            <dl class="divide-y divide-slate-100 px-4">
+              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-lg font-black text-slate-950">{{ pounds(totals.incomePence) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-lg font-black text-slate-950">{{ pounds(totals.outgoingPence) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+
+              @for (b of state.balances; track b.key) {
+                <div class="py-3">
+                  <div class="flex items-center justify-between">
+                    <dt class="text-xs font-semibold text-slate-500">{{ totalLabel(b) }}</dt>
+                    <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b)">Edit amount</button>
+                  </div>
+                  <dd class="mt-1 text-right text-lg font-black" [class]="b.key === 'credit_card' ? 'text-indigo-700' : b.key === 'tax_saved' ? 'text-amber-700' : 'text-emerald-700'">
+                    @if (editing !== b.key) {
+                      {{ pounds(finalOf(b)) | currency:'GBP':'symbol':'1.0-2' }}
+                    } @else {
+                      <span class="mr-1 text-sm">£</span>
+                      <input class="w-24 border-b border-slate-300 bg-transparent text-right text-lg font-black outline-none" type="number" step="0.01" [(ngModel)]="draft" (keyup.enter)="saveEdit(b)" (keyup.escape)="cancelEdit()" [attr.aria-label]="'New ' + totalLabel(b)" />
+                      <button type="button" class="ml-2 rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white" (click)="saveEdit(b)">Save</button>
+                      <button type="button" class="ml-1 h-6 w-6 rounded-md text-sm text-slate-400 hover:bg-slate-100" (click)="cancelEdit()" aria-label="Cancel edit">×</button>
+                    }
+                  </dd>
+                </div>
+              }
+            </dl>
+
+            <div class="bg-slate-950 px-4 py-4 text-white" aria-label="Pocket money remaining">
+              <p class="text-[10px] font-bold uppercase tracking-[0.18em] text-slate-400">Pocket money remaining</p>
+              <p class="mt-1 text-3xl font-black tracking-tight" [class.text-rose-300]="totals.remainingPence < 0">{{ pounds(totals.remainingPence) | currency:'GBP':'symbol':'1.0-2' }}</p>
+              <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10"><div class="h-full rounded-full bg-indigo-400" [style.width.%]="remainingPercentage"></div></div>
+            </div>
+          </section>
+        </aside>
+      </div>
+
+      @if (dirty || status || blockedMessage || saveMessage) {
+      <footer class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
+        <div aria-live="polite">
+          @if (status) { <p class="text-xs font-bold text-slate-700">{{ status }}</p> }
+          @if (blockedMessage) { <p class="text-[11px] text-amber-700">{{ blockedMessage }}</p> }
+          @if (saveMessage) { <p class="text-[11px]" [class]="saveState === 'error' ? 'text-rose-600' : 'text-slate-500'">{{ saveMessage }}</p> }
+        </div>
+        <div class="flex items-center gap-2">
+          @if (dirty) {
+            <button type="button" class="rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100" (click)="discardChanges()">Discard</button>
+            <button type="button" class="rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50" [disabled]="saveState === 'saving'" (click)="saveMonth()">Save month</button>
+          }
+        </div>
+      </footer>
+      }
+    </main>
+  `,
+})
+export class MonthWorkspaceComponent {
+  private readonly api = inject(ActionService);
+
+  protected readonly kinds = ACCOUNT_KINDS;
+  protected readonly groups: { kind: EntryKind; title: string; add: string }[] = [
+    { kind: 'income', title: 'Money in', add: 'Income' },
+    { kind: 'expense', title: 'Money out', add: 'Expense' },
+  ];
+
+  private currentKey = todayKey();
+  private readonly snapshots = new Map<string, MonthState>();
+  private readonly savedMonths = new Set<string>();
+
+  protected state: MonthState = createEmptyMonth(this.currentKey);
+  protected dirty = false;
+  protected saveState: SaveState = 'idle';
+  protected saveMessage = '';
+  protected blockedMessage = '';
+  protected editing: Balance['key'] | null = null;
+  protected draft = 0;
+
+  constructor() {
+    // Load saved months whenever the signed-in user changes (also on first render).
+    effect(() => {
+      const email = this.api.email();
+      untracked(() => void this.syncFromServer(email !== null));
+    });
+  }
+
+  // ---- derived -------------------------------------------------------------------------------
+  protected get totals() {
+    return calculateMonth(this.state);
+  }
+
+  protected get label(): string {
+    return monthLabel(this.currentKey);
+  }
+
+  protected get remainingPercentage(): number {
+    const { incomePence, remainingPence } = this.totals;
+    return incomePence > 0 ? Math.max(0, Math.min(100, (remainingPence / incomePence) * 100)) : 0;
+  }
+
+  protected get status(): string {
+    if (this.dirty) return 'This month has unsaved changes';
+    return this.savedMonths.has(this.currentKey) ? 'This month is saved' : '';
+  }
+
+  protected get canGoBack(): boolean {
+    return this.savedMonths.has(shiftMonth(this.currentKey, -1));
+  }
+
+  protected get canGoForward(): boolean {
+    return this.snapshots.has(shiftMonth(this.currentKey, 1));
+  }
+
+  protected pounds(pence: number): number {
+    return pence / 100;
+  }
+
+  protected inOf(id: string): number {
+    const t = this.accountTotals(id);
+    return t.incomePence + t.transferInPence;
+  }
+
+  protected outOf(id: string): number {
+    const t = this.accountTotals(id);
+    return t.outgoingPence + t.transferOutPence;
+  }
+
+  protected accountName(id: string): string {
+    return this.state.accounts.find((a) => a.id === id)?.name ?? '';
+  }
+
+  protected fundedAccounts(id: string): Account[] {
+    return this.state.accounts.filter((a) => a.fundedBy === id);
+  }
+
+  protected fundsOthers(id: string): boolean {
+    return this.fundedAccounts(id).length > 0;
+  }
+
+  /** Only accounts that are not themselves funded can fund another (no chains). */
+  protected fundingOptions(account: Account): Account[] {
+    return this.state.accounts.filter((a) => a.id !== account.id && !a.fundedBy);
+  }
+
+  protected hasTransferRow(account: Account, kind: EntryKind): boolean {
+    return kind === 'income' ? !!account.fundedBy : this.fundsOthers(account.id);
+  }
+
+  protected setFunding(account: Account, sourceId: string | null): void {
+    account.fundedBy = sourceId;
+    this.markChanged();
+  }
+
+  protected finalOf(b: Balance): number {
+    return this.totals.balancesFinalPence[b.key] ?? 0;
+  }
+
+  protected accountTotals(id: string) {
+    return accountTotals(this.totals, id);
+  }
+
+  protected entriesFor(accountId: string, kind: EntryKind): Entry[] {
+    return this.state.entries.filter((e) => e.accountId === accountId && e.kind === kind);
+  }
+
+  protected totalLabel(b: Balance): string {
+    return b.key === 'credit_card' ? 'Credit card remaining' : b.key === 'tax_saved' ? 'Tax saved total' : 'Savings total';
+  }
+
+  // ---- editing -------------------------------------------------------------------------------
+  protected markChanged(): void {
+    this.dirty = true;
+    this.saveState = 'idle';
+    this.saveMessage = '';
+    this.blockedMessage = '';
+  }
+
+  protected addAccount(): void {
+    let n = this.state.accounts.length + 1;
+    while (this.state.accounts.some((a) => a.name.toLowerCase() === `account ${n}`)) n++;
+    this.state.accounts.push({ id: newId(), name: `Account ${n}`, kind: 'current', fundedBy: null });
+    this.markChanged();
+  }
+
+  protected removeAccount(id: string): void {
+    if (this.state.accounts.length < 2) return;
+    const remaining = this.state.accounts.filter((a) => a.id !== id);
+    const fallback = remaining[0].id;
+    // Custom lines die with their account; built-in lines move to the first account.
+    this.state.entries = this.state.entries.filter((e) => !(e.accountId === id && e.isCustom));
+    for (const e of this.state.entries) if (e.accountId === id) e.accountId = fallback;
+    for (const a of remaining) if (a.fundedBy === id) a.fundedBy = null;
+    this.state.accounts = remaining;
+    this.markChanged();
+  }
+
+  protected addEntry(accountId: string, kind: EntryKind): void {
+    this.state.entries.push({
+      kind,
+      key: customKey(),
+      label: kind === 'income' ? 'Extra income' : 'Custom expense',
+      amount: 0,
+      accountId,
+      isCustom: true,
+    });
+    this.markChanged();
+  }
+
+  protected removeEntry(key: string, kind: EntryKind): void {
+    this.state.entries = this.state.entries.filter((e) => !(e.key === key && e.kind === kind));
+    this.markChanged();
+  }
+
+  protected beginEdit(b: Balance): void {
+    this.draft = this.finalOf(b) / 100;
+    this.editing = b.key;
+  }
+
+  /** The edited figure is the new displayed total; the carried-in base is adjusted to match. */
+  protected saveEdit(b: Balance): void {
+    const sign = b.key === 'credit_card' ? -1 : 1;
+    const delta = this.totals.balancesDeltaPence[b.key] ?? 0;
+    const basePence = toSignedPence(this.draft) - sign * delta;
+    b.base = basePence / 100;
+    this.editing = null;
+    this.markChanged();
+  }
+
+  protected cancelEdit(): void {
+    this.editing = null;
+  }
+
+  // ---- month navigation and saving -----------------------------------------------------------
+  @HostListener('window:keydown', ['$event'])
+  protected onKey(event: KeyboardEvent): void {
+    if ((event.target as HTMLElement | null)?.matches('input, select, textarea, [contenteditable="true"]')) return;
+    if (event.key === 'ArrowLeft') this.previousMonth();
+    if (event.key === 'ArrowRight') this.nextMonth();
+  }
+
+  protected previousMonth(): void {
+    this.goTo(shiftMonth(this.currentKey, -1), this.canGoBack);
+  }
+
+  protected nextMonth(): void {
+    this.goTo(shiftMonth(this.currentKey, 1), this.canGoForward);
+  }
+
+  private goTo(key: string, allowed: boolean): void {
+    if (!allowed) return;
+    if (this.dirty) {
+      // Navigation never auto-saves and never silently drops edits.
+      this.blockedMessage = 'Save or discard your changes before switching month.';
+      return;
+    }
+    this.load(key);
+  }
+
+  protected discardChanges(): void {
+    this.load(this.currentKey);
+  }
+
+  private load(key: string): void {
+    const snapshot = this.snapshots.get(key);
+    this.currentKey = key;
+    this.state = snapshot ? cloneMonth(snapshot) : createEmptyMonth(key);
+    this.dirty = false;
+    this.editing = null;
+    this.saveState = 'idle';
+    this.saveMessage = '';
+    this.blockedMessage = '';
+  }
+
+  protected async saveMonth(): Promise<void> {
+    const names = this.state.accounts.map((a) => a.name.trim().toLowerCase());
+    if (names.some((n) => !n) || new Set(names).size !== names.length) {
+      this.saveState = 'error';
+      this.saveMessage = 'Give every account a different name before saving.';
+      return;
+    }
+
+    const state = cloneMonth(this.state);
+    state.revision += 1;
+    this.saveState = 'saving';
+    this.saveMessage = 'Saving…';
+
+    let message = 'Saved locally. Sign in to keep it.';
+    if (this.api.signedIn) {
+      try {
+        const result = await this.api.saveMonth(buildMonthPayload(state));
+        if (result.status === 'failed') throw new Error(result.error ?? 'The server rejected this month');
+        message =
+          result.status === 'pending'
+            ? 'Accepted. Still processing in the background.'
+            : result.status === 'superseded'
+              ? 'A newer save already exists for this month.'
+              : 'Saved.';
+      } catch (err) {
+        this.saveState = 'error';
+        this.saveMessage = err instanceof Error ? err.message : 'Could not save. Your changes are kept.';
+        return;
+      }
+    }
+
+    this.state = state;
+    this.commitSaved(state);
+    this.dirty = false;
+    this.saveState = 'done';
+    this.saveMessage = message;
+  }
+
+  /** Freeze this month and prepare next month with the carried-forward balances (never overwrite a saved one). */
+  private commitSaved(saved: MonthState): void {
+    this.snapshots.set(saved.month, cloneMonth(saved));
+    this.savedMonths.add(saved.month);
+
+    const nextKey = shiftMonth(saved.month, 1);
+    if (this.savedMonths.has(nextKey)) return;
+
+    const totals = calculateMonth(saved);
+    const next = cloneMonth(saved);
+    next.month = nextKey;
+    next.revision = 0;
+    // Balances carry forward; this month's savings, tax and card payment start again at zero.
+    for (const b of next.balances) b.base = (totals.balancesFinalPence[b.key] ?? 0) / 100;
+    for (const e of next.entries) if (e.kind === 'expense' && LINKED_EXPENSES[e.key]) e.amount = 0;
+    this.snapshots.set(nextKey, next);
+  }
+
+  private async syncFromServer(signedIn: boolean): Promise<void> {
+    this.snapshots.clear();
+    this.savedMonths.clear();
+    if (!signedIn) {
+      this.load(todayKey());
+      return;
+    }
+    try {
+      const months = await this.api.loadMonths();
+      for (const m of months) this.snapshots.set(m.month, m);
+      // Drafts (carried-forward months nobody saved yet) have revision 0.
+      for (const m of months) if (m.revision > 0) this.savedMonths.add(m.month);
+      const latestDraft = months.filter((m) => m.revision === 0).map((m) => m.month).sort().pop();
+      const latest = months.map((m) => m.month).sort().pop();
+      this.load(latestDraft ?? latest ?? todayKey());
+    } catch {
+      this.load(todayKey());
+      this.saveState = 'error';
+      this.saveMessage = 'Could not load saved months from the server.';
+    }
+  }
+}
