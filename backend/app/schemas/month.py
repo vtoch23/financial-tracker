@@ -1,0 +1,90 @@
+"""Typed contract for the month.save command (camelCase on the wire, pence everywhere)."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.alias_generators import to_camel
+
+MAX_PENCE = 10**12
+KEY_PATTERN = r"^[a-z0-9_]{1,64}$"
+
+
+class WireModel(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+
+class AccountIn(WireModel):
+    id: UUID
+    name: str = Field(min_length=1, max_length=80)
+    kind: Literal["current", "savings", "credit_card", "cash"] = "current"
+    position: int = Field(default=0, ge=0)
+    funded_by_account_id: UUID | None = None
+
+
+class EntryIn(WireModel):
+    kind: Literal["income", "expense"]
+    key: str = Field(pattern=KEY_PATTERN)
+    label: str = Field(min_length=1, max_length=80)
+    amount_pence: int = Field(ge=0, le=MAX_PENCE)
+    account_id: UUID
+    is_custom: bool = False
+    position: int = Field(default=0, ge=0)
+    meta: dict[str, str | int | bool | None] = Field(default_factory=dict)
+
+
+class BalanceIn(WireModel):
+    key: str = Field(pattern=KEY_PATTERN)
+    label: str = Field(min_length=1, max_length=80)
+    # Signed: an overpaid credit card is a legitimate negative balance.
+    base_pence: int = Field(ge=-MAX_PENCE, le=MAX_PENCE)
+
+
+class TotalsIn(WireModel):
+    income_pence: int
+    outgoing_pence: int
+    remaining_pence: int
+
+
+class MonthSavePayload(WireModel):
+    month: date
+    revision: int = Field(ge=1)
+    schema_version: Literal[1] = 1
+    accounts: list[AccountIn] = Field(min_length=1, max_length=50)
+    entries: list[EntryIn] = Field(max_length=500)
+    balances: list[BalanceIn] = Field(max_length=50)
+    client_totals: TotalsIn | None = None
+
+    @model_validator(mode="after")
+    def _check_integrity(self) -> MonthSavePayload:
+        if self.month.day != 1:
+            raise ValueError("month must be the first day of the month")
+
+        account_ids = {a.id for a in self.accounts}
+        if len(account_ids) != len(self.accounts):
+            raise ValueError("duplicate account ids")
+        if len({a.name.strip().lower() for a in self.accounts}) != len(self.accounts):
+            raise ValueError("account names must be unique")
+
+        funded = {a.id: a.funded_by_account_id for a in self.accounts if a.funded_by_account_id}
+        for account_id, source_id in funded.items():
+            if source_id == account_id:
+                raise ValueError("an account cannot fund itself")
+            if source_id not in account_ids:
+                raise ValueError("funding account is not part of this month")
+            if source_id in funded:
+                raise ValueError("a funding account cannot itself be funded by a transfer")
+
+        entry_keys = [(e.kind, e.key) for e in self.entries]
+        if len(set(entry_keys)) != len(entry_keys):
+            raise ValueError("duplicate entry keys")
+        if any(e.account_id not in account_ids for e in self.entries):
+            raise ValueError("entry references an unknown account")
+
+        balance_keys = [b.key for b in self.balances]
+        if len(set(balance_keys)) != len(balance_keys):
+            raise ValueError("duplicate balance keys")
+        return self

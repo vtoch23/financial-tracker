@@ -1,127 +1,200 @@
 from __future__ import annotations
 
-from datetime import datetime
+import uuid
+from datetime import date, datetime
+from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, func
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
+
+# JSONB on Postgres, plain JSON elsewhere (SQLite in unit tests).
+JsonType = JSON().with_variant(JSONB(), "postgresql")
+
+ACCOUNT_KINDS = ("current", "savings", "credit_card", "cash")
+MONTH_STATUSES = ("draft", "saved")
+ENTRY_KINDS = ("income", "expense")
+COMMAND_STATUSES = ("pending", "succeeded", "superseded", "failed")
+
+
+def _uuid_pk() -> Mapped[uuid.UUID]:
+    return mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+
+
+def _now() -> Mapped[datetime]:
+    return mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (CheckConstraint("email = lower(email)", name="ck_users_email_lower"),)
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    # Always stored lower-case so a plain unique index behaves case-insensitively.
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
-
-    accounts: Mapped[list[Account]] = relationship(back_populates="user")
-    monthly_budgets: Mapped[list[MonthlyBudget]] = relationship(back_populates="user")
-    budget_items: Mapped[list[BudgetItem]] = relationship(back_populates="user")
-    bills: Mapped[list[Bill]] = relationship(back_populates="user")
-    credit_cards: Mapped[list[CreditCard]] = relationship(back_populates="user")
-    savings_entries: Mapped[list[SavingsEntry]] = relationship(back_populates="user")
-    income_entries: Mapped[list[IncomeEntry]] = relationship(back_populates="user")
-
-
-class MonthlyBudget(Base):
-    __tablename__ = "monthly_budgets"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    month: Mapped[str] = mapped_column(String(7), nullable=False)
-    planned_income: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-    actual_income: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-
-    user: Mapped[User] = relationship(back_populates="monthly_budgets")
+    created_at: Mapped[datetime] = _now()
 
 
 class Account(Base):
+    """A place money goes in or out of (Barclays current account, credit card, ...)."""
+
     __tablename__ = "accounts"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_accounts_user_name"),
+        CheckConstraint(
+            "kind IN ('current','savings','credit_card','cash')", name="ck_accounts_kind"
+        ),
+    )
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-    account_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    balance: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-
-    user: Mapped[User] = relationship(back_populates="accounts")
-
-
-class Category(Base):
-    __tablename__ = "categories"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
-    budget_limit: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
-
-    budget_items: Mapped[list[BudgetItem]] = relationship(back_populates="category")
-
-
-class BudgetItem(Base):
-    __tablename__ = "budget_items"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"), nullable=False)
-    month: Mapped[str] = mapped_column(String(7), nullable=False)
-    planned_amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-    actual_amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-
-    user: Mapped[User] = relationship(back_populates="budget_items")
-    category: Mapped[Category] = relationship(back_populates="budget_items")
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)  # client-generated
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="current")
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # When set, this account is topped up by a transfer from that account, sized to cover this
+    # account's own expenses. The transfer is derived, never stored, and never changes totals.
+    funded_by_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id"), nullable=True
+    )
 
 
-class Bill(Base):
-    __tablename__ = "bills"
+class Month(Base):
+    """One saved (or carried-forward draft) month. Totals are frozen at save time."""
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-    amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-    due_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    __tablename__ = "months"
+    __table_args__ = (
+        UniqueConstraint("user_id", "month", name="uq_months_user_month"),
+        CheckConstraint("status IN ('draft','saved')", name="ck_months_status"),
+    )
 
-    user: Mapped[User] = relationship(back_populates="bills")
-
-
-class CreditCard(Base):
-    __tablename__ = "credit_cards"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-    limit: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-    balance: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-
-    user: Mapped[User] = relationship(back_populates="credit_cards")
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    month: Mapped[date] = mapped_column(Date, nullable=False)  # always the 1st
+    status: Mapped[str] = mapped_column(String(8), nullable=False, default="draft")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    total_income_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    total_outgoing_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    remaining_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    last_idempotency_key: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class SavingsEntry(Base):
-    __tablename__ = "savings_entries"
+class MonthEntry(Base):
+    """An income or expense line. Custom fields are simply rows with is_custom = true."""
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-    amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-    saved_at: Mapped[datetime] = mapped_column(
+    __tablename__ = "month_entries"
+    __table_args__ = (
+        UniqueConstraint("month_id", "key", name="uq_month_entries_month_key"),
+        CheckConstraint("kind IN ('income','expense')", name="ck_month_entries_kind"),
+        CheckConstraint("amount_pence >= 0", name="ck_month_entries_amount"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    month_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("months.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    key: Mapped[str] = mapped_column(String(64), nullable=False)  # stable slug, survives renames
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    is_custom: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    amount_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    meta: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
+
+
+class MonthBalance(Base):
+    """Carried-forward pot: savings, tax_saved, credit_card or a user-defined pot."""
+
+    __tablename__ = "month_balances"
+    __table_args__ = (CheckConstraint("delta_pence >= 0", name="ck_month_balances_delta"),)
+
+    month_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("months.id", ondelete="CASCADE"), primary_key=True
+    )
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    base_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    delta_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    final_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    # Account the money moves out of (e.g. the Barclays account paying the card).
+    account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"), nullable=True)
+
+
+class UserField(Base):
+    """The user's own field definitions, used to pre-populate new months."""
+
+    __tablename__ = "user_fields"
+    __table_args__ = (UniqueConstraint("user_id", "kind", "key", name="uq_user_fields_key"),)
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    key: Mapped[str] = mapped_column(String(64), nullable=False)
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    default_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id"), nullable=True
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class Command(Base):
+    """Status of an asynchronous request. id is the client's Idempotency-Key."""
+
+    __tablename__ = "commands"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','succeeded','superseded','failed')", name="ck_commands_status"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(12), nullable=False, default="pending")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = _now()
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Inbox(Base):
+    """Consumer-side idempotency: one row per (message, handler) already processed."""
+
+    __tablename__ = "inbox"
+
+    message_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    handler: Mapped[str] = mapped_column(String(64), primary_key=True)
+    processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
-    user: Mapped[User] = relationship(back_populates="savings_entries")
 
+class Outbox(Base):
+    """Producer-side reliability: written with the data, published by the relay."""
 
-class IncomeEntry(Base):
-    __tablename__ = "income_entries"
+    __tablename__ = "outbox"
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-    amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
-    recorded_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
-
-    user: Mapped[User] = relationship(back_populates="income_entries")
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False)
+    created_at: Mapped[datetime] = _now()
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
