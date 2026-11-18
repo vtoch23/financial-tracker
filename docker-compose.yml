@@ -16,17 +16,31 @@ services:
       timeout: 5s
       retries: 5
 
+  sqledge:
+    # The Service Bus emulator persists its state in SQL Server.
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    container_name: finance-tracker-sqledge
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ${SQL_PASSWORD:-YourStrong!Passw0rd}
+
   servicebus:
     image: mcr.microsoft.com/azure-messaging/servicebus-emulator:latest
+    platform: linux/amd64
     container_name: finance-tracker-servicebus
     environment:
       ACCEPT_EULA: "Y"
-      SQL_SERVER_CONNECTION_STRING: "Server=tcp:localhost,1433;Initial Catalog=ServiceBusEmulator;User ID=sa;Password=YourStrong!Passw0rd;TrustServerCertificate=True;"
+      SQL_SERVER: sqledge
+      MSSQL_SA_PASSWORD: ${SQL_PASSWORD:-YourStrong!Passw0rd}
+      SQL_WAIT_INTERVAL: "15"
+    volumes:
+      - ./docker/servicebus/Config.json:/ServiceBus_Emulator/ConfigFiles/Config.json:ro
     ports:
-      - "5671:5671"
-      - "5672:5672"
+      - "5672:5672" # AMQP
+      - "5300:5300" # management / health
     depends_on:
-      - postgres
+      - sqledge
 
   backend:
     build:
@@ -35,126 +49,72 @@ services:
     container_name: finance-tracker-backend
     env_file:
       - .env
-    environment:
+    environment: &job-env
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
       JWT_SECRET: ${JWT_SECRET:-replace-with-secure-secret}
-      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
+      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;}
       ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
-      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
     ports:
       - "8000:8000"
     depends_on:
       - postgres
       - servicebus
 
-  worker-user-register:
+  job-month-save:
     build:
-      context: ./worker
+      context: ./backend
       dockerfile: Dockerfile
-    container_name: finance-tracker-worker-user-register
-    command: ["python", "-m", "app.jobs.user_register"]
+    command: ["python", "-m", "app.jobs.month_save"]
+    profiles: ["jobs"]
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
-      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
-      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
-      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
-      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
-      FEATURE_USER_REGISTER_ENABLED: ${FEATURE_USER_REGISTER_ENABLED:-true}
+      <<: *job-env
+      FEATURE_MONTH_SAVE_ENABLED: ${FEATURE_MONTH_SAVE_ENABLED:-true}
     depends_on:
       postgres:
         condition: service_healthy
       servicebus:
         condition: service_started
 
-  worker-user-login:
+  job-user-registered:
     build:
-      context: ./worker
+      context: ./backend
       dockerfile: Dockerfile
-    container_name: finance-tracker-worker-user-login
-    command: ["python", "-m", "app.jobs.user_login"]
+    command: ["python", "-m", "app.jobs.user_registered"]
+    profiles: ["jobs"]
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
-      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
-      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
-      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
-      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
-      FEATURE_USER_LOGIN_ENABLED: ${FEATURE_USER_LOGIN_ENABLED:-true}
+      <<: *job-env
+      FEATURE_USER_REGISTERED_ENABLED: ${FEATURE_USER_REGISTERED_ENABLED:-true}
     depends_on:
       postgres:
         condition: service_healthy
       servicebus:
         condition: service_started
 
-  worker-budget-save:
+  job-user-logged-in:
     build:
-      context: ./worker
+      context: ./backend
       dockerfile: Dockerfile
-    container_name: finance-tracker-worker-budget-save
-    command: ["python", "-m", "app.jobs.budget_save"]
+    command: ["python", "-m", "app.jobs.user_logged_in"]
+    profiles: ["jobs"]
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
-      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
-      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
-      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
-      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
-      FEATURE_BUDGET_SAVE_ENABLED: ${FEATURE_BUDGET_SAVE_ENABLED:-true}
+      <<: *job-env
+      FEATURE_USER_LOGGED_IN_ENABLED: ${FEATURE_USER_LOGGED_IN_ENABLED:-true}
     depends_on:
       postgres:
         condition: service_healthy
       servicebus:
         condition: service_started
 
-  worker-bill-add:
+  job-outbox-relay:
     build:
-      context: ./worker
+      context: ./backend
       dockerfile: Dockerfile
-    container_name: finance-tracker-worker-bill-add
-    command: ["python", "-m", "app.jobs.bill_add"]
+    command: ["python", "-m", "app.jobs.relay"]
+    profiles: ["jobs"]
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
-      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
-      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
-      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
+      <<: *job-env
       FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
-      FEATURE_BILL_ADD_ENABLED: ${FEATURE_BILL_ADD_ENABLED:-true}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      servicebus:
-        condition: service_started
-
-  worker-credit-card-payment:
-    build:
-      context: ./worker
-      dockerfile: Dockerfile
-    container_name: finance-tracker-worker-credit-card-payment
-    command: ["python", "-m", "app.jobs.credit_card_payment"]
-    environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
-      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
-      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
-      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
-      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
-      FEATURE_CREDIT_CARD_PAYMENT_ENABLED: ${FEATURE_CREDIT_CARD_PAYMENT_ENABLED:-true}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      servicebus:
-        condition: service_started
-
-  worker-savings-add:
-    build:
-      context: ./worker
-      dockerfile: Dockerfile
-    container_name: finance-tracker-worker-savings-add
-    command: ["python", "-m", "app.jobs.savings_add"]
-    environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/finance_tracker}
-      SERVICEBUS_CONNECTION_STRING: ${SERVICEBUS_CONNECTION_STRING:-Endpoint=sb://servicebus:5671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me;UseDevelopmentEmulator=true}
-      ACTION_TOPIC: ${ACTION_TOPIC:-finance-actions}
-      REPLY_QUEUE: ${REPLY_QUEUE:-finance-replies}
-      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
-      FEATURE_SAVINGS_ADD_ENABLED: ${FEATURE_SAVINGS_ADD_ENABLED:-true}
     depends_on:
       postgres:
         condition: service_healthy

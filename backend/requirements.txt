@@ -6,6 +6,7 @@ sqlalchemy==2.0.35
 alembic==1.13.3
 psycopg[binary]==3.2.1
 azure-servicebus==7.13.0
+azure-identity==1.19.0
 structlog==24.4.0
 python-dotenv==1.0.1
 pytest==8.3.3

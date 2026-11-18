@@ -11,22 +11,20 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_access_token_ttl_minutes: int = 60
     jwt_refresh_token_ttl_minutes: int = 10080
+
+    # Local: emulator connection string. Azure: set the namespace and use managed identity.
     servicebus_connection_string: str = (
-        "Endpoint=sb://localhost/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=replace-me"
+        "Endpoint=sb://localhost/;SharedAccessKeyName=RootManageSharedAccessKey;"
+        "SharedAccessKey=replace-me;UseDevelopmentEmulator=true"
     )
+    servicebus_fully_qualified_namespace: str | None = None
     action_topic: str = "finance-actions"
-    reply_queue: str = "finance-replies"
 
+    # Feature flags. Env vars are the local fallback; Azure App Configuration comes later.
     feature_job_execution_enabled: bool = True
-    feature_user_register_enabled: bool = True
-    feature_user_login_enabled: bool = True
-    feature_budget_save_enabled: bool = True
-    feature_bill_add_enabled: bool = True
-    feature_credit_card_payment_enabled: bool = True
-    feature_savings_add_enabled: bool = True
-
-    datadog_api_key: str = "replace-me"
-    datadog_site: str = "datadoghq.com"
+    feature_month_save_enabled: bool = True
+    feature_user_registered_enabled: bool = True
+    feature_user_logged_in_enabled: bool = True
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

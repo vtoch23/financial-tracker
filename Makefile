@@ -1,4 +1,4 @@
-.PHONY: help install backend frontend start-backend start-frontend test test-backend test-frontend check-frontend lint check-pyright docker-up docker-down docker-build docker-logs
+.PHONY: migrate test-backend-postgres help install backend frontend start-backend start-frontend test test-backend test-frontend check-frontend lint check-pyright docker-up docker-down docker-build docker-logs
 .DEFAULT_GOAL := help
 
 PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,$(shell command -v python3 || command -v python))
@@ -29,7 +29,6 @@ venv:
 install: venv
 	$(PYTHON) -m pip install --upgrade pip
 	$(PIP) install -r backend/requirements.txt
-	$(PIP) install -r worker/requirements.txt
 	$(NPM) install
 
 backend: venv
@@ -63,10 +62,16 @@ docker-logs:
 	docker compose logs -f --tail=200
 
 lint:
-	$(PYTHON) -m ruff check backend worker
+	$(PYTHON) -m ruff check backend
 
 check-pyright:
 	$(PYTHON) -m pyright --project pyrightconfig.json
 
 check-frontend:
 	$(NPM) run build -- --output-path=dist/frontend --configuration=production
+
+migrate:
+	cd backend && PYTHONPATH=. ../$(PYTHON) -m alembic upgrade head
+
+test-backend-postgres:
+	TEST_DATABASE_URL=$${TEST_DATABASE_URL:?set TEST_DATABASE_URL} PYTHONPATH=backend $(PYTEST) backend/tests -q
