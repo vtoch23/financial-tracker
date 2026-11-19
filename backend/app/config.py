@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     )
     servicebus_fully_qualified_namespace: str | None = None
     action_topic: str = "finance-actions"
+    # "servicebus": a relay publishes the outbox and Container App Jobs consume it (Azure).
+    # "inprocess": the API hands outbox rows straight to the same job handlers after responding,
+    # so local development works without a broker. Same envelope, inbox and handlers either way.
+    messaging_mode: str = "servicebus"
 
     # Feature flags. Env vars are the local fallback; Azure App Configuration comes later.
     feature_job_execution_enabled: bool = True
