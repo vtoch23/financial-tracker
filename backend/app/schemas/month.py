@@ -58,6 +58,8 @@ class BalanceIn(WireModel):
     base_pence: int = Field(ge=-MAX_PENCE, le=MAX_PENCE)
     # True when the user typed this starting balance (source of truth: never overwritten).
     base_is_manual: bool = False
+    # Interest the debt charges, in basis points a year: 291 is 2.91%, 0 charges none.
+    annual_rate_bp: int = Field(default=0, ge=0, le=10_000)
 
 
 class TotalsIn(WireModel):

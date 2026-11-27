@@ -694,6 +694,41 @@ def test_an_income_box_paying_the_card_down_is_saved_with_its_direction(db) -> N
     assert refunds.meta == {"countsToward": "credit_card", "countsTowardDirection": "subtract"}
 
 
+def test_income_that_paid_the_card_down_does_not_pay_it_down_again_next_month(db) -> None:
+    """The refund moved November's card, and December starts from that figure.
+
+    The box itself carries over, so the layout is where the user left it, but empty: carrying the
+    amount as well would take the same refund off the card a second month running.
+    """
+    user_id = make_user(db)
+    payload = month_payload()
+    payload["entries"].append(
+        {
+            "kind": "income",
+            "key": "c_refunds",
+            "label": "Refunds",
+            "amountPence": 19500,
+            "accountId": str(MAIN),
+            "isCustom": True,
+            "meta": {"countsToward": "credit_card", "countsTowardDirection": "subtract"},
+        }
+    )
+    _save_payload(db, user_id, payload)
+
+    # November: 90,000 carried in, 30,000 paid and 19,500 refunded.
+    assert _balance(db, "2026-11-01", "credit_card").final_pence == 40500
+
+    december = _entries(db, "2026-12-01")
+    assert december["c_refunds"].amount_pence == 0
+    assert december["c_refunds"].meta == {
+        "countsToward": "credit_card",
+        "countsTowardDirection": "subtract",
+    }
+    assert december["main_income"].amount_pence == 300000  # a salary turns up again
+    card = _balance(db, "2026-12-01", "credit_card")
+    assert (card.base_pence, card.delta_pence, card.final_pence) == (40500, 0, 40500)
+
+
 def test_a_mortgage_total_is_carried_forward_and_paid_down(db) -> None:
     user_id = make_user(db)
     payload = month_payload()

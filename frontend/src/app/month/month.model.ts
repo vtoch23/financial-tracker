@@ -37,6 +37,12 @@ export interface Balance {
   label: string;
   base: number; // starting amount: carried in from the previous month, or typed by the user
   baseManual: boolean; // true when typed: the source of truth, never overwritten by carry-forward
+  /**
+   * Interest the debt charges, as a percentage a year (2.91 for 2.91%), or 0 for a total that
+   * charges none. A mortgage payment is mostly interest at first, so only what is left of it
+   * comes off what is owed; see `monthlyInterestPence`.
+   */
+  annualRate: number;
 }
 
 export interface MonthState {
@@ -87,10 +93,10 @@ export function createEmptyMonth(month: string): MonthState {
       ),
     ],
     balances: [
-      { key: 'savings', label: 'Savings', base: 0, baseManual: false },
-      { key: 'tax_saved', label: 'Tax saved', base: 0, baseManual: false },
-      { key: 'credit_card', label: 'Credit card remaining', base: 0, baseManual: false },
-      { key: 'mortgage', label: 'Mortgage remaining', base: 0, baseManual: false },
+      { key: 'savings', label: 'Savings', base: 0, baseManual: false, annualRate: 0 },
+      { key: 'tax_saved', label: 'Tax saved', base: 0, baseManual: false, annualRate: 0 },
+      { key: 'credit_card', label: 'Credit card remaining', base: 0, baseManual: false, annualRate: 0 },
+      { key: 'mortgage', label: 'Mortgage remaining', base: 0, baseManual: false, annualRate: 0 },
     ],
   };
 }
@@ -108,4 +114,10 @@ export function shiftMonth(key: string, by: number): string {
 export function monthLabel(key: string): string {
   const [year, month] = key.split('-').map(Number);
   return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' }).format(new Date(year, month - 1, 1));
+}
+
+/** "Nov 26": the overview puts six of these side by side, where the long label will not fit. */
+export function monthShortLabel(key: string): string {
+  const [year, month] = key.split('-').map(Number);
+  return new Intl.DateTimeFormat('en-GB', { month: 'short', year: '2-digit' }).format(new Date(year, month - 1, 1));
 }

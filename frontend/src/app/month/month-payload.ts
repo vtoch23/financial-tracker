@@ -1,4 +1,4 @@
-import { calculateMonth, toPence, toSignedPence } from './month-calc';
+import { calculateMonth, toPence, toRateBp, toSignedPence } from './month-calc';
 import { MonthState } from './month.model';
 
 /** Wire format of the month.save command (matches backend/app/schemas/month.py). */
@@ -17,7 +17,7 @@ export interface MonthSavePayload {
     position: number;
     meta: Record<string, string>;
   }[];
-  balances: { key: string; label: string; basePence: number; baseIsManual: boolean }[];
+  balances: { key: string; label: string; basePence: number; baseIsManual: boolean; annualRateBp: number }[];
   clientTotals: { incomePence: number; outgoingPence: number; remainingPence: number };
 }
 
@@ -55,6 +55,8 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
       label: b.label,
       basePence: toSignedPence(b.base),
       baseIsManual: b.baseManual,
+      // Basis points: 2.91% a year is 291, so a rate stays an integer like every amount does.
+      annualRateBp: toRateBp(b.annualRate),
     })),
     clientTotals: {
       incomePence: totals.incomePence,

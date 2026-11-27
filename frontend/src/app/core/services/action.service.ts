@@ -18,7 +18,7 @@ interface ServerMonth {
   revision: number;
   accounts: { id: string; name: string; kind: AccountKind; fundedByAccountId: string | null }[];
   entries: { kind: 'income' | 'expense'; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean; meta?: Record<string, unknown> }[];
-  balances: { key: Balance['key']; label: string; basePence: number; baseIsManual?: boolean }[];
+  balances: { key: Balance['key']; label: string; basePence: number; baseIsManual?: boolean; annualRateBp?: number }[];
   fields: { kind: 'income' | 'expense'; key: string; label: string; accountId: string | null }[];
 }
 
@@ -69,7 +69,9 @@ export class ActionService {
     for (let attempt = 0; attempt < 10; attempt++) {
       const result = await this.request<CommandResult>('GET', `/api/commands/${commandId}`);
       if (result.status !== 'pending') return result;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      // A month is usually applied within a few milliseconds of the response, so the first wait is
+      // short and saving feels immediate; the rest are a second apart, as a slow one deserves.
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 150 : 1000));
     }
     return { commandId, status: 'pending' };
   }
@@ -163,7 +165,7 @@ function toMonthState(server: ServerMonth): MonthState {
   const balances: Balance[] = template.balances.map((b) => {
     const found = server.balances.find((s) => s.key === b.key);
     return found
-      ? { key: b.key, label: found.label, base: found.basePence / 100, baseManual: found.baseIsManual ?? false }
+      ? { key: b.key, label: found.label, base: found.basePence / 100, baseManual: found.baseIsManual ?? false, annualRate: (found.annualRateBp ?? 0) / 100 }
       : { ...b };
   });
 

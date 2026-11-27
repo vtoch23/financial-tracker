@@ -1,4 +1,4 @@
-import { Balance, Entry, MonthState, cloneMonth } from './month.model';
+import { Balance, Entry, MonthState, cloneMonth, shiftMonth } from './month.model';
 
 type Linkable = Pick<Entry, 'kind' | 'key' | 'countsToward' | 'countsTowardDirection'>;
 
@@ -23,7 +23,8 @@ export interface MonthTotals {
   incomePence: number;
   outgoingPence: number;
   remainingPence: number; // pocket money
-  balancesDeltaPence: Record<string, number>;
+  balancesDeltaPence: Record<string, number>; // what the month's lines moved, interest included
+  balancesInterestPence: Record<string, number>; // the interest part of that, for the UI to show
   balancesFinalPence: Record<string, number>;
   perAccount: Record<string, AccountTotals>;
 }
@@ -46,6 +47,40 @@ export function balanceDirection(entry: Linkable, key: Balance['key']): 1 | -1 {
   return REDUCING.has(key) ? -1 : 1;
 }
 
+/**
+ * Does this line's amount belong to the next month too, or only to the month it was entered in?
+ *
+ * Only plain income carries: a salary turns up again. An expense does not — each month's spending
+ * is entered fresh. Neither does income that names a total: a refund that paid the credit card
+ * down is a one-off, and the total it moved is already inside the figure carried into the next
+ * month, so bringing the amount over as well would take it off a second time. Mirror of
+ * `_carries_over` in backend/app/services/month_save.py.
+ */
+export function carriesToNextMonth(entry: Entry): boolean {
+  return entry.kind === 'income' && linkedBalance(entry) === null;
+}
+
+/** A rate in basis points, the wire format: 2.91% a year is 291, so rates stay whole numbers. */
+export function toRateBp(percent: number | null | undefined): number {
+  const value = Number(percent);
+  return Number.isFinite(value) && value > 0 ? Math.round(Math.min(value, 100) * 100) : 0;
+}
+
+/**
+ * Pence as the page shows them: "£900" when it is whole pounds, "£498.90" when it is not. The
+ * currency pipe's "1.0-2" prints £498.90 as "£498.9", which reads as a typo on a page of money.
+ */
+export function formatMoney(pence: number): string {
+  const pounds = pence / 100;
+  const digits = Number.isInteger(pounds) ? 0 : 2;
+  return pounds.toLocaleString('en-GB', {
+    style: 'currency',
+    currency: 'GBP',
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
 export function toPence(pounds: number | null | undefined): number {
   const value = Number(pounds);
   return Number.isFinite(value) && value > 0 ? Math.round(value * 100) : 0;
@@ -55,6 +90,20 @@ export function toPence(pounds: number | null | undefined): number {
 export function toSignedPence(pounds: number | null | undefined): number {
   const value = Number(pounds);
   return Number.isFinite(value) ? Math.round(value * 100) : 0;
+}
+
+/**
+ * One month's interest on what is owed: the opening balance times a twelfth of the annual rate,
+ * so 2.91% on £205,733 is £498.90. Mirror of `monthly_interest` in the backend's summary.py.
+ *
+ * Interest is charged on what the month opens with, before anything is paid off it — which is how
+ * a lender bills it. Nothing is charged on a total with no rate, nor on one that is not in debt
+ * (an overpaid card sits below zero and is owed nothing).
+ */
+export function monthlyInterestPence(balance: Pick<Balance, 'base' | 'annualRate'>): number {
+  const rate = Number(balance.annualRate);
+  if (!Number.isFinite(rate) || rate <= 0) return 0;
+  return Math.round((Math.max(0, toSignedPence(balance.base)) * rate) / 1200);
 }
 
 /** `deltaPence` is signed, so the total's own direction is already in it. */
@@ -69,6 +118,9 @@ export function calculateMonth(state: MonthState): MonthTotals {
   const perAccount: Record<string, { i: number; o: number; e: number }> = {};
   const bucket = (id: string) => (perAccount[id] ??= { i: 0, o: 0, e: 0 });
   const balancesDeltaPence: Record<string, number> = { savings: 0, tax_saved: 0, credit_card: 0, mortgage: 0 };
+  // Totals this month put something against: only those are charged their month of interest, so a
+  // month left empty does not quietly grow the mortgage before its payment has been entered.
+  const paid = new Set<string>();
 
   for (const entry of state.entries) {
     const pence = toPence(entry.amount);
@@ -87,7 +139,11 @@ export function calculateMonth(state: MonthState): MonthTotals {
         bucket(entry.accountId).e += pence;
       }
     }
-    if (linked) balancesDeltaPence[linked] += balanceDirection(entry, linked) * pence;
+    if (linked) {
+      balancesDeltaPence[linked] += balanceDirection(entry, linked) * pence;
+      // An empty box is a line waiting to be filled in, not a payment, so it charges no interest.
+      if (pence > 0) paid.add(linked);
+    }
   }
 
   // Transfers only move money between accounts. A funded account is topped up by exactly its own
@@ -97,9 +153,15 @@ export function calculateMonth(state: MonthState): MonthTotals {
     if (account.fundedBy) transferIn[account.id] = bucket(account.id).o;
   }
 
+  // Interest is added to what is owed, so a payment only comes off the debt by what is left of it
+  // once the month's interest is covered: that remainder is the capital repaid.
+  const balancesInterestPence: Record<string, number> = {};
   const balancesFinalPence: Record<string, number> = {};
   for (const balance of state.balances) {
-    balancesFinalPence[balance.key] = balanceFinalPence(balance, balancesDeltaPence[balance.key] ?? 0);
+    const interest = paid.has(balance.key) ? monthlyInterestPence(balance) : 0;
+    balancesInterestPence[balance.key] = interest;
+    balancesDeltaPence[balance.key] = (balancesDeltaPence[balance.key] ?? 0) + interest;
+    balancesFinalPence[balance.key] = balanceFinalPence(balance, balancesDeltaPence[balance.key]);
   }
 
   return {
@@ -107,6 +169,7 @@ export function calculateMonth(state: MonthState): MonthTotals {
     outgoingPence: outgoing,
     remainingPence: income - outgoing,
     balancesDeltaPence,
+    balancesInterestPence,
     balancesFinalPence,
     perAccount: Object.fromEntries(
       Object.entries(perAccount).map(([id, v]) => [
@@ -158,6 +221,12 @@ export function applyLayout(target: MonthState, source: MonthState): void {
   const amounts = new Map(target.entries.map((e) => [e.key, e.amount]));
   target.accounts = source.accounts.map((a) => ({ ...a }));
   target.entries = source.entries.map((e) => ({ ...e, amount: amounts.get(e.key) ?? 0 }));
+  // The rate a debt charges belongs to the debt, not to one month, so it travels with the layout.
+  // The balances themselves do not: each month carries its own in from the month before it.
+  for (const balance of target.balances) {
+    const source_ = source.balances.find((b) => b.key === balance.key);
+    if (source_) balance.annualRate = source_.annualRate;
+  }
 }
 
 /**
@@ -192,6 +261,69 @@ export function fillFromMonth(target: MonthState, source: MonthState): void {
     ...source.entries.map((e) => ({ ...e })),
     ...target.entries.filter((e) => !copied.has(e.key)),
   ];
+}
+
+/**
+ * Make every carried-in starting balance agree with the month before it.
+ *
+ * A start that was not typed by hand *is* last month's total, so it is worked out here from the
+ * month before rather than trusted: one stored by an older version of the app, or one whose
+ * predecessor changed while this month was not loaded, otherwise goes on starting from a figure
+ * that no longer matches what came before it, and every later month inherits the gap. Months are
+ * walked in order, so a correction carries along the chain.
+ *
+ * A start the user typed is the source of truth and is left alone, and so is a month whose
+ * predecessor is missing: nothing is known about the gap, so the stored figure stands.
+ */
+export function rebaseFromPreviousMonths(months: MonthState[]): void {
+  const byMonth = new Map(months.map((m) => [m.month, m]));
+  for (const month of [...months].sort((x, y) => x.month.localeCompare(y.month))) {
+    const previous = byMonth.get(shiftMonth(month.month, -1));
+    if (!previous) continue;
+    const finals = calculateMonth(previous).balancesFinalPence;
+    for (const balance of month.balances) {
+      const final = finals[balance.key];
+      if (!balance.baseManual && final !== undefined) balance.base = final / 100;
+    }
+  }
+}
+
+/**
+ * Zero every amount on the month, income and expenses alike. The starting balances are left
+ * untouched, so each total falls back to the figure the month started at — last month's total, or
+ * one typed in by hand — rather than being wiped: what this month put into them is taken back off.
+ */
+export function clearAmounts(state: MonthState): void {
+  for (const entry of state.entries) entry.amount = 0;
+}
+
+/**
+ * Move an expense line into an account (the one it is already in, or another) and place it in that
+ * account's list: before `beforeKey`, or last when that is null. Only where the line sits changes;
+ * its label, amount and links come with it. Order is what the payload sends as `position`, so a
+ * move survives a save. Answers whether anything actually moved.
+ */
+export function moveExpense(
+  state: MonthState,
+  key: string,
+  accountId: string,
+  beforeKey: string | null,
+): boolean {
+  if (key === beforeKey || !state.accounts.some((a) => a.id === accountId)) return false;
+  const isExpense = (k: string) => (e: Entry) => e.kind === 'expense' && e.key === k;
+  const from = state.entries.findIndex(isExpense(key));
+  if (from === -1) return false;
+
+  const [entry] = state.entries.splice(from, 1);
+  const found = beforeKey === null ? -1 : state.entries.findIndex(isExpense(beforeKey));
+  const to = found === -1 ? state.entries.length : found; // an unknown line, or null: go last
+  if (entry.accountId === accountId && to === from) {
+    state.entries.splice(from, 0, entry); // dropped where it already was
+    return false;
+  }
+  entry.accountId = accountId;
+  state.entries.splice(to, 0, entry);
+  return true;
 }
 
 export function accountTotals(totals: MonthTotals, accountId: string): AccountTotals {

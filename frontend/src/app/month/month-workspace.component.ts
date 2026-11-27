@@ -1,8 +1,8 @@
-import { CurrencyPipe } from '@angular/common';
 import { Component, DoCheck, HostListener, effect, inject, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 
 import { ActionService } from '../core/services/action.service';
+import { InfoDialogComponent } from './info-dialog.component';
 import {
   MonthTotals,
   accountTotals,
@@ -10,8 +10,15 @@ import {
   balanceDirection,
   applyLayoutToLaterMonths,
   calculateMonth,
+  carriesToNextMonth,
+  formatMoney,
+  clearAmounts,
   fillFromMonth,
+  monthlyInterestPence,
+  moveExpense,
+  rebaseFromPreviousMonths,
   shiftLaterMonths,
+  toPence,
   toSignedPence,
 } from './month-calc';
 import { buildMonthPayload } from './month-payload';
@@ -27,9 +34,11 @@ import {
   createEmptyMonth,
   customKey,
   monthLabel,
+  monthShortLabel,
   newId,
   shiftMonth,
 } from './month.model';
+import { OverviewColumn, OverviewDialogComponent, OverviewRow } from './overview-dialog.component';
 
 type SaveState = 'idle' | 'saving' | 'done' | 'error';
 
@@ -41,7 +50,7 @@ function todayKey(): string {
 @Component({
   selector: 'app-month-workspace',
   standalone: true,
-  imports: [FormsModule, CurrencyPipe],
+  imports: [FormsModule, InfoDialogComponent, OverviewDialogComponent],
   template: `
     <main class="mx-auto max-w-[1920px] px-4 py-4 sm:px-6 lg:px-8">
       <header class="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -50,17 +59,26 @@ function todayKey(): string {
           <h1 class="text-2xl font-black tracking-tight text-slate-950">My finances</h1>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
         <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50" [disabled]="!canCopyFromPrevious" (click)="copyFromPreviousMonth()" title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.">
           <span aria-hidden="true">←</span> Copy from previous month
         </button>
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-white" [disabled]="!hasAmounts" (click)="clearAll()" title="Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month's figure. Nothing is saved until you press Save month.">
+          Clear all
+        </button>
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100" (click)="openOverview()" title="Opens six months of totals side by side, with arrows to scroll a month at a time.">
+          6 months overview
+        </button>
+        <button type="button" class="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white text-base font-black italic text-indigo-700 shadow-sm hover:bg-slate-100" (click)="infoOpen = true" title="How this works: saving, months, accounts, expenses and totals" aria-label="How this works">
+          i
+        </button>
         <div class="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
-          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoBack" (click)="previousMonth()" aria-label="Previous month">←</button>
+          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoBack" (click)="previousMonth()" title="Go to the month before this one (left arrow key). Save or discard your changes first." aria-label="Previous month">←</button>
           <div class="min-w-[138px] text-center">
             <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Viewing</p>
             <p class="text-sm font-black text-slate-800">{{ label }}</p>
           </div>
-          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoForward" (click)="nextMonth()" aria-label="Next month">→</button>
+          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoForward" (click)="nextMonth()" title="Go to the month after this one (right arrow key). Save or discard your changes first." aria-label="Next month">→</button>
         </div>
         </div>
       </header>
@@ -74,8 +92,8 @@ function todayKey(): string {
         </div>
         <div class="flex items-center gap-2">
           @if (dirty) {
-            <button type="button" class="rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100" (click)="discardChanges()">Discard</button>
-            <button type="button" class="rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50" [disabled]="saveState === 'saving'" (click)="saveMonth()" title="Press Enter to save">Save month</button>
+            <button type="button" class="rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100" (click)="discardChanges()" title="Throws away the changes you have made to this month and puts back the last saved version.">Discard</button>
+            <button type="button" class="rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50" [disabled]="saveState === 'saving'" (click)="saveMonth()" title="Saves this month and carries its totals into the next one. Pressing Enter does the same.">Save month</button>
           }
         </div>
       </div>
@@ -87,7 +105,7 @@ function todayKey(): string {
           <section class="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm" aria-labelledby="income-heading">
             <div class="mb-2 flex items-center justify-between">
               <h2 id="income-heading" class="text-sm font-black text-slate-900">Income</h2>
-              <button type="button" class="flex h-8 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addIncome()">
+              <button type="button" class="flex h-8 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addIncome()" title="Adds an income box you can name yourself — a bonus, a refund, a second job. It counts toward Total income, and can be pointed at one of the totals on the right.">
                 <span class="text-base leading-none">+</span> Income
               </button>
             </div>
@@ -103,7 +121,7 @@ function todayKey(): string {
                     <span class="text-sm font-bold text-slate-400">£</span>
                     <input class="w-24 border-0 bg-transparent text-right text-lg font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
                     @if (entry.isCustom) {
-                      <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label">×</button>
+                      <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label" [attr.title]="'Removes the ' + entry.label + ' income box from this month'">×</button>
                     }
                   </div>
                   @if (state.accounts.length > 1) {
@@ -129,7 +147,7 @@ function todayKey(): string {
           <section aria-labelledby="accounts-heading">
             <div class="mb-2 flex items-center justify-between">
               <h2 id="accounts-heading" class="text-sm font-black text-slate-900">Accounts</h2>
-              <button type="button" class="flex h-8 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addAccount()">
+              <button type="button" class="flex h-8 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addAccount()" title="Adds another account — a joint account, a credit card, cash. You can then rename it, pick its type, and drag expenses into it.">
                 <span class="text-base leading-none">+</span> Account
               </button>
             </div>
@@ -143,7 +161,7 @@ function todayKey(): string {
                       @for (k of kinds; track k.value) { <option [ngValue]="k.value">{{ k.label }}</option> }
                     </select>
                     @if (state.accounts.length > 1) {
-                      <button type="button" class="h-7 w-7 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeAccount(account.id)" [attr.aria-label]="'Remove ' + account.name">×</button>
+                      <button type="button" class="h-7 w-7 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeAccount(account.id)" [attr.aria-label]="'Remove ' + account.name" [attr.title]="removeAccountHint(account)">×</button>
                     }
                   </div>
 
@@ -161,7 +179,7 @@ function todayKey(): string {
                       <p class="mb-1 text-[10px] font-bold uppercase tracking-wider text-emerald-700">Money in</p>
                       <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" [attr.title]="'Covers the expenses below, moved from ' + accountName(account.fundedBy)">
                         <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Move to here</span>
-                        <span class="text-base font-black text-indigo-900" data-testid="transfer-in">{{ pounds(accountTotals(account.id).transferInPence) | currency:'GBP':'symbol':'1.0-2' }}</span>
+                        <span class="text-base font-black text-indigo-900" data-testid="transfer-in">{{ money(accountTotals(account.id).transferInPence) }}</span>
                       </div>
                     </div>
                   }
@@ -169,17 +187,18 @@ function todayKey(): string {
                   <div class="mb-2">
                     <div class="mb-1 flex items-center justify-between">
                       <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Money out</p>
-                      <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addEntry(account.id, 'expense')">+ Expense</button>
+                      <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addEntry(account.id, 'expense')" [attr.title]="'Adds an expense line to ' + account.name + ' that you can name yourself. It can also be pointed at one of the totals on the right.'">+ Expense</button>
                     </div>
-                    <div class="space-y-1.5">
+                    <div class="space-y-1.5 rounded-xl" [class]="dropList === account.id ? 'outline-dashed outline-2 outline-offset-2 outline-indigo-300' : ''" (dragover)="overAccount($event, account.id)" (drop)="dropOnAccount($event, account.id)">
                       @if (showsRemainingToMove(account)) {
                         <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" title="Income paid into this account minus its own expenses: what is left to move to the other accounts">
                           <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Remaining to move</span>
-                          <span class="text-base font-black" [class]="availableOf(account.id) < 0 ? 'text-rose-600' : 'text-indigo-900'" data-testid="remaining-to-move">{{ pounds(availableOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</span>
+                          <span class="text-base font-black" [class]="availableOf(account.id) < 0 ? 'text-rose-600' : 'text-indigo-900'" data-testid="remaining-to-move">{{ money(availableOf(account.id)) }}</span>
                         </div>
                       }
                       @for (entry of entriesFor(account.id, 'expense'); track entry.key) {
-                        <div class="flex h-10 items-center gap-2 rounded-xl border px-2.5 focus-within:ring-2 focus-within:ring-indigo-100" [class]="entry.isCustom ? 'border-dashed border-indigo-300 bg-indigo-50/30' : entry.key === 'savings' ? 'border-emerald-200 bg-emerald-50' : 'border-slate-200'">
+                        <div #box class="flex h-10 items-center gap-1.5 rounded-xl border px-2 focus-within:ring-2 focus-within:ring-indigo-100" [class]="expenseClass(entry)" (dragover)="overEntry($event, entry)" (drop)="dropOnEntry($event, account.id, entry)">
+                          <button type="button" draggable="true" class="h-7 w-4 shrink-0 cursor-grab text-sm leading-none text-slate-300 hover:text-slate-600 focus:text-slate-600 focus:outline-none" (dragstart)="startDrag($event, entry, box)" (dragend)="endDrag()" (keydown)="onHandleKey($event, entry, account)" [attr.aria-label]="'Move ' + entry.label" [attr.title]="dragHint(entry)">⠿</button>
                           @if (entry.isCustom) {
                             <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Custom field name" />
                             <select class="h-6 w-[86px] shrink-0 rounded-md border border-slate-200 bg-white px-1 text-[10px] font-semibold text-slate-500" [ngModel]="entry.countsToward" (ngModelChange)="setCountsToward(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="Make this expense count toward one of the totals on the right">
@@ -187,11 +206,11 @@ function todayKey(): string {
                               @for (b of state.balances; track b.key) { <option [ngValue]="b.key">{{ shortLabel(b) }}</option> }
                             </select>
                           } @else {
-                            <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider" [class]="entry.key === 'savings' ? 'text-emerald-700' : 'text-slate-500'">{{ entry.label }}</span>
+                            <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider" [class]="expenseLabelClass(entry)">{{ entry.label }}</span>
                           }
                           <span class="text-sm font-bold text-slate-400">£</span>
                           <input class="w-20 border-0 bg-transparent text-right text-base font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
-                          <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label">×</button>
+                          <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label" [attr.title]="'Removes the ' + entry.label + ' line from this month'">×</button>
                         </div>
                       } @empty {
                         @if (!showsRemainingToMove(account)) {
@@ -202,8 +221,8 @@ function todayKey(): string {
                   </div>
 
                   <dl class="mt-2 grid grid-cols-2 gap-2 border-t border-slate-100 pt-2 text-center">
-                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700" data-testid="account-in">{{ pounds(inOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
-                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">Out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ pounds(outOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id)) }}</dd></div>
+                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">Out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ money(outOf(account.id)) }}</dd></div>
                   </dl>
                 </article>
               }
@@ -215,8 +234,8 @@ function todayKey(): string {
           <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="Month totals">
             <div class="border-b border-slate-200 px-4 py-3"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Month totals</p></div>
             <dl class="divide-y divide-slate-100 px-4">
-              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-lg font-black text-slate-950">{{ pounds(totals.incomePence) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
-              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-lg font-black text-slate-950">{{ pounds(totals.outgoingPence) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-lg font-black text-slate-950">{{ money(totals.incomePence) }}</dd></div>
+              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-lg font-black text-slate-950">{{ money(totals.outgoingPence) }}</dd></div>
 
               @for (b of state.balances; track b.key) {
                 <div class="py-3">
@@ -226,19 +245,41 @@ function todayKey(): string {
                   </div>
                   <dd class="mt-1 text-right text-lg font-black" [class]="totalColour(b)">
                     @if (editing !== b.key) {
-                      {{ pounds(finalOf(b)) | currency:'GBP':'symbol':'1.0-2' }}
+                      {{ money(finalOf(b)) }}
                     } @else {
                       <span class="mr-1 text-sm">£</span>
                       <input class="w-24 border-b border-slate-300 bg-transparent text-right text-lg font-black outline-none" type="number" step="0.01" [(ngModel)]="draft" (keyup.enter)="saveEdit(b)" (keyup.escape)="cancelEdit()" [attr.aria-label]="'New starting ' + totalLabel(b)" />
-                      <button type="button" class="ml-2 rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white" (click)="saveEdit(b)">Save</button>
-                      <button type="button" class="ml-1 h-6 w-6 rounded-md text-sm text-slate-400 hover:bg-slate-100" (click)="cancelEdit()" aria-label="Cancel edit">×</button>
+                      <button type="button" class="ml-2 rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white" (click)="saveEdit(b)" title="Uses this as the amount the total starts the month at. Pressing Enter in the box does the same.">Save</button>
+                      <button type="button" class="ml-1 h-6 w-6 rounded-md text-sm text-slate-400 hover:bg-slate-100" (click)="cancelEdit()" aria-label="Cancel edit" title="Leaves the starting amount as it was (Esc)">×</button>
                     }
                   </dd>
                   <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400" data-testid="starts-at">
-                    Starts at {{ pounds(startOf(b)) | currency:'GBP':'symbol':'1.0-2' }}
+                    Previous month {{ money(startOf(b)) }}
                     @if (b.baseManual) {
                       · set by you
                       <button type="button" class="font-bold text-indigo-600 hover:underline" (click)="useCarriedForward(b)" title="Go back to starting from last month's total">use last month's total</button>
+                    }
+                  </p>
+
+                  <!-- What a payment actually took off, once the month's interest is covered -->
+                  @if (interestOf(b) > 0) {
+                    <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-500" data-testid="interest-split">
+                      <span class="text-amber-700">interest {{ money(interestOf(b)) }}</span>
+                      ·
+                      <span [class]="capitalOf(b) > 0 ? 'text-emerald-700' : 'text-rose-600'">{{ money(capitalOf(b)) }} off</span>
+                      of {{ money(paidOf(b)) }} paid
+                    </p>
+                  }
+
+                  <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400">
+                    @if (editingRate !== b.key) {
+                      <button type="button" class="hover:underline" [class]="b.annualRate > 0 ? 'text-indigo-600' : 'text-slate-400'" (click)="beginRateEdit(b)" [attr.title]="rateHint(b)">
+                        @if (b.annualRate > 0) { {{ b.annualRate }}% a year } @else { add an interest rate }
+                      </button>
+                    } @else {
+                      <input class="w-16 border-b border-slate-300 bg-transparent text-right font-black outline-none" type="number" min="0" max="100" step="0.01" [(ngModel)]="rateDraft" (keyup.enter)="saveRate(b)" (keyup.escape)="cancelRateEdit()" [attr.aria-label]="totalLabel(b) + ' interest rate, percent a year'" />% a year
+                      <button type="button" class="ml-1 rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-bold text-white" (click)="saveRate(b)" title="Use this rate. Each month's interest is the amount owed times a twelfth of it, and only what a payment leaves over comes off the debt.">Save</button>
+                      <button type="button" class="ml-1 text-sm text-slate-400 hover:text-slate-700" (click)="cancelRateEdit()" aria-label="Cancel rate edit" title="Leave the rate as it was (Esc)">×</button>
                     }
                   </p>
                 </div>
@@ -247,13 +288,27 @@ function todayKey(): string {
 
             <div class="px-4 py-4 text-white" [class]="totals.remainingPence < 0 ? 'bg-rose-700' : 'bg-emerald-600'" aria-label="Pocket money remaining">
               <p class="text-[10px] font-bold uppercase tracking-[0.18em] text-white/70">Pocket money remaining</p>
-              <p class="mt-1 text-3xl font-black tracking-tight">{{ pounds(totals.remainingPence) | currency:'GBP':'symbol':'1.0-2' }}</p>
+              <p class="mt-1 text-3xl font-black tracking-tight">{{ money(totals.remainingPence) }}</p>
               <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-black/20"><div class="h-full rounded-full bg-white" [style.width.%]="remainingPercentage"></div></div>
             </div>
           </section>
         </aside>
       </div>
 
+      @if (overviewOpen) {
+        <app-overview-dialog
+          [columns]="overviewColumns"
+          [rows]="overviewRows"
+          [canGoBack]="canOverviewBack"
+          [canGoForward]="canOverviewForward"
+          (shift)="shiftOverview($event)"
+          (close)="overviewOpen = false"
+        />
+      }
+
+      @if (infoOpen) {
+        <app-info-dialog (close)="infoOpen = false" />
+      }
     </main>
   `,
 })
@@ -273,6 +328,20 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected blockedMessage = '';
   protected editing: Balance['key'] | null = null;
   protected draft = 0;
+  protected editingRate: Balance['key'] | null = null;
+  protected rateDraft = 0;
+
+  protected infoOpen = false;
+  protected overviewOpen = false;
+  protected overviewColumns: OverviewColumn[] = [];
+  protected overviewRows: OverviewRow[] = [];
+  /** First of the six months on show in the overview. */
+  private overviewStart = '';
+
+  /** The expense being dragged, and where it would land: before a line, or last in an account. */
+  private draggingKey: string | null = null;
+  private dropBefore: string | null = null;
+  protected dropList: string | null = null;
 
   constructor() {
     // Load saved months whenever the signed-in user changes (also on first render).
@@ -319,8 +388,18 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.snapshots.has(shiftMonth(this.currentKey, -1));
   }
 
+  /** There is something for "Clear all" to clear. */
+  protected get hasAmounts(): boolean {
+    return this.state.entries.some((e) => toPence(e.amount) > 0);
+  }
+
   protected pounds(pence: number): number {
     return pence / 100;
+  }
+
+  /** Every amount on the page goes through here, so they all read the same way. */
+  protected money(pence: number): string {
+    return formatMoney(pence);
   }
 
   protected inOf(id: string): number {
@@ -383,7 +462,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   private static readonly TOTALS: Record<Balance['key'], { long: string; short: string; colour: string }> = {
     savings: { long: 'Savings total', short: 'Savings', colour: 'text-emerald-700' },
     tax_saved: { long: 'Tax saved total', short: 'Tax saved', colour: 'text-amber-700' },
-    credit_card: { long: 'Credit card remaining', short: 'Credit card', colour: 'text-indigo-700' },
+    credit_card: { long: 'Credit card remaining', short: 'Credit card', colour: 'text-rose-600' },
     mortgage: { long: 'Mortgage remaining', short: 'Mortgage', colour: 'text-sky-700' },
   };
 
@@ -457,6 +536,11 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.markChanged();
   }
 
+  protected removeAccountHint(account: Account): string {
+    const fallback = this.state.accounts.find((a) => a.id !== account.id);
+    return `Removes ${account.name}. Its own custom expenses go with it; the built-in lines and any income move to ${fallback?.name ?? 'the first account'}.`;
+  }
+
   protected addEntry(accountId: string, kind: EntryKind): void {
     this.state.entries.push({
       kind,
@@ -476,6 +560,129 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.markChanged();
   }
 
+  // ---- expense boxes: colours and dragging ---------------------------------------------------
+  /** Savings is pale green and the credit card pale red, matching the totals they feed. */
+  protected expenseClass(entry: Entry): string {
+    const tint = entry.isCustom
+      ? 'border-dashed border-indigo-300 bg-indigo-50/30'
+      : entry.key === 'savings'
+        ? 'border-emerald-200 bg-emerald-50'
+        : entry.key === 'credit_card'
+          ? 'border-rose-200 bg-rose-50'
+          : 'border-slate-200';
+    const dragging = this.draggingKey === entry.key ? ' opacity-40' : '';
+    const landing = this.dropBefore === entry.key ? ' ring-2 ring-indigo-400' : '';
+    return tint + dragging + landing;
+  }
+
+  protected expenseLabelClass(entry: Entry): string {
+    if (entry.key === 'savings') return 'text-emerald-700';
+    if (entry.key === 'credit_card') return 'text-rose-700';
+    return 'text-slate-500';
+  }
+
+  protected dragHint(entry: Entry): string {
+    return `Drag ${entry.label} by this handle to reorder it or drop it into another account. With the keyboard: Alt + ↑ or ↓ reorders it, Alt + ← or → moves it to the account beside this one.`;
+  }
+
+  /**
+   * Only the handle is draggable, so the amount and name boxes still select text as usual. The drag
+   * image is the whole line rather than the handle alone.
+   */
+  protected startDrag(event: DragEvent, entry: Entry, box: HTMLElement): void {
+    this.draggingKey = entry.key;
+    const data = event.dataTransfer;
+    if (!data) return;
+    data.effectAllowed = 'move';
+    data.setData('text/plain', entry.label);
+    data.setDragImage(box, 16, box.offsetHeight / 2);
+  }
+
+  protected endDrag(): void {
+    this.draggingKey = null;
+    this.dropBefore = null;
+    this.dropList = null;
+  }
+
+  /** Over a line: the dragged one would take its place, pushing it down. */
+  protected overEntry(event: DragEvent, entry: Entry): void {
+    if (!this.draggingKey) return;
+    event.preventDefault();
+    event.stopPropagation(); // the account below would otherwise claim the drop as "last"
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.dropBefore = entry.key;
+    this.dropList = null;
+  }
+
+  protected dropOnEntry(event: DragEvent, accountId: string, entry: Entry): void {
+    if (!this.draggingKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.moveTo(this.draggingKey, accountId, entry.key);
+  }
+
+  /** Anywhere else in an account's "Money out" list: the dragged line goes last. */
+  protected overAccount(event: DragEvent, accountId: string): void {
+    if (!this.draggingKey) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.dropList = accountId;
+    this.dropBefore = null;
+  }
+
+  protected dropOnAccount(event: DragEvent, accountId: string): void {
+    if (!this.draggingKey) return;
+    event.preventDefault();
+    this.moveTo(this.draggingKey, accountId, null);
+  }
+
+  /** Alt and the arrow keys do the same move without a mouse, from the handle. */
+  protected onHandleKey(event: KeyboardEvent, entry: Entry, account: Account): void {
+    if (!event.altKey) return;
+    const siblings = this.entriesFor(account.id, 'expense');
+    const here = siblings.findIndex((e) => e.key === entry.key);
+    const accounts = this.state.accounts;
+    const account_ = accounts.findIndex((a) => a.id === account.id);
+
+    switch (event.key) {
+      case 'ArrowUp':
+        if (here > 0) this.moveTo(entry.key, account.id, siblings[here - 1].key);
+        break;
+      case 'ArrowDown':
+        // Past the line below, which means before the one after it, or last.
+        if (here < siblings.length - 1) this.moveTo(entry.key, account.id, siblings[here + 2]?.key ?? null);
+        break;
+      case 'ArrowLeft':
+        if (account_ > 0) this.moveTo(entry.key, accounts[account_ - 1].id, null);
+        break;
+      case 'ArrowRight':
+        if (account_ < accounts.length - 1) this.moveTo(entry.key, accounts[account_ + 1].id, null);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  private moveTo(key: string, accountId: string, beforeKey: string | null): void {
+    this.endDrag();
+    if (moveExpense(this.state, key, accountId, beforeKey)) this.markChanged();
+  }
+
+  /**
+   * Empties every amount on the month, income and expenses alike. The totals are left where the
+   * month started — what this month had added to them comes off again, and they keep the figure
+   * carried in from last month rather than being wiped.
+   */
+  protected clearAll(): void {
+    clearAmounts(this.state);
+    this.editing = null;
+    this.markChanged();
+    this.saveMessage =
+      'Cleared every income and expense amount. The totals are back to what this month started at. Press Save month to keep it, or Discard to undo.';
+  }
+
   protected startOf(b: Balance): number {
     return toSignedPence(b.base);
   }
@@ -483,6 +690,48 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected beginEdit(b: Balance): void {
     this.draft = b.base;
     this.editing = b.key;
+  }
+
+  // ---- interest ------------------------------------------------------------------------------
+  /** This month's interest on the total, charged only in a month that pays something against it. */
+  protected interestOf(b: Balance): number {
+    return this.totals.balancesInterestPence[b.key] ?? 0;
+  }
+
+  /** What the month's lines put against the total before interest took its share. */
+  protected paidOf(b: Balance): number {
+    return -(this.totals.balancesDeltaPence[b.key] ?? 0) + this.interestOf(b);
+  }
+
+  /** What actually came off the debt: the payment less the interest it had to cover first. */
+  protected capitalOf(b: Balance): number {
+    return this.paidOf(b) - this.interestOf(b);
+  }
+
+  protected rateHint(b: Balance): string {
+    const monthly = this.pounds(monthlyInterestPence(b)).toLocaleString('en-GB', {
+      style: 'currency',
+      currency: 'GBP',
+    });
+    return b.annualRate > 0
+      ? `${b.annualRate}% a year on ${this.totalLabel(b)}, which is ${monthly} of interest this month on what it starts at. A payment covers that first, and only the rest comes off the debt. Click to change it.`
+      : `Give ${this.totalLabel(b)} the interest rate it charges, and a payment will come off it by what is left once the month's interest is covered — the capital. Leave it at 0 and the whole payment comes off.`;
+  }
+
+  protected beginRateEdit(b: Balance): void {
+    this.rateDraft = b.annualRate;
+    this.editingRate = b.key;
+  }
+
+  protected saveRate(b: Balance): void {
+    const rate = Number(this.rateDraft);
+    b.annualRate = Number.isFinite(rate) && rate > 0 ? Math.min(rate, 100) : 0;
+    this.editingRate = null;
+    this.markChanged();
+  }
+
+  protected cancelRateEdit(): void {
+    this.editingRate = null;
   }
 
   /**
@@ -524,7 +773,8 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected onEnter(event: Event): void {
     const e = event as KeyboardEvent;
     const target = e.target as HTMLElement | null;
-    if (!this.dirty || this.saveState === 'saving' || this.editing !== null || e.isComposing) return;
+    if (this.dialogOpen) return;
+    if (!this.dirty || this.saveState === 'saving' || this.editing !== null || this.editingRate !== null || e.isComposing) return;
     if (target?.closest('form, button, select, textarea, a')) return;
     e.preventDefault();
     void this.saveMonth();
@@ -536,11 +786,84 @@ export class MonthWorkspaceComponent implements DoCheck {
     if (this.dirty) event.preventDefault();
   }
 
+  /** Left and right step through the months — unless a dialog is open, or Alt is moving an expense. */
   @HostListener('window:keydown', ['$event'])
   protected onKey(event: KeyboardEvent): void {
+    if (this.dialogOpen || event.altKey || event.ctrlKey || event.metaKey) return;
     if ((event.target as HTMLElement | null)?.matches('input, select, textarea, [contenteditable="true"]')) return;
     if (event.key === 'ArrowLeft') this.previousMonth();
     if (event.key === 'ArrowRight') this.nextMonth();
+  }
+
+  protected get dialogOpen(): boolean {
+    return this.overviewOpen || this.infoOpen;
+  }
+
+  // ---- six months overview -------------------------------------------------------------------
+  /** Opens on the five months before the one on screen, with it last. */
+  protected openOverview(): void {
+    this.overviewStart = shiftMonth(this.currentKey, -5);
+    this.buildOverview();
+    this.overviewOpen = true;
+  }
+
+  /** One month on or back: a month joins one side and the far column drops off. */
+  protected shiftOverview(by: number): void {
+    const next = shiftMonth(this.overviewStart, by);
+    const { first, last } = this.overviewBounds;
+    if (next < first || next > last) return;
+    this.overviewStart = next;
+    this.buildOverview();
+  }
+
+  protected get canOverviewBack(): boolean {
+    return this.overviewStart > this.overviewBounds.first;
+  }
+
+  protected get canOverviewForward(): boolean {
+    return this.overviewStart < this.overviewBounds.last;
+  }
+
+  /**
+   * How far the window may scroll: back until the earliest month we hold is the last column, on
+   * until the latest is the first. There is nothing to see beyond that in either direction.
+   */
+  private get overviewBounds(): { first: string; last: string } {
+    const keys = [...this.snapshots.keys(), this.currentKey];
+    return {
+      first: shiftMonth(keys.reduce((a, b) => (b < a ? b : a)), -5),
+      last: keys.reduce((a, b) => (b > a ? b : a)),
+    };
+  }
+
+  /**
+   * The month on screen is read live, unsaved changes included; the rest come from what was loaded.
+   * A month we hold nothing for shows dashes rather than zeros, which would read as a real figure.
+   */
+  private buildOverview(): void {
+    const keys = Array.from({ length: 6 }, (_, i) => shiftMonth(this.overviewStart, i));
+    const totals = keys.map((key) => {
+      const source = key === this.currentKey ? this.state : this.snapshots.get(key);
+      return source ? calculateMonth(source) : null;
+    });
+
+    this.overviewColumns = keys.map((key) => ({
+      key,
+      label: monthShortLabel(key),
+      status: key === this.currentKey && this.dirty ? 'Editing' : this.savedMonths.has(key) ? 'Saved' : this.snapshots.has(key) || key === this.currentKey ? 'Draft' : '',
+      current: key === this.currentKey,
+    }));
+
+    this.overviewRows = [
+      { label: 'Total income', colour: 'text-slate-900', values: totals.map((t) => t?.incomePence ?? null) },
+      { label: 'Total outgoing', colour: 'text-slate-900', values: totals.map((t) => t?.outgoingPence ?? null) },
+      { label: 'Pocket money', colour: '', emphasis: true, signed: true, values: totals.map((t) => t?.remainingPence ?? null) },
+      ...this.state.balances.map((b) => ({
+        label: this.totalLabel(b),
+        colour: this.totalColour(b),
+        values: totals.map((t) => (t ? (t.balancesFinalPence[b.key] ?? 0) : null)),
+      })),
+    ];
   }
 
   protected previousMonth(): void {
@@ -579,6 +902,7 @@ export class MonthWorkspaceComponent implements DoCheck {
 
     this.dirty = true;
     this.editing = null;
+    this.editingRate = null;
     this.saveState = 'idle';
     this.blockedMessage = '';
     this.saveMessage = `Copied the amounts from ${monthLabel(previous.month)}. Review them, then press Save month.`;
@@ -594,6 +918,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.state = snapshot ? cloneMonth(snapshot) : this.freshMonth(key);
     this.dirty = false;
     this.editing = null;
+    this.editingRate = null;
     this.saveState = 'idle';
     this.saveMessage = '';
     this.blockedMessage = '';
@@ -629,12 +954,15 @@ export class MonthWorkspaceComponent implements DoCheck {
       try {
         const result = await this.api.saveMonth(buildMonthPayload(state));
         if (result.status === 'failed') throw new Error(result.error ?? 'The server rejected this month');
-        message =
-          result.status === 'pending'
-            ? 'Accepted. Still processing in the background.'
-            : result.status === 'superseded'
-              ? 'A newer save already exists for this month.'
-              : 'Saved.';
+        // Still pending once the polling is over means the server took the month but never
+        // confirmed it. It is not saved, and saying otherwise would leave the month looking
+        // stored while later months go on carrying forward a figure the server never wrote.
+        if (result.status === 'pending') {
+          throw new Error(
+            'The server took this month but has not confirmed it. Nothing has been saved — your changes are still here, so try again in a moment.',
+          );
+        }
+        message = result.status === 'superseded' ? 'A newer save already exists for this month.' : 'Saved.';
       } catch (err) {
         this.saveState = 'error';
         this.saveMessage = err instanceof Error ? err.message : 'Could not save. Your changes are kept.';
@@ -687,10 +1015,12 @@ export class MonthWorkspaceComponent implements DoCheck {
       const next = cloneMonth(saved);
       next.month = nextKey;
       next.revision = 0;
-      // Balances carry forward, and so does the income, but no expense amount does: each month's
-      // spending is entered fresh. "Copy to next month" is the explicit way to carry figures over.
+      // Balances carry forward, and so does plain income, but no amount that moved a total does:
+      // an expense, or an income box pointed at a pot, is this month's own. Its movement is
+      // already inside the balance carried across, so bringing the amount over would apply it
+      // twice. "Copy from previous month" is the explicit way to carry figures over.
       this.carryBalances(next, totals, this.snapshots.get(nextKey));
-      for (const e of next.entries) if (e.kind === 'expense') e.amount = 0;
+      for (const e of next.entries) if (!carriesToNextMonth(e)) e.amount = 0;
       this.snapshots.set(nextKey, next);
     }
 
@@ -711,6 +1041,12 @@ export class MonthWorkspaceComponent implements DoCheck {
     }
     try {
       const months = await this.api.loadMonths();
+      // Each month starts where the one before it finished, so that is worked out here rather
+      // than taken on trust: a figure stored before a total learned to follow a line, or while
+      // this month was not loaded, would otherwise keep every month after it out by the same
+      // amount. A start typed by hand is left alone. It is only put back on the server when the
+      // month is next saved.
+      rebaseFromPreviousMonths(months);
       for (const m of months) this.snapshots.set(m.month, m);
       // Drafts (carried-forward months nobody saved yet) have revision 0.
       for (const m of months) if (m.revision > 0) this.savedMonths.add(m.month);

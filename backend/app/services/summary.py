@@ -49,6 +49,8 @@ class _Balance(Protocol):
     def key(self) -> str: ...
     @property
     def base_pence(self) -> int: ...
+    @property
+    def annual_rate_bp(self) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -56,7 +58,8 @@ class MonthTotals:
     income_pence: int
     outgoing_pence: int
     remaining_pence: int  # "pocket money": income minus everything that left
-    balances_delta: dict[str, int]
+    balances_delta: dict[str, int]  # what the month's lines moved, interest included
+    balances_interest: dict[str, int]  # the interest part of that
     balances_final: dict[str, int]
 
 
@@ -79,6 +82,19 @@ def balance_direction(entry: _Entry, key: str) -> int:
     return -1 if key in REDUCING_BALANCES else 1
 
 
+def monthly_interest(base_pence: int, annual_rate_bp: int) -> int:
+    """One month's interest on what is owed: the opening balance times a twelfth of the rate.
+
+    The rate is in basis points a year (291 = 2.91%), so 2.91% on 20,573,300p is 49,890p. Interest
+    is charged on what the month opens with, before anything is paid off it, which is how a lender
+    bills it. A total with no rate, or one not in debt, is charged nothing. Mirror of
+    `monthlyInterestPence` in the frontend's month-calc.ts.
+    """
+    if annual_rate_bp <= 0:
+        return 0
+    return round(max(0, base_pence) * annual_rate_bp / 120_000)
+
+
 def balance_final(key: str, base_pence: int, delta_pence: int) -> int:
     """`delta_pence` is signed, so the total's own direction is already in it."""
     return base_pence + delta_pence
@@ -94,6 +110,9 @@ def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> 
     """
     income = outgoing = 0
     deltas = dict.fromkeys(BALANCE_KEYS, 0)
+    # Totals this month put something against: only those are charged their month of interest, so
+    # a month left empty does not quietly grow the mortgage before its payment has been entered.
+    paid: set[str] = set()
     for entry in entries:
         linked = linked_balance(entry)
         if entry.kind == "expense":
@@ -104,6 +123,18 @@ def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> 
                 outgoing += entry.amount_pence
         if linked:
             deltas[linked] += balance_direction(entry, linked) * entry.amount_pence
+            # An empty box is a line waiting to be filled in, not a payment: no interest.
+            if entry.amount_pence > 0:
+                paid.add(linked)
+
+    # Interest is added to what is owed, so a payment only comes off the debt by what is left of
+    # it once the month's interest is covered: that remainder is the capital repaid.
+    interest = {
+        b.key: monthly_interest(b.base_pence, b.annual_rate_bp) if b.key in paid else 0
+        for b in balances
+    }
+    for key, charged in interest.items():
+        deltas[key] = deltas.get(key, 0) + charged
 
     finals = {b.key: balance_final(b.key, b.base_pence, deltas.get(b.key, 0)) for b in balances}
     return MonthTotals(
@@ -111,5 +142,6 @@ def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> 
         outgoing_pence=outgoing,
         remaining_pence=income - outgoing,
         balances_delta={key: deltas.get(key, 0) for key in finals},
+        balances_interest={key: interest.get(key, 0) for key in finals},
         balances_final=finals,
     )

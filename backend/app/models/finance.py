@@ -135,6 +135,11 @@ class MonthBalance(Base):
     base_is_manual: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # Interest the debt charges, in basis points a year (291 = 2.91%), 0 for one charging none.
+    # A payment covers the month's interest first; only what is left comes off what is owed.
+    annual_rate_bp: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     # Account the money moves out of (e.g. the Barclays account paying the card).
     account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"), nullable=True)
 

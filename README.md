@@ -20,6 +20,7 @@ Angular  polls GET /api/commands/{id}  (pending -> succeeded)
 - **Custom fields are rows, not columns**: `month_entries` has `key`, `label`, `is_custom`, `account_id`, `amount_pence`. Adding a field never needs a migration.
 - Money is integer pence. A saved month is never rewritten by carry-forward.
 - An account can be **funded from** another: it shows a read-only "Move to here" equal to its own expenses, and the funding account shows "Move to <name>". Transfers never change month totals.
+- Expenses are **dragged by their handle** between accounts and into any order (Alt + arrow keys without a mouse); the order is the `position` the payload sends. **Clear all** zeroes every amount and leaves each total at the figure the month started from. A **6 months overview** reads six months of totals side by side, and the **i** button explains the whole page.
 - Register/login are synchronous (JWT returned immediately) and publish `user.registered` / `user.logged_in` as side-effect events.
 
 ## Run locally

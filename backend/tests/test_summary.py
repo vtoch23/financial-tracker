@@ -15,6 +15,7 @@ class Entry:
 class Balance:
     key: str
     base_pence: int
+    annual_rate_bp: int = 0  # basis points a year: 291 is 2.91%, 0 charges no interest
 
 
 def expense(key: str, amount: int, meta: dict[str, object] | None = None) -> Entry:
@@ -154,3 +155,65 @@ def test_an_expense_naming_a_total_is_still_money_out() -> None:
     assert (totals.income_pence, totals.outgoing_pence) == (378400, 200000)
     assert totals.remaining_pence == 178400
     assert totals.balances_final["savings"] == 200000
+
+
+# A mortgage of £205,733 at 2.91% a year, paying £900 a month.
+MORTGAGE = Balance("mortgage", 20_573_300, 291)
+
+
+def test_a_mortgage_payment_covers_the_interest_first_and_the_rest_comes_off() -> None:
+    """2.91% of £205,733 is £5,986.83 a year, so £498.90 this month; £401.10 of the £900 is capital."""
+    totals = calculate_month(
+        [expense("c_mortgage", 90000, {"countsToward": "mortgage"})], [MORTGAGE]
+    )
+    assert totals.balances_interest["mortgage"] == 49890
+    assert totals.balances_delta["mortgage"] == -90000 + 49890  # what came off what is owed
+    assert totals.balances_final["mortgage"] == 20_573_300 - 40110
+    assert totals.outgoing_pence == 90000  # the whole payment still left the account
+
+
+def test_interest_is_charged_once_however_many_payments_there_are() -> None:
+    totals = calculate_month(
+        [
+            expense("c_mortgage", 90000, {"countsToward": "mortgage"}),
+            expense("c_overpay", 10000, {"countsToward": "mortgage"}),
+        ],
+        [MORTGAGE],
+    )
+    assert totals.balances_interest["mortgage"] == 49890
+    assert totals.balances_final["mortgage"] == 20_573_300 + 49890 - 100000
+
+
+def test_a_month_that_pays_nothing_is_charged_no_interest() -> None:
+    """A month waiting to be filled in must not quietly grow the debt.
+
+    The mortgage box carries into each new month empty, so an empty box is a line waiting for its
+    amount, not a payment of nothing.
+    """
+    for lines in ([expense("rent", 100000)], [expense("c_mortgage", 0, {"countsToward": "mortgage"})]):
+        totals = calculate_month(lines, [MORTGAGE])
+        assert totals.balances_interest["mortgage"] == 0
+        assert totals.balances_final["mortgage"] == 20_573_300
+
+
+def test_a_payment_smaller_than_the_interest_grows_the_debt() -> None:
+    totals = calculate_month(
+        [expense("c_mortgage", 10000, {"countsToward": "mortgage"})], [MORTGAGE]
+    )
+    assert totals.balances_final["mortgage"] == 20_573_300 + 49890 - 10000
+
+
+def test_no_rate_means_the_whole_payment_comes_off_as_before() -> None:
+    totals = calculate_month(
+        [expense("c_mortgage", 90000, {"countsToward": "mortgage"})], [Balance("mortgage", 20_573_300)]
+    )
+    assert totals.balances_interest["mortgage"] == 0
+    assert totals.balances_final["mortgage"] == 20_573_300 - 90000
+
+
+def test_a_card_can_charge_interest_too_and_a_pot_in_credit_is_charged_none() -> None:
+    card = calculate_month([expense("credit_card", 30000)], [Balance("credit_card", 90000, 1999)])
+    assert card.balances_interest["credit_card"] == round(90000 * 1999 / 120_000)
+    # An overpaid card is owed nothing, so there is nothing to charge interest on.
+    overpaid = calculate_month([expense("credit_card", 100)], [Balance("credit_card", -5000, 1999)])
+    assert overpaid.balances_interest["credit_card"] == 0

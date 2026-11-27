@@ -1,6 +1,6 @@
-import { accountTotals, applyLayout, applyLayoutToLaterMonths, balanceDirection, calculateMonth, fillFromMonth, linkedBalance, shiftLaterMonths } from './month-calc';
+import { accountTotals, applyLayout, applyLayoutToLaterMonths, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, monthlyInterestPence, linkedBalance, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths } from './month-calc';
 import { buildMonthPayload } from './month-payload';
-import { MonthState, createEmptyMonth } from './month.model';
+import { Entry, MonthState, createEmptyMonth } from './month.model';
 
 // Same anonymised numbers as backend/tests/test_summary.py: keep both in step.
 const MAIN = 'main';
@@ -23,10 +23,10 @@ const month: MonthState = {
     { kind: 'expense', key: 'credit_card', label: 'Credit card', amount: 300, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null },
   ],
   balances: [
-    { key: 'savings', label: 'Savings', base: 500, baseManual: false },
-    { key: 'tax_saved', label: 'Tax saved', base: 100, baseManual: false },
-    { key: 'credit_card', label: 'Credit card remaining', base: 900, baseManual: false },
-    { key: 'mortgage', label: 'Mortgage remaining', base: 2000, baseManual: false },
+    { key: 'savings', label: 'Savings', base: 500, baseManual: false, annualRate: 0 },
+    { key: 'tax_saved', label: 'Tax saved', base: 100, baseManual: false, annualRate: 0 },
+    { key: 'credit_card', label: 'Credit card remaining', base: 900, baseManual: false, annualRate: 0 },
+    { key: 'mortgage', label: 'Mortgage remaining', base: 2000, baseManual: false, annualRate: 0 },
   ],
 };
 
@@ -106,7 +106,7 @@ describe('account funding', () => {
 
 describe('negative balances', () => {
   it('keeps an overpaid card negative and carries it forward unclamped', () => {
-    const overpaid: MonthState = { ...month, entries: [month.entries[6]], balances: [{ key: 'credit_card', label: 'Card', base: 0, baseManual: false }] };
+    const overpaid: MonthState = { ...month, entries: [month.entries[6]], balances: [{ key: 'credit_card', label: 'Card', base: 0, baseManual: false, annualRate: 0 }] };
     expect(calculateMonth(overpaid).balancesFinalPence['credit_card']).toBe(-30000);
     expect(buildMonthPayload({ ...overpaid, balances: [{ ...overpaid.balances[0], base: -300 }] }).balances[0].basePence).toBe(-30000);
   });
@@ -171,7 +171,7 @@ describe('counts toward and typed starting balances', () => {
     entries: [
       { kind: 'expense', key: 'c_card1', label: 'credit card', amount: payment, accountId: MAIN, isCustom: true, countsToward: 'credit_card', countsTowardDirection: null },
     ],
-    balances: [{ key: 'credit_card', label: 'Credit card remaining', base, baseManual: manual }],
+    balances: [{ key: 'credit_card', label: 'Credit card remaining', base, baseManual: manual, annualRate: 0 }],
   });
 
   it('a custom expense that counts toward the card reduces it', () => {
@@ -354,7 +354,7 @@ describe('income boxes that move a total', () => {
   const withIncome = (...entries: ReturnType<typeof income>[]): MonthState => ({
     ...month,
     entries,
-    balances: [{ key: 'credit_card', label: 'Credit card remaining', base: 676, baseManual: false }],
+    balances: [{ key: 'credit_card', label: 'Credit card remaining', base: 676, baseManual: false, annualRate: 0 }],
   });
 
   it('takes a refund off the credit card, counted in and straight back out', () => {
@@ -396,7 +396,7 @@ describe('income boxes that move a total', () => {
         income('c_refunds', 347, 'credit_card', 'subtract'),
         { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 1949, accountId: CARD, isCustom: true, countsToward: null, countsTowardDirection: null },
       ],
-      balances: [{ key: 'credit_card', label: 'Credit card remaining', base: 676, baseManual: false }],
+      balances: [{ key: 'credit_card', label: 'Credit card remaining', base: 676, baseManual: false, annualRate: 0 }],
     };
     funded.entries[0] = { ...funded.entries[0], accountId: CARD };
 
@@ -435,7 +435,7 @@ describe('the mortgage total', () => {
   const mortgageMonth = (payment: number): MonthState => ({
     ...month,
     entries: [{ kind: 'expense', key: 'c_mortgage', label: 'Mortgage', amount: payment, accountId: MAIN, isCustom: true, countsToward: 'mortgage', countsTowardDirection: null }],
-    balances: [{ key: 'mortgage', label: 'Mortgage remaining', base: 250000, baseManual: false }],
+    balances: [{ key: 'mortgage', label: 'Mortgage remaining', base: 250000, baseManual: false, annualRate: 0 }],
   });
 
   it('is paid down by each mortgage expense, like the credit card', () => {
@@ -455,5 +455,284 @@ describe('the mortgage total', () => {
 
   it('a brand new month starts with the total in place', () => {
     expect(createEmptyMonth('2026-11').balances.map((b) => b.key)).toEqual(['savings', 'tax_saved', 'credit_card', 'mortgage']);
+  });
+});
+
+describe('clear all', () => {
+  it('empties every income and expense amount', () => {
+    const cleared = structuredClone(month);
+    clearAmounts(cleared);
+    expect(cleared.entries.map((e) => e.amount)).toEqual(cleared.entries.map(() => 0));
+    const totals = calculateMonth(cleared);
+    expect(totals.incomePence).toBe(0);
+    expect(totals.outgoingPence).toBe(0);
+    expect(totals.remainingPence).toBe(0);
+  });
+
+  it('takes this month off the totals and leaves them at what it started at', () => {
+    const cleared = structuredClone(month);
+    clearAmounts(cleared);
+    const totals = calculateMonth(cleared);
+    // The month had added 200 to savings and paid 300 off the card: both come back off, and the
+    // starting figures carried in from last month stay.
+    expect(totals.balancesDeltaPence).toEqual({ savings: 0, tax_saved: 0, credit_card: 0, mortgage: 0 });
+    expect(totals.balancesFinalPence).toEqual({ savings: 50000, tax_saved: 10000, credit_card: 90000, mortgage: 200000 });
+  });
+
+  it('keeps a starting figure the user typed in', () => {
+    const cleared = structuredClone(month);
+    cleared.balances[0] = { key: 'savings', label: 'Savings', base: 1234, baseManual: true, annualRate: 0 };
+    clearAmounts(cleared);
+    expect(calculateMonth(cleared).balancesFinalPence['savings']).toBe(123400);
+  });
+});
+
+describe('moving an expense between accounts', () => {
+  const keys = (state: MonthState, accountId: string) =>
+    state.entries.filter((e) => e.kind === 'expense' && e.accountId === accountId).map((e) => e.key);
+
+  it('drops a line into another account, keeping its amount', () => {
+    const state = structuredClone(month);
+    expect(moveExpense(state, 'rent', CARD, null)).toBe(true);
+    expect(keys(state, CARD)).toEqual(['c_massage', 'rent']);
+    expect(keys(state, MAIN)).toEqual(['groceries', 'savings', 'tax', 'credit_card']);
+    expect(state.entries.find((e) => e.key === 'rent')?.amount).toBe(1000);
+    // Moving money out of one account and into another leaves the month's totals alone.
+    expect(calculateMonth(state).outgoingPence).toBe(calculateMonth(month).outgoingPence);
+    expect(accountTotals(calculateMonth(state), CARD).outgoingPence).toBe(5000 + 100000);
+  });
+
+  it('reorders within the same account, in front of the line dropped on', () => {
+    const state = structuredClone(month);
+    expect(moveExpense(state, 'credit_card', MAIN, 'rent')).toBe(true);
+    expect(keys(state, MAIN)).toEqual(['credit_card', 'rent', 'groceries', 'savings', 'tax']);
+  });
+
+  it('sends a line to the end of its own account', () => {
+    const state = structuredClone(month);
+    expect(moveExpense(state, 'rent', MAIN, null)).toBe(true);
+    expect(keys(state, MAIN)).toEqual(['groceries', 'savings', 'tax', 'credit_card', 'rent']);
+  });
+
+  it('answers false, and changes nothing, when the line is dropped where it already is', () => {
+    const state = structuredClone(month);
+    expect(moveExpense(state, 'rent', MAIN, 'groceries')).toBe(false);
+    expect(moveExpense(state, 'rent', MAIN, 'rent')).toBe(false);
+    expect(moveExpense(state, 'credit_card', MAIN, null)).toBe(false);
+    expect(state).toEqual(month);
+  });
+
+  it('leaves the month alone for an unknown line or account', () => {
+    const state = structuredClone(month);
+    expect(moveExpense(state, 'main_income', CARD, null)).toBe(false); // income is not draggable
+    expect(moveExpense(state, 'nope', CARD, null)).toBe(false);
+    expect(moveExpense(state, 'rent', 'gone', null)).toBe(false);
+    expect(state).toEqual(month);
+  });
+
+  it('is sent to the server as the new order, so the move survives a save', () => {
+    const state = structuredClone(month);
+    moveExpense(state, 'rent', CARD, 'c_massage');
+    const moved = buildMonthPayload(state).entries.find((e) => e.key === 'rent');
+    expect(moved?.accountId).toBe(CARD);
+    expect(moved?.position).toBe(buildMonthPayload(state).entries.findIndex((e) => e.key === 'c_massage') - 1);
+  });
+
+  it('follows the user into the later months, like any other layout change', () => {
+    const state = structuredClone(month);
+    moveExpense(state, 'rent', CARD, null);
+    const december = structuredClone({ ...month, month: '2026-12' });
+    applyLayoutToLaterMonths([december], state);
+    expect(december.entries.find((e) => e.key === 'rent')?.accountId).toBe(CARD);
+    expect(december.entries.find((e) => e.key === 'rent')?.amount).toBe(1000); // its own amount stays
+  });
+});
+
+describe('what carries into next month', () => {
+  const refund: Entry = {
+    kind: 'income',
+    key: 'c_refunds',
+    label: 'Refunds',
+    amount: 195,
+    accountId: MAIN,
+    isCustom: true,
+    countsToward: 'credit_card',
+    countsTowardDirection: 'subtract',
+  };
+
+  it('carries a salary, and no amount that moved a total', () => {
+    expect(carriesToNextMonth(month.entries[0])).toBe(true); // Main income
+    expect(carriesToNextMonth(refund)).toBe(false); // income pointed at the card
+    expect(carriesToNextMonth({ ...refund, countsToward: null, countsTowardDirection: null })).toBe(true);
+    expect(carriesToNextMonth(month.entries[1])).toBe(false); // Rent
+    expect(carriesToNextMonth(month.entries[6])).toBe(false); // the Credit card payment
+  });
+
+  /** What the app does when a month is saved: the next one keeps the layout, not the one-offs. */
+  const nextMonth = (saved: MonthState): MonthState => {
+    const totals = calculateMonth(saved);
+    const next = structuredClone(saved);
+    next.month = '2026-12';
+    for (const b of next.balances) b.base = (totals.balancesFinalPence[b.key] ?? 0) / 100;
+    for (const e of next.entries) if (!carriesToNextMonth(e)) e.amount = 0;
+    return next;
+  };
+
+  it('does not take a refund off the credit card a second month running', () => {
+    const november: MonthState = { ...structuredClone(month), entries: [...structuredClone(month.entries), { ...refund }] };
+    // November: 900 carried in, 300 paid off and 195 refunded.
+    expect(calculateMonth(november).balancesFinalPence['credit_card']).toBe(40500);
+
+    const december = nextMonth(november);
+    expect(december.entries.find((e) => e.key === 'c_refunds')?.amount).toBe(0);
+    expect(december.entries.find((e) => e.key === 'main_income')?.amount).toBe(3000);
+    // December starts at what November left and stays there until something is entered.
+    const totals = calculateMonth(december);
+    expect(totals.balancesDeltaPence['credit_card']).toBe(0);
+    expect(totals.balancesFinalPence['credit_card']).toBe(40500);
+  });
+
+  it('takes December\'s own card payment off that carried figure, and nothing else', () => {
+    const november: MonthState = { ...structuredClone(month), entries: [...structuredClone(month.entries), { ...refund }] };
+    const december = nextMonth(november);
+    const payment = december.entries.find((e) => e.key === 'credit_card');
+    if (payment) payment.amount = 200;
+    expect(calculateMonth(december).balancesFinalPence['credit_card']).toBe(40500 - 20000);
+  });
+
+  it('keeps the box, so the layout is where the user left it', () => {
+    const november: MonthState = { ...structuredClone(month), entries: [...structuredClone(month.entries), { ...refund }] };
+    const december = nextMonth(november);
+    const carried = december.entries.find((e) => e.key === 'c_refunds');
+    expect(carried).toEqual({ ...refund, amount: 0 });
+  });
+});
+
+describe('every month starts where the one before it finished', () => {
+  /** A month holding one card payment and one income box that also pays the card down. */
+  const card = (key: string, base: number, payment: number, refund: number, manual = false): MonthState => ({
+    month: key,
+    revision: 1,
+    accounts: [{ id: MAIN, name: 'Main account', kind: 'current', fundedBy: null }],
+    entries: [
+      { kind: 'expense', key: 'credit_card', label: 'Credit card', amount: payment, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null },
+      { kind: 'income', key: 'c_refunds', label: 'Refunds', amount: refund, accountId: MAIN, isCustom: true, countsToward: 'credit_card', countsTowardDirection: 'subtract' },
+    ],
+    balances: [{ key: 'credit_card', label: 'Credit card remaining', base, baseManual: manual, annualRate: 0 }],
+  });
+
+  it('corrects a start stored before the income box counted toward the card', () => {
+    // November really ends at 1,028 - 200 - 347 = 481, but December was stored starting at 828:
+    // the figure November had before its income boxes moved the card.
+    const november = card('2026-11', 1028, 200, 347);
+    const december = card('2026-12', 828, 200, 0);
+    rebaseFromPreviousMonths([december, november]);
+    expect(december.balances[0].base).toBe(481);
+    expect(calculateMonth(december).balancesFinalPence['credit_card']).toBe(28100);
+  });
+
+  it('carries the correction along the chain, month after month', () => {
+    const november = card('2026-11', 1028, 200, 347);
+    const december = card('2026-12', 828, 200, 0);
+    const january = card('2027-01', 628, 0, 0);
+    rebaseFromPreviousMonths([january, november, december]);
+    expect([december.balances[0].base, january.balances[0].base]).toEqual([481, 281]);
+  });
+
+  it('leaves a start the user typed, and the months after it follow that', () => {
+    const november = card('2026-11', 1028, 200, 347);
+    const december = card('2026-12', 900, 100, 0, true); // typed by hand
+    const january = card('2027-01', 0, 0, 0);
+    rebaseFromPreviousMonths([november, december, january]);
+    expect(december.balances[0].base).toBe(900); // untouched
+    expect(january.balances[0].base).toBe(800); // 900 - 100, the typed month's own total
+  });
+
+  it('leaves a month alone when the one before it is missing', () => {
+    const december = card('2026-12', 828, 200, 0);
+    rebaseFromPreviousMonths([december]);
+    expect(december.balances[0].base).toBe(828);
+  });
+
+  it('is a no-op on a chain that already agrees', () => {
+    const november = card('2026-11', 1028, 200, 347);
+    const december = card('2026-12', 481, 200, 0);
+    const before = structuredClone([november, december]);
+    rebaseFromPreviousMonths([november, december]);
+    expect([november, december]).toEqual(before);
+  });
+});
+
+// Same numbers as backend/tests/test_summary.py: a £205,733 mortgage at 2.91%, paying £900.
+describe('interest on what is owed', () => {
+  const mortgage = (payment: number, rate = 2.91, base = 205733): MonthState => ({
+    month: '2026-11',
+    revision: 1,
+    accounts: [{ id: MAIN, name: 'Main account', kind: 'current', fundedBy: null }],
+    entries: [
+      { kind: 'expense', key: 'c_mortgage', label: 'Mortgage', amount: payment, accountId: MAIN, isCustom: true, countsToward: 'mortgage', countsTowardDirection: null },
+    ],
+    balances: [{ key: 'mortgage', label: 'Mortgage remaining', base, baseManual: false, annualRate: rate }],
+  });
+
+  it('works out a month of interest from the annual rate', () => {
+    // 2.91% of £205,733 is £5,986.83 a year, so £498.90 a month.
+    expect(monthlyInterestPence({ base: 205733, annualRate: 2.91 })).toBe(49890);
+    expect(monthlyInterestPence({ base: 205733, annualRate: 0 })).toBe(0);
+    expect(monthlyInterestPence({ base: -5000, annualRate: 2.91 })).toBe(0); // nothing owed
+  });
+
+  it('takes the interest out of the payment and puts the rest against the debt', () => {
+    const totals = calculateMonth(mortgage(900));
+    expect(totals.balancesInterestPence['mortgage']).toBe(49890);
+    expect(totals.balancesFinalPence['mortgage']).toBe(20573300 - 40110); // £401.10 of capital
+    expect(totals.outgoingPence).toBe(90000); // the whole £900 still left the account
+  });
+
+  it('charges the interest once, however many payments go in', () => {
+    const month = mortgage(900);
+    month.entries.push({ kind: 'expense', key: 'c_overpay', label: 'Overpayment', amount: 100, accountId: MAIN, isCustom: true, countsToward: 'mortgage', countsTowardDirection: null });
+    expect(calculateMonth(month).balancesInterestPence['mortgage']).toBe(49890);
+    expect(calculateMonth(month).balancesFinalPence['mortgage']).toBe(20573300 + 49890 - 100000);
+  });
+
+  it('charges nothing in a month that pays nothing, so an empty month never grows the debt', () => {
+    const totals = calculateMonth(mortgage(0));
+    expect(totals.balancesInterestPence['mortgage']).toBe(0);
+    expect(totals.balancesFinalPence['mortgage']).toBe(20573300);
+  });
+
+  it('grows the debt when the payment does not cover the interest', () => {
+    expect(calculateMonth(mortgage(100)).balancesFinalPence['mortgage']).toBe(20573300 + 49890 - 10000);
+  });
+
+  it('puts the whole payment against a total with no rate, as before', () => {
+    const totals = calculateMonth(mortgage(900, 0));
+    expect(totals.balancesInterestPence['mortgage']).toBe(0);
+    expect(totals.balancesFinalPence['mortgage']).toBe(20573300 - 90000);
+  });
+
+  it('sends the rate to the server in basis points', () => {
+    expect(buildMonthPayload(mortgage(900)).balances[0].annualRateBp).toBe(291);
+    expect(buildMonthPayload(mortgage(900, 0)).balances[0].annualRateBp).toBe(0);
+  });
+
+  it('carries the rate into the later months, since it belongs to the debt', () => {
+    const december: MonthState = { ...mortgage(0, 0, 0), month: '2026-12' };
+    applyLayout(december, mortgage(900));
+    expect(december.balances[0].annualRate).toBe(2.91);
+    expect(december.balances[0].base).toBe(0); // the balance is its own, carried from last month
+  });
+
+  it('pays a £205,733 mortgage down month after month, each month costing less in interest', () => {
+    let base = 205733;
+    const months: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const totals = calculateMonth(mortgage(900, 2.91, base));
+      months.push(totals.balancesInterestPence['mortgage']);
+      base = totals.balancesFinalPence['mortgage'] / 100;
+    }
+    expect(months).toEqual([49890, 49793, 49695]); // interest falls as the balance does
+    expect(Math.round(base)).toBe(204527);
   });
 });

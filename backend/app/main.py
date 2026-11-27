@@ -244,6 +244,7 @@ def get_month(
                 "label": b.label,
                 "basePence": b.base_pence,
                 "baseIsManual": b.base_is_manual,
+                "annualRateBp": b.annual_rate_bp,
                 "deltaPence": b.delta_pence,
                 "finalPence": b.final_pence,
             }

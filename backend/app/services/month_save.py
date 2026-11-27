@@ -20,9 +20,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
-from app.schemas.month import MonthSavePayload
+from app.schemas.month import EntryIn, MonthSavePayload
 from app.services.outbox import enqueue_event
-from app.services.summary import calculate_month
+from app.services.summary import calculate_month, linked_balance
 
 logger = structlog.get_logger()
 
@@ -139,6 +139,7 @@ def apply_month_save(
                 label=balance.label,
                 base_pence=balance.base_pence,
                 base_is_manual=balance.base_is_manual,
+                annual_rate_bp=balance.annual_rate_bp,
                 delta_pence=totals.balances_delta[balance.key],
                 final_pence=totals.balances_final[balance.key],
             )
@@ -256,14 +257,27 @@ def _next_month(month: date) -> date:
     return date(month.year + (month.month == 12), month.month % 12 + 1, 1)
 
 
+def _carries_over(entry: EntryIn) -> bool:
+    """Does this line's amount belong to next month too, or only to the month it was entered in?
+
+    Only plain income carries. An expense does not, and neither does income that names a total: a
+    refund that paid the credit card down is a one-off, and the total it moved is already inside
+    the base carried forward. Mirror of `carriesToNextMonth` in the frontend's month-calc.ts.
+    """
+    return entry.kind == "income" and linked_balance(entry) is None
+
+
 def _carry_forward(
     db: Session, user_id: uuid.UUID, command: MonthSavePayload, finals: dict[str, int]
 ) -> None:
-    """Next month becomes a draft: this month's lines, its income, and bases from its finals.
+    """Next month becomes a draft: this month's lines, its plain income, and bases from its finals.
 
-    Expense amounts start at zero, because each month's spending is entered fresh; "Copy from
-    previous month" in the app is the explicit way to bring last month's figures over. Income
-    carries, since a salary rarely changes. A next month that is already saved is never rewritten.
+    Only income that moves nothing but the month's own totals carries over, since a salary rarely
+    changes. Every other amount starts at zero: an expense, because each month's spending is
+    entered fresh, and income that names a total, because that movement is already inside the base
+    carried across and applying the amount again would move the total twice. "Copy from previous
+    month" in the app is the explicit way to bring last month's figures over. A next month that is
+    already saved is never rewritten.
     """
     next_date = _next_month(command.month)
     following = db.scalar(select(Month).where(Month.user_id == user_id, Month.month == next_date))
@@ -294,7 +308,7 @@ def _carry_forward(
             key=entry.key,
             label=entry.label,
             is_custom=entry.is_custom,
-            amount_pence=entry.amount_pence if entry.kind == "income" else 0,
+            amount_pence=entry.amount_pence if _carries_over(entry) else 0,
             account_id=entry.account_id,
             position=entry.position,
             meta=dict(entry.meta),
@@ -313,13 +327,15 @@ def _carry_forward(
                 label=balance.label,
                 base_pence=base,
                 base_is_manual=manual,
+                # The rate belongs to the debt, not to one month, so it comes along.
+                annual_rate_bp=balance.annual_rate_bp,
                 delta_pence=0,
                 final_pence=base,
             )
         )
-        pots.append(_Pot(balance.key, base))
+        pots.append(_Pot(balance.key, base, balance.annual_rate_bp))
 
-    # No expense amounts, so nothing moves the pots: the deltas above stay zero.
+    # Nothing that moves a pot carries an amount, so the deltas above stay zero.
     draft_totals = calculate_month(lines, pots)
     following.total_income_pence = draft_totals.income_pence
     following.total_outgoing_pence = draft_totals.outgoing_pence
@@ -342,6 +358,7 @@ class _Pot:
 
     key: str
     base_pence: int
+    annual_rate_bp: int = 0
 
 
 def _apply_layout_to_later_months(
@@ -373,9 +390,16 @@ def _apply_layout_to_later_months(
         if not rows:
             continue
         balances = list(db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id)))
-        # The bases are untouched here, so before and after differ only in the lines.
-        pots = [_Pot(b.key, b.base_pence) for b in balances]
+        # The bases are untouched here, so before and after differ only in the lines and the rate.
+        pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in balances]
         before = calculate_month([_as_line(r) for r in rows.values()], pots)
+
+        # The rate a debt charges belongs to the debt, not to one month, so it travels with the
+        # layout; the bases do not, as each month carries its own in from the month before it.
+        rates = {b.key: b.annual_rate_bp for b in command.balances}
+        for balance in balances:
+            balance.annual_rate_bp = rates.get(balance.key, balance.annual_rate_bp)
+        pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in balances]
 
         for key, row in rows.items():
             if key not in wanted:
