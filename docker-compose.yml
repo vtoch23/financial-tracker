@@ -65,7 +65,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: ["python", "-m", "app.jobs.month_save"]
+    command: ["python", "-m", "app.jobs", "month.save"]
     profiles: ["jobs"]
     environment:
       <<: *job-env
@@ -80,7 +80,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: ["python", "-m", "app.jobs.user_registered"]
+    command: ["python", "-m", "app.jobs", "user.registered"]
     profiles: ["jobs"]
     environment:
       <<: *job-env
@@ -95,7 +95,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: ["python", "-m", "app.jobs.user_logged_in"]
+    command: ["python", "-m", "app.jobs", "user.logged_in"]
     profiles: ["jobs"]
     environment:
       <<: *job-env
@@ -110,7 +110,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: ["python", "-m", "app.jobs.relay"]
+    command: ["python", "-m", "app.jobs", "relay"]
     profiles: ["jobs"]
     environment:
       <<: *job-env

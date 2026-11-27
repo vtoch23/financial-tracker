@@ -3,26 +3,24 @@ from contextlib import asynccontextmanager
 from datetime import date
 
 import structlog
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core.errors import AppError, ValidationError
 from app.core.logging import configure_logging
 from app.db import SessionLocal, get_db
+from app.jobs import JOBS
 from app.models import Account, Command, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import MonthSavePayload
-from app.services.action_catalog import is_action_enabled
 from app.services.auth import (
-    AuthenticatedUser,
     authenticate_user,
-    get_current_user_from_token,
     refresh_tokens,
     register_user,
+    user_id_from_access_token,
 )
 from app.services.local_transport import deliver_pending
 from app.services.month_save import submit_month_save
@@ -56,24 +54,27 @@ class RefreshPayload(BaseModel):
     refresh_token: str
 
 
-def current_user(request: Request) -> AuthenticatedUser:
-    header = request.headers.get("Authorization", "")
-    user = (
-        get_current_user_from_token(header.split(" ", 1)[1].strip())
-        if header.startswith("Bearer ")
-        else None
-    )
-    if user is None:
-        raise HTTPException(
-            status_code=401, detail={"message": "Missing or invalid bearer token", "details": {}}
-        )
-    return user
+def api_error(status_code: int, message: str) -> HTTPException:
+    """Every error the API returns has the same shape: {"detail": {"message": ...}}."""
+    return HTTPException(status_code=status_code, detail={"message": message, "details": {}})
+
+
+_bearer = HTTPBearer(auto_error=False)
+
+
+def current_user_id(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> uuid.UUID:
+    user_id = user_id_from_access_token(credentials.credentials) if credentials else None
+    if user_id is None:
+        raise api_error(401, "Missing or invalid bearer token")
+    return user_id
 
 
 def _deliver_locally(background: BackgroundTasks) -> None:
     """Local dev only: process outbox rows after the response, in place of relay + jobs."""
     if settings.messaging_mode == "inprocess":
-        background.add_task(lambda: deliver_pending(SessionLocal))
+        background.add_task(deliver_pending, SessionLocal)
 
 
 def _parse_month(month: str) -> date:
@@ -81,9 +82,19 @@ def _parse_month(month: str) -> date:
         year, mon = month.split("-")
         return date(int(year), int(mon), 1)
     except ValueError as exc:
-        raise HTTPException(
-            status_code=422, detail={"message": "month must be YYYY-MM", "details": {}}
-        ) from exc
+        raise api_error(422, "month must be YYYY-MM") from exc
+
+
+def _month_key(month: Month) -> str:
+    return month.month.strftime("%Y-%m")
+
+
+def _totals(month: Month) -> dict:
+    return {
+        "incomePence": month.total_income_pence,
+        "outgoingPence": month.total_outgoing_pence,
+        "remainingPence": month.remaining_pence,
+    }
 
 
 @app.get("/health")
@@ -98,7 +109,7 @@ def register(
     try:
         result = register_user(db, payload.email, payload.password)
     except ValueError as exc:
-        raise ValidationError(str(exc), details={}) from exc
+        raise api_error(400, str(exc)) from exc
     _deliver_locally(background)
     return result
 
@@ -107,9 +118,7 @@ def register(
 def login(payload: Credentials, background: BackgroundTasks, db: Session = Depends(get_db)) -> dict:
     result = authenticate_user(db, payload.email, payload.password)
     if result is None:
-        raise HTTPException(
-            status_code=401, detail={"message": "Invalid email or password", "details": {}}
-        )
+        raise api_error(401, "Invalid email or password")
     _deliver_locally(background)
     return result
 
@@ -119,7 +128,7 @@ def refresh(payload: RefreshPayload) -> dict:
     try:
         return refresh_tokens(payload.refresh_token)
     except ValueError as exc:
-        raise HTTPException(status_code=401, detail={"message": str(exc), "details": {}}) from exc
+        raise api_error(401, str(exc)) from exc
 
 
 @app.post("/api/months/{month}/save", status_code=202)
@@ -128,28 +137,21 @@ def save_month(
     payload: MonthSavePayload,
     background: BackgroundTasks,
     idempotency_key: uuid.UUID = Header(...),
-    user: AuthenticatedUser = Depends(current_user),
+    user_id: uuid.UUID = Depends(current_user_id),
     db: Session = Depends(get_db),
 ) -> dict:
     """Command: validate, record it with an outbox message, return 202. A job persists it."""
     if payload.month != _parse_month(month):
-        raise HTTPException(
-            status_code=422, detail={"message": "path month and body month differ", "details": {}}
-        )
-    if not is_action_enabled("month.save", settings):
-        raise HTTPException(
-            status_code=503,
-            detail={"message": "Saving months is currently disabled", "details": {}},
-        )
+        raise api_error(422, "path month and body month differ")
+    if not JOBS["month.save"].enabled:
+        raise api_error(503, "Saving months is currently disabled")
 
     try:
         command = submit_month_save(
-            db, user_id=uuid.UUID(user["id"]), idempotency_key=idempotency_key, payload=payload
+            db, user_id=user_id, idempotency_key=idempotency_key, payload=payload
         )
     except PermissionError as exc:
-        raise HTTPException(
-            status_code=409, detail={"message": "Idempotency key already used", "details": {}}
-        ) from exc
+        raise api_error(409, "Idempotency key already used") from exc
     db.commit()
     _deliver_locally(background)
     return {"commandId": str(command.id), "status": command.status}
@@ -158,12 +160,12 @@ def save_month(
 @app.get("/api/commands/{command_id}")
 def get_command(
     command_id: uuid.UUID,
-    user: AuthenticatedUser = Depends(current_user),
+    user_id: uuid.UUID = Depends(current_user_id),
     db: Session = Depends(get_db),
 ) -> dict:
     command = db.get(Command, command_id)
-    if command is None or str(command.user_id) != user["id"]:
-        raise HTTPException(status_code=404, detail={"message": "Command not found", "details": {}})
+    if command is None or command.user_id != user_id:
+        raise api_error(404, "Command not found")
     return {
         "commandId": str(command.id),
         "type": command.type,
@@ -174,37 +176,29 @@ def get_command(
 
 @app.get("/api/months")
 def list_months(
-    user: AuthenticatedUser = Depends(current_user), db: Session = Depends(get_db)
+    user_id: uuid.UUID = Depends(current_user_id), db: Session = Depends(get_db)
 ) -> list[dict]:
-    months = db.scalars(
-        select(Month).where(Month.user_id == uuid.UUID(user["id"])).order_by(Month.month)
-    )
+    months = db.scalars(select(Month).where(Month.user_id == user_id).order_by(Month.month))
     return [
-        {
-            "month": m.month.strftime("%Y-%m"),
-            "status": m.status,
-            "revision": m.revision,
-            "totals": _totals(m),
-        }
+        {"month": _month_key(m), "status": m.status, "revision": m.revision, "totals": _totals(m)}
         for m in months
     ]
 
 
 @app.get("/api/months/{month}")
 def get_month(
-    month: str, user: AuthenticatedUser = Depends(current_user), db: Session = Depends(get_db)
+    month: str, user_id: uuid.UUID = Depends(current_user_id), db: Session = Depends(get_db)
 ) -> dict:
-    user_id = uuid.UUID(user["id"])
     row = db.scalar(
         select(Month).where(Month.user_id == user_id, Month.month == _parse_month(month))
     )
     if row is None:
-        raise HTTPException(status_code=404, detail={"message": "Month not found", "details": {}})
+        raise api_error(404, "Month not found")
 
     entries = db.scalars(
         select(MonthEntry).where(MonthEntry.month_id == row.id).order_by(MonthEntry.position)
-    ).all()
-    balances = db.scalars(select(MonthBalance).where(MonthBalance.month_id == row.id)).all()
+    )
+    balances = db.scalars(select(MonthBalance).where(MonthBalance.month_id == row.id))
     accounts = db.scalars(
         select(Account).where(Account.user_id == user_id).order_by(Account.position, Account.name)
     )
@@ -213,8 +207,12 @@ def get_month(
         .where(UserField.user_id == user_id, UserField.archived.is_(False))
         .order_by(UserField.position)
     )
+
+    def as_str(value: uuid.UUID | None) -> str | None:
+        return str(value) if value else None
+
     return {
-        "month": row.month.strftime("%Y-%m"),
+        "month": _month_key(row),
         "status": row.status,
         "revision": row.revision,
         "totals": _totals(row),
@@ -223,9 +221,7 @@ def get_month(
                 "id": str(a.id),
                 "name": a.name,
                 "kind": a.kind,
-                "fundedByAccountId": str(a.funded_by_account_id)
-                if a.funded_by_account_id
-                else None,
+                "fundedByAccountId": as_str(a.funded_by_account_id),
             }
             for a in accounts
         ],
@@ -258,25 +254,9 @@ def get_month(
                 "kind": f.kind,
                 "key": f.key,
                 "label": f.label,
-                "accountId": str(f.default_account_id) if f.default_account_id else None,
+                "accountId": as_str(f.default_account_id),
                 "position": f.position,
             }
             for f in fields
         ],
     }
-
-
-def _totals(month: Month) -> dict:
-    return {
-        "incomePence": month.total_income_pence,
-        "outgoingPence": month.total_outgoing_pence,
-        "remainingPence": month.remaining_pence,
-    }
-
-
-@app.exception_handler(AppError)
-async def app_error_handler(_, exc: AppError):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"message": exc.message, "details": exc.details},
-    )

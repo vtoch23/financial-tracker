@@ -1,9 +1,9 @@
 import { CurrencyPipe } from '@angular/common';
-import { Component, HostListener, effect, inject, untracked } from '@angular/core';
+import { Component, DoCheck, HostListener, effect, inject, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 
 import { ActionService } from '../core/services/action.service';
-import { LINKED_EXPENSES, accountTotals, calculateMonth, shiftLaterMonths, toSignedPence } from './month-calc';
+import { LINKED_EXPENSES, MonthTotals, accountTotals, calculateMonth, shiftLaterMonths, toSignedPence } from './month-calc';
 import { buildMonthPayload } from './month-payload';
 import {
   ACCOUNT_KINDS,
@@ -240,7 +240,7 @@ function todayKey(): string {
     </main>
   `,
 })
-export class MonthWorkspaceComponent {
+export class MonthWorkspaceComponent implements DoCheck {
   private readonly api = inject(ActionService);
 
   protected readonly kinds = ACCOUNT_KINDS;
@@ -266,8 +266,14 @@ export class MonthWorkspaceComponent {
   }
 
   // ---- derived -------------------------------------------------------------------------------
-  protected get totals() {
-    return calculateMonth(this.state);
+  /**
+   * Totals for the month on screen. The form edits `state` in place, so they are recomputed once
+   * per change-detection pass (before the template reads them) instead of on every template read.
+   */
+  protected totals: MonthTotals = calculateMonth(this.state);
+
+  ngDoCheck(): void {
+    this.totals = calculateMonth(this.state);
   }
 
   protected get label(): string {
@@ -319,12 +325,8 @@ export class MonthWorkspaceComponent {
     return this.state.accounts.find((a) => a.id === id)?.name ?? '';
   }
 
-  protected fundedAccounts(id: string): Account[] {
-    return this.state.accounts.filter((a) => a.fundedBy === id);
-  }
-
   protected fundsOthers(id: string): boolean {
-    return this.fundedAccounts(id).length > 0;
+    return this.state.accounts.some((a) => a.fundedBy === id);
   }
 
   /** Only accounts that are not themselves funded can fund another (no chains). */
@@ -575,14 +577,13 @@ export class MonthWorkspaceComponent {
     this.saveMessage = message;
   }
 
-  /** Freeze this month and prepare next month with the carried-forward balances (never overwrite a saved one). */
   /**
    * Next month starts from this month's totals, except where its start was typed by the user: a
    * typed start is the source of truth and is kept.
    */
   private carryBalances(
     target: MonthState,
-    totals: ReturnType<typeof calculateMonth>,
+    totals: MonthTotals,
     existing: MonthState | undefined,
   ): void {
     for (const b of target.balances) {
@@ -597,6 +598,7 @@ export class MonthWorkspaceComponent {
     }
   }
 
+  /** Freeze this month and prepare next month with the carried-forward balances (never overwrite a saved one). */
   private commitSaved(saved: MonthState): void {
     // Editing a month that was already saved changes what later months start from.
     const previous = this.snapshots.get(saved.month);

@@ -6,10 +6,10 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import func, select
 
-from app.jobs.runner import Disposition, JobSpec, process_message
+from app.jobs import JOBS
+from app.jobs.runner import Disposition, process_message
 from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, Outbox, UserField
 from app.schemas.month import MonthSavePayload
-from app.services.action_catalog import get_action_definition
 from app.services.auth import register_user
 from app.services.month_save import (
     AccountOwnershipError,
@@ -204,10 +204,7 @@ def test_job_dead_letters_poison_message_without_touching_data(session_factory) 
         db.add(Command(id=key, user_id=user_id, type="month.save"))
         db.commit()
 
-    spec = JobSpec(
-        get_action_definition("month.save"),
-        lambda db, mid, uid, p: apply_month_save(db, message_id=mid, user_id=uid, payload=p),
-    )
+    spec = JOBS["month.save"]
     body = (
         '{"action":"month.save","correlationId":"%s","userId":"%s","payload":%s,'
         '"version":1,"timestamp":"2026-11-01T00:00:00Z"}'
