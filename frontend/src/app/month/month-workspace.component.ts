@@ -3,12 +3,23 @@ import { Component, DoCheck, HostListener, effect, inject, untracked } from '@an
 import { FormsModule } from '@angular/forms';
 
 import { ActionService } from '../core/services/action.service';
-import { LINKED_EXPENSES, MonthTotals, accountTotals, calculateMonth, shiftLaterMonths, toSignedPence } from './month-calc';
+import {
+  MonthTotals,
+  accountTotals,
+  applyLayout,
+  balanceDirection,
+  applyLayoutToLaterMonths,
+  calculateMonth,
+  fillFromMonth,
+  shiftLaterMonths,
+  toSignedPence,
+} from './month-calc';
 import { buildMonthPayload } from './month-payload';
 import {
   ACCOUNT_KINDS,
   Account,
   Balance,
+  BalanceDirection,
   Entry,
   EntryKind,
   MonthState,
@@ -40,8 +51,8 @@ function todayKey(): string {
         </div>
 
         <div class="flex items-center gap-2">
-        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100" (click)="copyToNextMonth()" title="Copies every amount in this month into next month, replacing what is there. Nothing is saved until you press Save month.">
-          Copy to next month <span aria-hidden="true">→</span>
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50" [disabled]="!canCopyFromPrevious" (click)="copyFromPreviousMonth()" title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.">
+          <span aria-hidden="true">←</span> Copy from previous month
         </button>
         <div class="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
           <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoBack" (click)="previousMonth()" aria-label="Previous month">←</button>
@@ -53,6 +64,22 @@ function todayKey(): string {
         </div>
         </div>
       </header>
+
+      @if (dirty || status || blockedMessage || saveMessage) {
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm" role="status">
+        <div aria-live="polite">
+          @if (status) { <p class="text-xs font-bold text-slate-700">{{ status }}</p> }
+          @if (blockedMessage) { <p class="text-[11px] text-amber-700">{{ blockedMessage }}</p> }
+          @if (saveMessage) { <p class="text-[11px]" [class]="saveState === 'error' ? 'text-rose-600' : 'text-slate-500'">{{ saveMessage }}</p> }
+        </div>
+        <div class="flex items-center gap-2">
+          @if (dirty) {
+            <button type="button" class="rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100" (click)="discardChanges()">Discard</button>
+            <button type="button" class="rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50" [disabled]="saveState === 'saving'" (click)="saveMonth()" title="Press Enter to save">Save month</button>
+          }
+        </div>
+      </div>
+      }
 
       <div class="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
         <div class="space-y-4">
@@ -83,6 +110,13 @@ function todayKey(): string {
                     <label class="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Paid into
                       <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600" [(ngModel)]="entry.accountId" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' paid into account'">
                         @for (a of state.accounts; track a.id) { <option [ngValue]="a.id">{{ a.name }}</option> }
+                      </select>
+                    </label>
+                  }
+                  @if (entry.isCustom) {
+                    <label class="mt-0.5 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Counts toward
+                      <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600" [ngModel]="incomeTotalValue(entry)" (ngModelChange)="setIncomeTotal(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="This income always counts toward Total income. Pick a total here to also have it add to, or take off, one of the totals on the right — a refund can pay the credit card down.">
+                        @for (o of incomeTotalOptions; track o.value) { <option [value]="o.value">{{ o.label }}</option> }
                       </select>
                     </label>
                   }
@@ -150,9 +184,7 @@ function todayKey(): string {
                             <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Custom field name" />
                             <select class="h-6 w-[86px] shrink-0 rounded-md border border-slate-200 bg-white px-1 text-[10px] font-semibold text-slate-500" [ngModel]="entry.countsToward" (ngModelChange)="setCountsToward(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="Make this expense count toward one of the totals on the right">
                               <option [ngValue]="null">No total</option>
-                              <option value="savings">Savings</option>
-                              <option value="tax_saved">Tax saved</option>
-                              <option value="credit_card">Credit card</option>
+                              @for (b of state.balances; track b.key) { <option [ngValue]="b.key">{{ shortLabel(b) }}</option> }
                             </select>
                           } @else {
                             <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider" [class]="entry.key === 'savings' ? 'text-emerald-700' : 'text-slate-500'">{{ entry.label }}</span>
@@ -192,7 +224,7 @@ function todayKey(): string {
                     <dt class="text-xs font-semibold text-slate-500">{{ totalLabel(b) }}</dt>
                     <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b)" title="Type the amount this total starts the month at. It stays as you typed it.">Edit start</button>
                   </div>
-                  <dd class="mt-1 text-right text-lg font-black" [class]="b.key === 'credit_card' ? 'text-indigo-700' : b.key === 'tax_saved' ? 'text-amber-700' : 'text-emerald-700'">
+                  <dd class="mt-1 text-right text-lg font-black" [class]="totalColour(b)">
                     @if (editing !== b.key) {
                       {{ pounds(finalOf(b)) | currency:'GBP':'symbol':'1.0-2' }}
                     } @else {
@@ -222,21 +254,6 @@ function todayKey(): string {
         </aside>
       </div>
 
-      @if (dirty || status || blockedMessage || saveMessage) {
-      <footer class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
-        <div aria-live="polite">
-          @if (status) { <p class="text-xs font-bold text-slate-700">{{ status }}</p> }
-          @if (blockedMessage) { <p class="text-[11px] text-amber-700">{{ blockedMessage }}</p> }
-          @if (saveMessage) { <p class="text-[11px]" [class]="saveState === 'error' ? 'text-rose-600' : 'text-slate-500'">{{ saveMessage }}</p> }
-        </div>
-        <div class="flex items-center gap-2">
-          @if (dirty) {
-            <button type="button" class="rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100" (click)="discardChanges()">Discard</button>
-            <button type="button" class="rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50" [disabled]="saveState === 'saving'" (click)="saveMonth()" title="Press Enter to save">Save month</button>
-          }
-        </div>
-      </footer>
-      }
     </main>
   `,
 })
@@ -291,11 +308,15 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   protected get canGoBack(): boolean {
-    return this.savedMonths.has(shiftMonth(this.currentKey, -1));
+    return this.snapshots.has(shiftMonth(this.currentKey, -1));
   }
 
   protected get canGoForward(): boolean {
     return this.snapshots.has(shiftMonth(this.currentKey, 1));
+  }
+
+  protected get canCopyFromPrevious(): boolean {
+    return this.snapshots.has(shiftMonth(this.currentKey, -1));
   }
 
   protected pounds(pence: number): number {
@@ -359,8 +380,52 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.state.entries.filter((e) => e.accountId === accountId && e.kind === kind);
   }
 
+  private static readonly TOTALS: Record<Balance['key'], { long: string; short: string; colour: string }> = {
+    savings: { long: 'Savings total', short: 'Savings', colour: 'text-emerald-700' },
+    tax_saved: { long: 'Tax saved total', short: 'Tax saved', colour: 'text-amber-700' },
+    credit_card: { long: 'Credit card remaining', short: 'Credit card', colour: 'text-indigo-700' },
+    mortgage: { long: 'Mortgage remaining', short: 'Mortgage', colour: 'text-sky-700' },
+  };
+
   protected totalLabel(b: Balance): string {
-    return b.key === 'credit_card' ? 'Credit card remaining' : b.key === 'tax_saved' ? 'Tax saved total' : 'Savings total';
+    return MonthWorkspaceComponent.TOTALS[b.key].long;
+  }
+
+  /** The name used in the small "counts toward" dropdowns, where there is no room for the long one. */
+  protected shortLabel(b: Balance): string {
+    return MonthWorkspaceComponent.TOTALS[b.key].short;
+  }
+
+  protected totalColour(b: Balance): string {
+    return MonthWorkspaceComponent.TOTALS[b.key].colour;
+  }
+
+  /**
+   * What an income box may do to a total: nothing beyond the income it already is, or add to / take
+   * off each of them. Every income box counts toward Total income either way, which is why that is
+   * the first option and the default. An expense only picks the total, because which way it goes
+   * never varies (a card payment pays it down).
+   */
+  protected get incomeTotalOptions(): { value: string; label: string }[] {
+    return [
+      { value: '', label: 'Total income' },
+      ...this.state.balances.flatMap((b) => [
+        { value: `${b.key}:add`, label: `Add to ${this.shortLabel(b)}` },
+        { value: `${b.key}:subtract`, label: `Take off ${this.shortLabel(b)}` },
+      ]),
+    ];
+  }
+
+  protected incomeTotalValue(entry: Entry): string {
+    if (!entry.countsToward) return '';
+    return `${entry.countsToward}:${balanceDirection(entry, entry.countsToward) === -1 ? 'subtract' : 'add'}`;
+  }
+
+  protected setIncomeTotal(entry: Entry, value: string): void {
+    const [key, direction] = value.split(':');
+    entry.countsToward = (key || null) as Balance['key'] | null;
+    entry.countsTowardDirection = entry.countsToward ? (direction as BalanceDirection) : null;
+    this.markChanged();
   }
 
   // ---- editing -------------------------------------------------------------------------------
@@ -401,6 +466,7 @@ export class MonthWorkspaceComponent implements DoCheck {
       accountId,
       isCustom: true,
       countsToward: null,
+      countsTowardDirection: null,
     });
     this.markChanged();
   }
@@ -496,32 +562,26 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /**
-   * Copies every amount (income, expenses, savings, tax, card payment) into next month, replacing
-   * what is there even if next month is already saved. It arrives as unsaved changes, so nothing is
-   * overwritten until Save month, and Discard restores the previous next month.
+   * Fills this month in from the month before it: every line last month has, with the amount it has
+   * there — the extra income and custom expense boxes included, not only the built-in lines. That
+   * is how a month that repeats is filled in now that expenses start at zero. It arrives as unsaved
+   * changes, so nothing is stored until Save month and Discard undoes it. The carried starting
+   * balances are this month's own and are left alone.
    */
-  protected copyToNextMonth(): void {
+  protected copyFromPreviousMonth(): void {
     if (this.dirty) {
-      this.blockedMessage = 'Save this month before copying it to the next one.';
+      this.blockedMessage = 'Save or discard your changes before copying last month in.';
       return;
     }
-    const source = this.state;
-    const nextKey = shiftMonth(source.month, 1);
-    const totals = calculateMonth(source);
-    const copy = cloneMonth(source);
-    copy.month = nextKey;
-    // Keep the existing revision so saving over an already-saved month is not treated as stale.
-    copy.revision = this.snapshots.get(nextKey)?.revision ?? 0;
-    // Balances still carry forward from this month's totals.
-    this.carryBalances(copy, totals, this.snapshots.get(nextKey));
+    const previous = this.snapshots.get(shiftMonth(this.currentKey, -1));
+    if (!previous) return;
+    fillFromMonth(this.state, previous);
 
-    this.currentKey = nextKey;
-    this.state = copy;
     this.dirty = true;
     this.editing = null;
     this.saveState = 'idle';
     this.blockedMessage = '';
-    this.saveMessage = `Copied from ${monthLabel(source.month)}. Review it, then press Save month.`;
+    this.saveMessage = `Copied the amounts from ${monthLabel(previous.month)}. Review them, then press Save month.`;
   }
 
   protected discardChanges(): void {
@@ -531,12 +591,24 @@ export class MonthWorkspaceComponent implements DoCheck {
   private load(key: string): void {
     const snapshot = this.snapshots.get(key);
     this.currentKey = key;
-    this.state = snapshot ? cloneMonth(snapshot) : createEmptyMonth(key);
+    this.state = snapshot ? cloneMonth(snapshot) : this.freshMonth(key);
     this.dirty = false;
     this.editing = null;
     this.saveState = 'idle';
     this.saveMessage = '';
     this.blockedMessage = '';
+  }
+
+  /**
+   * A month we hold nothing for. It still uses the layout of the latest month we do have, so the
+   * lines sit in the accounts the user put them in; only the built-in default is left when there is
+   * no month at all. Amounts are zero, and balances do not carry across the gap.
+   */
+  private freshMonth(key: string): MonthState {
+    const fresh = createEmptyMonth(key);
+    const latest = [...this.snapshots.values()].sort((x, y) => x.month.localeCompare(y.month)).pop();
+    if (latest) applyLayout(fresh, latest);
+    return fresh;
   }
 
   protected async saveMonth(): Promise<void> {
@@ -610,16 +682,24 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.savedMonths.add(saved.month);
 
     const nextKey = shiftMonth(saved.month, 1);
-    if (this.savedMonths.has(nextKey)) return;
+    if (!this.savedMonths.has(nextKey)) {
+      const totals = calculateMonth(saved);
+      const next = cloneMonth(saved);
+      next.month = nextKey;
+      next.revision = 0;
+      // Balances carry forward, and so does the income, but no expense amount does: each month's
+      // spending is entered fresh. "Copy to next month" is the explicit way to carry figures over.
+      this.carryBalances(next, totals, this.snapshots.get(nextKey));
+      for (const e of next.entries) if (e.kind === 'expense') e.amount = 0;
+      this.snapshots.set(nextKey, next);
+    }
 
-    const totals = calculateMonth(saved);
-    const next = cloneMonth(saved);
-    next.month = nextKey;
-    next.revision = 0;
-    // Balances carry forward; this month's savings, tax and card payment start again at zero.
-    this.carryBalances(next, totals, this.snapshots.get(nextKey));
-    for (const e of next.entries) if (e.kind === 'expense' && LINKED_EXPENSES[e.key]) e.amount = 0;
-    this.snapshots.set(nextKey, next);
+    // Where each line sits, and which lines there are, is user-level: every later month follows
+    // this one, not only the next. Each month keeps its own amounts.
+    applyLayoutToLaterMonths(
+      [...this.snapshots.values()].filter((m) => m.month > saved.month),
+      saved,
+    );
   }
 
   private async syncFromServer(signedIn: boolean): Promise<void> {
@@ -634,9 +714,9 @@ export class MonthWorkspaceComponent implements DoCheck {
       for (const m of months) this.snapshots.set(m.month, m);
       // Drafts (carried-forward months nobody saved yet) have revision 0.
       for (const m of months) if (m.revision > 0) this.savedMonths.add(m.month);
-      const latestDraft = months.filter((m) => m.revision === 0).map((m) => m.month).sort().pop();
-      const latest = months.map((m) => m.month).sort().pop();
-      this.load(latestDraft ?? latest ?? todayKey());
+      // The app always opens on the calendar month we are in: its saved month or carried-forward
+      // draft when the server has one, otherwise a fresh month. Other months are an arrow away.
+      this.load(todayKey());
     } catch {
       this.load(todayKey());
       this.saveState = 'error';

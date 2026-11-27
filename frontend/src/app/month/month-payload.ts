@@ -42,7 +42,12 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
       accountId: entry.accountId,
       isCustom: entry.isCustom,
       position,
-      meta: (entry.countsToward ? { countsToward: entry.countsToward } : {}) as Record<string, string>,
+      meta: (entry.countsToward
+        ? {
+            countsToward: entry.countsToward,
+            ...(entry.countsTowardDirection ? { countsTowardDirection: entry.countsTowardDirection } : {}),
+          }
+        : {}) as Record<string, string>,
     })),
     // Only the carried-in base is sent; the server derives each movement from the linked expense.
     balances: state.balances.map((b) => ({

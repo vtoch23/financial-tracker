@@ -120,7 +120,7 @@ class MonthBalance(Base):
     """Carried-forward pot: savings, tax_saved, credit_card or a user-defined pot."""
 
     __tablename__ = "month_balances"
-    __table_args__ = (CheckConstraint("delta_pence >= 0", name="ck_month_balances_delta"),)
+    # No sign constraint on delta_pence: a movement is signed, so a line may pay a pot down.
 
     month_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("months.id", ondelete="CASCADE"), primary_key=True

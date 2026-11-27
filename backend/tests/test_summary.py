@@ -31,7 +31,12 @@ MONTH = [
     expense("tax", 8000),
     expense("credit_card", 30000),
 ]
-BALANCES = [Balance("savings", 50000), Balance("tax_saved", 10000), Balance("credit_card", 90000)]
+BALANCES = [
+    Balance("savings", 50000),
+    Balance("tax_saved", 10000),
+    Balance("credit_card", 90000),
+    Balance("mortgage", 200000),
+]
 
 
 def test_month_totals() -> None:
@@ -41,8 +46,19 @@ def test_month_totals() -> None:
     # 125,000 spending + 20,000 savings + 8,000 tax + 30,000 card payment, counted once each
     assert totals.outgoing_pence == 183000
     assert totals.remaining_pence == 117000
-    assert totals.balances_delta == {"savings": 20000, "tax_saved": 8000, "credit_card": 30000}
-    assert totals.balances_final == {"savings": 70000, "tax_saved": 18000, "credit_card": 60000}
+    # Movements are signed: paying the card down is -30,000, and nothing touched the mortgage.
+    assert totals.balances_delta == {
+        "savings": 20000,
+        "tax_saved": 8000,
+        "credit_card": -30000,
+        "mortgage": 0,
+    }
+    assert totals.balances_final == {
+        "savings": 70000,
+        "tax_saved": 18000,
+        "credit_card": 60000,
+        "mortgage": 200000,
+    }
 
 
 def test_tax_expense_feeds_tax_saved_total() -> None:
@@ -69,13 +85,72 @@ def test_empty_month_is_all_zero() -> None:
 def test_a_custom_expense_can_count_toward_a_total() -> None:
     card_line = expense("c_abc123", 20000, {"countsToward": "credit_card"})
     totals = calculate_month([card_line], [Balance("credit_card", 52700)])
-    assert totals.balances_delta["credit_card"] == 20000
+    assert totals.balances_delta["credit_card"] == -20000
     assert totals.balances_final["credit_card"] == 32700  # 527 - 200
     assert totals.outgoing_pence == 20000  # still one ordinary expense, counted once
 
 
-def test_counts_toward_is_ignored_for_unknown_targets_and_income() -> None:
-    bogus = expense("c_x", 100, {"countsToward": "mortgage"})
-    income = Entry("income", "c_y", 100, {"countsToward": "savings"})
-    totals = calculate_month([bogus, income], [Balance("savings", 0)])
+def test_counts_toward_is_ignored_for_an_unknown_total() -> None:
+    bogus = expense("c_x", 100, {"countsToward": "holiday_fund"})
+    totals = calculate_month([bogus], [Balance("savings", 0)])
     assert totals.balances_final["savings"] == 0
+
+
+def test_an_income_box_can_pay_a_total_down_or_grow_it() -> None:
+    refund = Entry("income", "c_refund", 19500, {"countsToward": "credit_card"})
+    bonus = Entry("income", "c_bonus", 40000, {"countsToward": "savings"})
+    totals = calculate_month(
+        [refund, bonus], [Balance("credit_card", 67600), Balance("savings", 0)]
+    )
+    # Without a direction each total decides: the card is paid off, savings grow.
+    assert totals.balances_final["credit_card"] == 67600 - 19500
+    assert totals.balances_final["savings"] == 40000
+    # Both are earmarked: counted as income, and straight out again, so nothing is left over.
+    assert (totals.income_pence, totals.outgoing_pence, totals.remaining_pence) == (59500, 59500, 0)
+
+
+def test_an_income_box_says_which_way_it_moves_a_total() -> None:
+    def refund(direction: str):
+        meta: dict[str, object] = {
+            "countsToward": "credit_card",
+            "countsTowardDirection": direction,
+        }
+        return calculate_month(
+            [Entry("income", "c_refund", 19500, meta)], [Balance("credit_card", 67600)]
+        ).balances_final["credit_card"]
+
+    assert refund("subtract") == 67600 - 19500
+    assert refund("add") == 67600 + 19500  # a card refund charged back, say
+
+
+def test_a_mortgage_expense_pays_the_mortgage_down() -> None:
+    payment = expense("c_mortgage", 90000, {"countsToward": "mortgage"})
+    totals = calculate_month([payment], [Balance("mortgage", 25000000)])
+    assert totals.balances_delta["mortgage"] == -90000
+    assert totals.balances_final["mortgage"] == 25000000 - 90000
+    assert totals.outgoing_pence == 90000
+
+
+def test_earmarked_income_is_counted_in_and_straight_back_out() -> None:
+    """A refund that pays the card down is real income and real money leaving, not pocket money."""
+    entries = [
+        Entry("income", "main_income", 378400),
+        Entry("income", "c_refunds", 19500, {"countsToward": "credit_card"}),
+        expense("rent", 100000),
+    ]
+    totals = calculate_month(entries, [Balance("credit_card", 102800)])
+
+    assert totals.income_pence == 378400 + 19500
+    assert totals.outgoing_pence == 100000 + 19500
+    assert totals.remaining_pence == 278400  # unchanged by the refund: it nets out
+    assert totals.balances_final["credit_card"] == 102800 - 19500
+
+
+def test_an_expense_naming_a_total_is_still_money_out() -> None:
+    """Money paid into savings has left this month's pocket, unlike earmarked income."""
+    entries = [Entry("income", "main_income", 378400), expense("savings", 200000)]
+    totals = calculate_month(entries, [Balance("savings", 0)])
+
+    assert (totals.income_pence, totals.outgoing_pence) == (378400, 200000)
+    assert totals.remaining_pence == 178400
+    assert totals.balances_final["savings"] == 200000

@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.services.summary import BALANCE_KEYS
+from app.services.summary import BALANCE_KEYS, DIRECTIONS
 
 MAX_PENCE = 10**12
 KEY_PATTERN = r"^[a-z0-9_]{1,64}$"
@@ -35,7 +35,8 @@ class EntryIn(WireModel):
     account_id: UUID
     is_custom: bool = False
     position: int = Field(default=0, ge=0)
-    # meta.countsToward ("savings" | "tax_saved" | "credit_card") links an expense to a total.
+    # meta.countsToward names a total this line moves; meta.countsTowardDirection ("add" or
+    # "subtract") says which way, overriding the total's own direction.
     meta: dict[str, str | int | bool | None] = Field(default_factory=dict)
 
     @field_validator("meta")
@@ -43,7 +44,10 @@ class EntryIn(WireModel):
     def _check_counts_toward(cls, meta: dict[str, str | int | bool | None]):
         target = meta.get("countsToward")
         if target is not None and target not in BALANCE_KEYS:
-            raise ValueError("countsToward must be savings, tax_saved or credit_card")
+            raise ValueError(f"countsToward must be one of {sorted(BALANCE_KEYS)}")
+        direction = meta.get("countsTowardDirection")
+        if direction is not None and direction not in DIRECTIONS:
+            raise ValueError("countsTowardDirection must be add or subtract")
         return meta
 
 

@@ -2,7 +2,7 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { Account, AccountKind, Balance, Entry, MonthState, createEmptyMonth, newId } from '../../month/month.model';
+import { Account, AccountKind, Balance, BalanceDirection, Entry, MonthState, createEmptyMonth, newId } from '../../month/month.model';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
 
@@ -136,7 +136,7 @@ function toMonthState(server: ServerMonth): MonthState {
   const accounts: Account[] = server.accounts.map(({ id, name, kind, fundedByAccountId }) => ({ id, name, kind, fundedBy: fundedByAccountId }));
   const fallbackAccount = accounts[0]?.id ?? newId();
 
-  // A carried-forward draft has balances but no entries yet: rebuild its lines from field definitions.
+  // Fallback for a draft stored before carry-forward wrote its lines: rebuild them from the catalogue.
   const entries: Entry[] = server.entries.length
     ? server.entries.map((e) => ({
         kind: e.kind,
@@ -146,6 +146,7 @@ function toMonthState(server: ServerMonth): MonthState {
         accountId: e.accountId,
         isCustom: e.isCustom,
         countsToward: asBalanceKey(e.meta?.['countsToward']),
+        countsTowardDirection: asDirection(e.meta?.['countsTowardDirection']),
       }))
     : server.fields.map((f) => ({
         kind: f.kind,
@@ -155,6 +156,7 @@ function toMonthState(server: ServerMonth): MonthState {
         accountId: f.accountId ?? fallbackAccount,
         isCustom: f.key.startsWith('c_'),
         countsToward: null,
+        countsTowardDirection: null,
       }));
 
   const template = createEmptyMonth(server.month);
@@ -169,5 +171,9 @@ function toMonthState(server: ServerMonth): MonthState {
 }
 
 function asBalanceKey(value: unknown): Balance['key'] | null {
-  return value === 'savings' || value === 'tax_saved' || value === 'credit_card' ? value : null;
+  return value === 'savings' || value === 'tax_saved' || value === 'credit_card' || value === 'mortgage' ? value : null;
+}
+
+function asDirection(value: unknown): BalanceDirection | null {
+  return value === 'add' || value === 'subtract' ? value : null;
 }

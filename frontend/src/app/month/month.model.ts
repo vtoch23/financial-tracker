@@ -9,6 +9,8 @@ export interface Account {
   fundedBy: string | null;
 }
 
+export type BalanceDirection = 'add' | 'subtract';
+
 /** An income or expense line. Amounts are pounds in the UI and converted to pence at the edge. */
 export interface Entry {
   kind: EntryKind;
@@ -17,8 +19,13 @@ export interface Entry {
   amount: number;
   accountId: string;
   isCustom: boolean;
-  /** A custom expense can feed one of the totals (e.g. a card payment). Built-in lines are fixed. */
+  /** A custom line can feed one of the totals (e.g. a card payment). Built-in lines are fixed. */
   countsToward: Balance['key'] | null;
+  /**
+   * Which way it moves that total. Null follows the total's own direction (a card or a mortgage is
+   * paid off, the rest grow); an income box sets it, so a refund can pay the card down.
+   */
+  countsTowardDirection: BalanceDirection | null;
 }
 
 /**
@@ -26,7 +33,7 @@ export interface Entry {
  * stored; this month's movement comes from the linked expense line (see LINKED_EXPENSES).
  */
 export interface Balance {
-  key: 'savings' | 'tax_saved' | 'credit_card';
+  key: 'savings' | 'tax_saved' | 'credit_card' | 'mortgage';
   label: string;
   base: number; // starting amount: carried in from the previous month, or typed by the user
   baseManual: boolean; // true when typed: the source of truth, never overwritten by carry-forward
@@ -74,15 +81,16 @@ export function createEmptyMonth(month: string): MonthState {
     revision: 0,
     accounts: [main],
     entries: [
-      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null },
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null },
       ...DEFAULT_EXPENSES.map(
-        ([key, label]): Entry => ({ kind: 'expense', key, label, amount: 0, accountId: main.id, isCustom: false, countsToward: null }),
+        ([key, label]): Entry => ({ kind: 'expense', key, label, amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null }),
       ),
     ],
     balances: [
       { key: 'savings', label: 'Savings', base: 0, baseManual: false },
       { key: 'tax_saved', label: 'Tax saved', base: 0, baseManual: false },
       { key: 'credit_card', label: 'Credit card remaining', base: 0, baseManual: false },
+      { key: 'mortgage', label: 'Mortgage remaining', base: 0, baseManual: false },
     ],
   };
 }

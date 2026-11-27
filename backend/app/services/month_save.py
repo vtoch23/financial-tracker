@@ -2,18 +2,20 @@
 
 `apply_month_save` is the replay-safe handler. Everything happens in the caller's transaction:
 inbox claim, stale-revision guard, replace entries/balances, recompute totals server-side,
-carry balances into next month's draft, refresh the user's custom-field definitions, and write
-the `month.saved` outbox event. The caller commits.
+carry balances into next month's draft, push this month's layout onto every later month, refresh
+the user's custom-field definitions, and write the `month.saved` outbox event. The caller commits.
 """
 
 from __future__ import annotations
 
 import enum
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 import structlog
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -145,6 +147,7 @@ def apply_month_save(
     if previous_finals is not None:
         _shift_later_months(db, user_id, command.month, previous_finals, totals.balances_final)
     _carry_forward(db, user_id, command, totals.balances_final)
+    _apply_layout_to_later_months(db, user_id, command)
     _sync_user_fields(db, user_id, command)
 
     finish_command(db, message_id, "succeeded")
@@ -256,9 +259,11 @@ def _next_month(month: date) -> date:
 def _carry_forward(
     db: Session, user_id: uuid.UUID, command: MonthSavePayload, finals: dict[str, int]
 ) -> None:
-    """Next month becomes a draft whose bases are this month's finals.
+    """Next month becomes a draft: this month's lines, its income, and bases from its finals.
 
-    A next month that is already saved is never rewritten.
+    Expense amounts start at zero, because each month's spending is entered fresh; "Copy from
+    previous month" in the app is the explicit way to bring last month's figures over. Income
+    carries, since a salary rarely changes. A next month that is already saved is never rewritten.
     """
     next_date = _next_month(command.month)
     following = db.scalar(select(Month).where(Month.user_id == user_id, Month.month == next_date))
@@ -277,8 +282,27 @@ def _carry_forward(
             )
         )
     }
+    # Direct DML, so the rows are gone before the replacements below are inserted.
     db.execute(delete(MonthBalance).where(MonthBalance.month_id == following.id))
+    db.execute(delete(MonthEntry).where(MonthEntry.month_id == following.id))
 
+    lines = []
+    for entry in command.entries:
+        row = MonthEntry(
+            month_id=following.id,
+            kind=entry.kind,
+            key=entry.key,
+            label=entry.label,
+            is_custom=entry.is_custom,
+            amount_pence=entry.amount_pence if entry.kind == "income" else 0,
+            account_id=entry.account_id,
+            position=entry.position,
+            meta=dict(entry.meta),
+        )
+        db.add(row)
+        lines.append(_as_line(row))
+
+    pots = []
     for balance in command.balances:
         manual = balance.key in typed
         base = typed[balance.key] if manual else finals[balance.key]
@@ -293,10 +317,107 @@ def _carry_forward(
                 final_pence=base,
             )
         )
+        pots.append(_Pot(balance.key, base))
+
+    # No expense amounts, so nothing moves the pots: the deltas above stay zero.
+    draft_totals = calculate_month(lines, pots)
+    following.total_income_pence = draft_totals.income_pence
+    following.total_outgoing_pence = draft_totals.outgoing_pence
+    following.remaining_pence = draft_totals.remaining_pence
+
+
+@dataclass(frozen=True)
+class _Line:
+    """An entry reduced to what `calculate_month` reads. ORM rows do not satisfy its protocol."""
+
+    kind: str
+    key: str
+    amount_pence: int
+    meta: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class _Pot:
+    """A balance reduced to what `calculate_month` reads."""
+
+    key: str
+    base_pence: int
+
+
+def _apply_layout_to_later_months(
+    db: Session, user_id: uuid.UUID, command: MonthSavePayload
+) -> None:
+    """Every later month follows this month's layout: which lines exist and where they sit.
+
+    Layout is a property of the user, not of one month: the lines (and their labels, order, account
+    and `countsToward`) are copied onto every later month, while the amounts stay per-month. A line
+    the later month already has keeps its amount, one it gains starts at zero, and one this month no
+    longer has is dropped along with its amount.
+
+    Only dropping a line moves money, so each later month whose totals change is recomputed and the
+    change is carried on to the months after it, exactly as editing a saved month does. A month with
+    no lines at all is left alone: it predates `_carry_forward` writing them, and the app builds its
+    lines from the field catalogue, which `_sync_user_fields` keeps on this same layout.
+    """
+    wanted = {entry.key: entry for entry in command.entries}
+    later = db.scalars(
+        select(Month)
+        .where(Month.user_id == user_id, Month.month > command.month)
+        .order_by(Month.month)
+    )
+    for month in list(later):
+        rows = {
+            row.key: row
+            for row in db.scalars(select(MonthEntry).where(MonthEntry.month_id == month.id))
+        }
+        if not rows:
+            continue
+        balances = list(db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id)))
+        # The bases are untouched here, so before and after differ only in the lines.
+        pots = [_Pot(b.key, b.base_pence) for b in balances]
+        before = calculate_month([_as_line(r) for r in rows.values()], pots)
+
+        for key, row in rows.items():
+            if key not in wanted:
+                db.delete(row)
+        kept = []
+        for key, entry in wanted.items():
+            row = rows.get(key)
+            if row is None:
+                row = MonthEntry(month_id=month.id, key=key, amount_pence=0)
+                db.add(row)
+            row.kind = entry.kind
+            row.label = entry.label
+            row.is_custom = entry.is_custom
+            row.account_id = entry.account_id
+            row.position = entry.position
+            row.meta = dict(entry.meta)
+            kept.append(row)
+
+        after = calculate_month([_as_line(r) for r in kept], pots)
+        if after == before:
+            continue
+        month.total_income_pence = after.income_pence
+        month.total_outgoing_pence = after.outgoing_pence
+        month.remaining_pence = after.remaining_pence
+        for balance in balances:
+            balance.delta_pence = after.balances_delta[balance.key]
+            balance.final_pence = after.balances_final[balance.key]
+        _shift_later_months(db, user_id, month.month, before.balances_final, after.balances_final)
+    db.flush()
+
+
+def _as_line(row: MonthEntry) -> _Line:
+    return _Line(kind=row.kind, key=row.key, amount_pence=row.amount_pence, meta=row.meta)
 
 
 def _sync_user_fields(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:
-    """Upsert field definitions; archive ones the latest saved month no longer has."""
+    """Upsert field definitions; archive the ones this month no longer has.
+
+    The catalogue is what a month we hold nothing for is built from, so it has to agree with the
+    layout `_apply_layout_to_later_months` just gave every later month: the month being saved
+    decides, whether or not it is the latest one.
+    """
     existing = {
         (f.kind, f.key): f
         for f in db.scalars(select(UserField).where(UserField.user_id == user_id))
@@ -314,10 +435,6 @@ def _sync_user_fields(db: Session, user_id: uuid.UUID, command: MonthSavePayload
         field.position = entry.position
         field.archived = False
 
-    latest_saved = db.scalar(
-        select(func.max(Month.month)).where(Month.user_id == user_id, Month.status == "saved")
-    )
-    if latest_saved is None or command.month >= latest_saved:
-        for ident, field in existing.items():
-            if ident not in seen:
-                field.archived = True
+    for ident, field in existing.items():
+        if ident not in seen:
+            field.archived = True
