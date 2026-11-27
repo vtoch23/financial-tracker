@@ -18,8 +18,8 @@ interface ServerMonth {
   status: 'draft' | 'saved';
   revision: number;
   accounts: { id: string; name: string; kind: AccountKind; fundedByAccountId: string | null }[];
-  entries: { kind: 'income' | 'expense'; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean }[];
-  balances: { key: Balance['key']; label: string; basePence: number; deltaPence: number }[];
+  entries: { kind: 'income' | 'expense'; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean; meta?: Record<string, unknown> }[];
+  balances: { key: Balance['key']; label: string; basePence: number; baseIsManual?: boolean; deltaPence: number }[];
   fields: { kind: 'income' | 'expense'; key: string; label: string; accountId: string | null }[];
 }
 
@@ -139,7 +139,15 @@ function toMonthState(server: ServerMonth): MonthState {
 
   // A carried-forward draft has balances but no entries yet: rebuild its lines from field definitions.
   const entries: Entry[] = server.entries.length
-    ? server.entries.map((e) => ({ ...e, amount: e.amountPence / 100 }))
+    ? server.entries.map((e) => ({
+        kind: e.kind,
+        key: e.key,
+        label: e.label,
+        amount: e.amountPence / 100,
+        accountId: e.accountId,
+        isCustom: e.isCustom,
+        countsToward: asBalanceKey(e.meta?.['countsToward']),
+      }))
     : server.fields.map((f) => ({
         kind: f.kind,
         key: f.key,
@@ -147,6 +155,7 @@ function toMonthState(server: ServerMonth): MonthState {
         amount: 0,
         accountId: f.accountId ?? fallbackAccount,
         isCustom: f.key.startsWith('c_'),
+        countsToward: null,
       }));
 
   const template = createEmptyMonth(server.month);
@@ -159,13 +168,19 @@ function toMonthState(server: ServerMonth): MonthState {
     // Only recreate a line when old data carried an amount; otherwise the user removed it on purpose.
     const legacy = server.entries.length ? (server.balances.find((b) => b.key === balanceKey)?.deltaPence ?? 0) : 0;
     if (legacy === 0) continue;
-    entries.push({ kind: 'expense', key: expenseKey, label: labels[expenseKey], amount: legacy / 100, accountId: fallbackAccount, isCustom: false });
+    entries.push({ kind: 'expense', key: expenseKey, label: labels[expenseKey], amount: legacy / 100, accountId: fallbackAccount, isCustom: false, countsToward: null });
   }
 
   const balances: Balance[] = template.balances.map((b) => {
     const found = server.balances.find((s) => s.key === b.key);
-    return found ? { key: b.key, label: found.label, base: found.basePence / 100 } : { ...b };
+    return found
+      ? { key: b.key, label: found.label, base: found.basePence / 100, baseManual: found.baseIsManual ?? false }
+      : { ...b };
   });
 
   return { month: server.month, revision: server.revision, accounts: accounts.length ? accounts : template.accounts, entries, balances };
+}
+
+function asBalanceKey(value: unknown): Balance['key'] | null {
+  return value === 'savings' || value === 'tax_saved' || value === 'credit_card' ? value : null;
 }

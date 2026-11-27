@@ -135,6 +135,11 @@ class MonthBalance(Base):
     base_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     delta_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     final_pence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    # True when the user typed this starting balance: it is the source of truth, so carrying
+    # forward and edits to earlier months never overwrite it.
+    base_is_manual: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     # Account the money moves out of (e.g. the Barclays account paying the card).
     account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"), nullable=True)
 

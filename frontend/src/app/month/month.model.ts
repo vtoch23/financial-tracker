@@ -17,6 +17,8 @@ export interface Entry {
   amount: number;
   accountId: string;
   isCustom: boolean;
+  /** A custom expense can feed one of the totals (e.g. a card payment). Built-in lines are fixed. */
+  countsToward: Balance['key'] | null;
 }
 
 /**
@@ -26,7 +28,8 @@ export interface Entry {
 export interface Balance {
   key: 'savings' | 'tax_saved' | 'credit_card';
   label: string;
-  base: number; // carried in from the previous month (editable)
+  base: number; // starting amount: carried in from the previous month, or typed by the user
+  baseManual: boolean; // true when typed: the source of truth, never overwritten by carry-forward
 }
 
 export interface MonthState {
@@ -71,15 +74,15 @@ export function createEmptyMonth(month: string): MonthState {
     revision: 0,
     accounts: [main],
     entries: [
-      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false },
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null },
       ...DEFAULT_EXPENSES.map(
-        ([key, label]): Entry => ({ kind: 'expense', key, label, amount: 0, accountId: main.id, isCustom: false }),
+        ([key, label]): Entry => ({ kind: 'expense', key, label, amount: 0, accountId: main.id, isCustom: false, countsToward: null }),
       ),
     ],
     balances: [
-      { key: 'savings', label: 'Savings', base: 0 },
-      { key: 'tax_saved', label: 'Tax saved', base: 0 },
-      { key: 'credit_card', label: 'Credit card remaining', base: 0 },
+      { key: 'savings', label: 'Savings', base: 0, baseManual: false },
+      { key: 'tax_saved', label: 'Tax saved', base: 0, baseManual: false },
+      { key: 'credit_card', label: 'Credit card remaining', base: 0, baseManual: false },
     ],
   };
 }

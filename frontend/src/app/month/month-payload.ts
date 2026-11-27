@@ -15,8 +15,9 @@ export interface MonthSavePayload {
     accountId: string;
     isCustom: boolean;
     position: number;
+    meta: Record<string, string>;
   }[];
-  balances: { key: string; label: string; basePence: number }[];
+  balances: { key: string; label: string; basePence: number; baseIsManual: boolean }[];
   clientTotals: { incomePence: number; outgoingPence: number; remainingPence: number };
 }
 
@@ -41,9 +42,15 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
       accountId: entry.accountId,
       isCustom: entry.isCustom,
       position,
+      meta: (entry.countsToward ? { countsToward: entry.countsToward } : {}) as Record<string, string>,
     })),
     // Only the carried-in base is sent; the server derives each movement from the linked expense.
-    balances: state.balances.map((b) => ({ key: b.key, label: b.label, basePence: toSignedPence(b.base) })),
+    balances: state.balances.map((b) => ({
+      key: b.key,
+      label: b.label,
+      basePence: toSignedPence(b.base),
+      baseIsManual: b.baseManual,
+    })),
     clientTotals: {
       incomePence: totals.incomePence,
       outgoingPence: totals.outgoingPence,

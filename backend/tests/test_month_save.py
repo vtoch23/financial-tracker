@@ -270,3 +270,188 @@ def test_chained_funding_is_rejected() -> None:
     payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
     with pytest.raises(ValidationError):
         MonthSavePayload.model_validate(payload)
+
+
+def _save(
+    db,
+    user_id,
+    month,
+    revision,
+    *,
+    savings,
+    base,
+    tax=8000,
+    tax_base=10000,
+    card=30000,
+    card_base=90000,
+):
+    """Save one month with explicit starting balances (as the app does when carrying forward)."""
+    payload = month_payload(month=month, revision=revision)
+    for entry in payload["entries"]:
+        if entry["key"] == "savings":
+            entry["amountPence"] = savings
+        elif entry["key"] == "tax":
+            entry["amountPence"] = tax
+        elif entry["key"] == "credit_card":
+            entry["amountPence"] = card
+    payload["balances"][0]["basePence"] = base
+    payload["balances"][1]["basePence"] = tax_base
+    payload["balances"][2]["basePence"] = card_base
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+
+def _balance(db, month_iso, key):
+    row = db.scalar(select(Month).where(Month.month == date.fromisoformat(month_iso)))
+    return db.get(MonthBalance, (row.id, key))
+
+
+def test_editing_an_earlier_saved_month_shifts_later_saved_months_and_the_draft(db) -> None:
+    user_id = make_user(db)
+    _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000)  # final 70,000
+    _save(db, user_id, "2026-12-01", 1, savings=17000, base=70000)  # final 87,000
+    _save(db, user_id, "2027-01-01", 1, savings=10000, base=87000)  # final 97,000
+
+    assert _balance(db, "2027-01-01", "savings").base_pence == 87000
+
+    # December is edited afterwards: savings 17,000 -> 20,000, so its total goes 87,000 -> 90,000
+    _save(db, user_id, "2026-12-01", 2, savings=20000, base=70000)
+
+    jan = _balance(db, "2027-01-01", "savings")
+    assert (jan.base_pence, jan.delta_pence, jan.final_pence) == (90000, 10000, 100000)
+    feb = _balance(db, "2027-02-01", "savings")  # the draft after January
+    assert (feb.base_pence, feb.final_pence) == (100000, 100000)
+    # nothing else about January was rewritten
+    jan_month = db.scalar(select(Month).where(Month.month == date(2027, 1, 1)))
+    assert jan_month.revision == 1
+    assert (
+        db.scalar(
+            select(MonthEntry.amount_pence).where(
+                MonthEntry.month_id == jan_month.id, MonthEntry.key == "savings"
+            )
+        )
+        == 10000
+    )
+
+
+def test_shift_keeps_a_hand_edited_starting_balance_and_handles_the_card(db) -> None:
+    user_id = make_user(db)
+    _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000, card=30000, card_base=90000)
+    # January's savings start was set by hand to 123,456 (not simply December's total)
+    _save(db, user_id, "2026-12-01", 1, savings=20000, base=70000, card=30000, card_base=60000)
+    _save(db, user_id, "2027-01-01", 1, savings=0, base=123456, card=0, card_base=30000)
+
+    # Nov changes: savings +5,000 and the card payment +10,000 (so the card total is 10,000 lower)
+    _save(db, user_id, "2026-11-01", 2, savings=25000, base=50000, card=40000, card_base=90000)
+
+    jan_savings = _balance(db, "2027-01-01", "savings")
+    assert jan_savings.base_pence == 123456 + 5000  # hand-set figure kept, shifted by the change
+    jan_card = _balance(db, "2027-01-01", "credit_card")
+    assert jan_card.base_pence == 30000 - 10000  # a reducing balance shifts the other way
+
+
+def test_first_save_of_a_month_does_not_shift_anything(db) -> None:
+    user_id = make_user(db)
+    _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000)
+    draft_before = _balance(db, "2026-12-01", "savings").base_pence
+    assert draft_before == 70000
+    _save(db, user_id, "2026-12-01", 1, savings=20000, base=70000)  # first time December is saved
+    assert _balance(db, "2027-01-01", "savings").base_pence == 90000  # plain carry-forward only
+
+
+def test_resaving_without_a_change_shifts_nothing(db) -> None:
+    user_id = make_user(db)
+    _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000)
+    _save(db, user_id, "2026-12-01", 1, savings=20000, base=70000)
+    _save(db, user_id, "2026-11-01", 2, savings=20000, base=50000)
+    assert _balance(db, "2026-12-01", "savings").base_pence == 70000
+
+
+def test_counts_toward_is_validated() -> None:
+    payload = month_payload()
+    payload["entries"][3]["meta"] = {"countsToward": "mortgage"}
+    with pytest.raises(ValidationError):
+        MonthSavePayload.model_validate(payload)
+
+
+def test_custom_expense_counting_toward_the_card_reduces_it_and_is_saved(db) -> None:
+    user_id = make_user(db)
+    payload = month_payload()
+    payload["entries"][3]["meta"] = {"countsToward": "credit_card"}  # the 5,000 Massage line
+    payload["balances"][2]["basePence"] = 52700
+    payload["entries"] = [e for e in payload["entries"] if e["key"] != "credit_card"]  # no built-in
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
+    card = db.get(MonthBalance, (nov.id, "credit_card"))
+    assert (card.base_pence, card.delta_pence, card.final_pence) == (52700, 5000, 47700)
+    custom = db.scalar(select(MonthEntry).where(MonthEntry.key == "c_massage"))
+    assert custom.meta == {"countsToward": "credit_card"}
+
+
+def _save_card(db, user_id, month, revision, *, base, manual=False, card=0):
+    payload = month_payload(month=month, revision=revision)
+    payload["entries"] = [
+        e for e in payload["entries"] if e["key"] not in ("savings", "tax", "credit_card")
+    ]
+    payload["entries"].append(
+        {
+            "kind": "expense",
+            "key": "credit_card",
+            "label": "Credit card",
+            "amountPence": card,
+            "accountId": str(MAIN),
+        }
+    )
+    payload["balances"] = [
+        {
+            "key": "credit_card",
+            "label": "Credit card remaining",
+            "basePence": base,
+            "baseIsManual": manual,
+        }
+    ]
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+
+def _card(db, month_iso):
+    row = db.scalar(select(Month).where(Month.month == date.fromisoformat(month_iso)))
+    return db.get(MonthBalance, (row.id, "credit_card"))
+
+
+def test_a_typed_starting_balance_is_saved_and_flagged(db) -> None:
+    user_id = make_user(db)
+    _save_card(db, user_id, "2026-11-01", 1, base=52700, manual=True, card=20200)
+    nov = _card(db, "2026-11-01")
+    assert (nov.base_pence, nov.base_is_manual, nov.final_pence) == (52700, True, 32500)
+    dec_draft = _card(db, "2026-12-01")
+    assert (dec_draft.base_pence, dec_draft.base_is_manual) == (32500, False)  # carried, not typed
+
+
+def test_a_typed_balance_on_a_draft_survives_carry_forward(db) -> None:
+    user_id = make_user(db)
+    _save_card(db, user_id, "2026-11-01", 1, base=52700, card=20000)  # Dec draft starts at 32,700
+    # the user opens December and types its starting balance, then saves it ... then edits November
+    _save_card(db, user_id, "2026-12-01", 1, base=40000, manual=True, card=0)
+    _save_card(
+        db, user_id, "2026-11-01", 2, base=52700, card=30000
+    )  # Nov total moves 32,700 -> 22,700
+    assert _card(db, "2026-12-01").base_pence == 40000  # December still starts from what was typed
+
+
+def test_shift_stops_at_a_month_whose_start_was_typed(db) -> None:
+    user_id = make_user(db)
+    _save_card(db, user_id, "2026-11-01", 1, base=50000, card=10000)  # final 40,000
+    _save_card(db, user_id, "2026-12-01", 1, base=40000, card=0)  # final 40,000 (follows Nov)
+    _save_card(db, user_id, "2027-01-01", 1, base=70000, manual=True, card=0)  # typed: 70,000
+    _save_card(db, user_id, "2027-02-01", 1, base=70000, card=0)  # follows Jan
+    _save_card(db, user_id, "2026-11-01", 2, base=50000, card=30000)  # Nov final 40,000 -> 20,000
+
+    assert _card(db, "2026-12-01").base_pence == 20000  # follows November
+    assert _card(db, "2027-01-01").base_pence == 70000  # typed: source of truth, untouched
+    assert _card(db, "2027-02-01").base_pence == 70000  # starts from January, so unchanged

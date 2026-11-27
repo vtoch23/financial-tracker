@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from app.services.summary import calculate_month
@@ -11,6 +11,7 @@ class Entry:
     key: str
     amount_pence: int
     account_id: UUID
+    meta: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -104,3 +105,28 @@ def test_funded_account_with_no_expenses_needs_no_transfer() -> None:
     totals = calculate_month([], [], [Acct(MAIN), Acct(other, funded_by_account_id=MAIN)])
     assert totals.per_account[other].transfer_in_pence == 0
     assert totals.per_account[MAIN].transfer_out_pence == 0
+
+
+def test_available_to_move_is_income_minus_own_expenses() -> None:
+    accounts = [Acct(MAIN), Acct(CARD, funded_by_account_id=MAIN)]
+    totals = calculate_month(month_entries(), BALANCES, accounts)
+
+    main = totals.per_account[MAIN]
+    assert main.available_pence == 300000 - 178000  # 122,000 left after its own expenses
+    assert main.available_pence - main.transfer_out_pence == totals.remaining_pence
+    assert totals.per_account[CARD].available_pence == 0  # funded account is topped up to zero
+
+
+def test_a_custom_expense_can_count_toward_a_total() -> None:
+    card_line = Entry("expense", "c_abc123", 20000, MAIN, {"countsToward": "credit_card"})
+    totals = calculate_month([card_line], [Balance("credit_card", 52700)])
+    assert totals.balances_delta["credit_card"] == 20000
+    assert totals.balances_final["credit_card"] == 32700  # 527 - 200
+    assert totals.outgoing_pence == 20000  # still one ordinary expense, counted once
+
+
+def test_counts_toward_is_ignored_for_unknown_targets_and_income() -> None:
+    bogus = Entry("expense", "c_x", 100, MAIN, {"countsToward": "mortgage"})
+    income = Entry("income", "c_y", 100, MAIN, {"countsToward": "savings"})
+    totals = calculate_month([bogus, income], [Balance("savings", 0)])
+    assert totals.balances_final["savings"] == 0

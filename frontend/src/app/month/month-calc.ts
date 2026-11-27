@@ -1,4 +1,4 @@
-import { Balance, MonthState } from './month.model';
+import { Balance, Entry, MonthState } from './month.model';
 
 /** Expense key -> balance it feeds. Mirror of LINKED_EXPENSES in backend/app/services/summary.py. */
 export const LINKED_EXPENSES: Record<string, Balance['key']> = {
@@ -13,6 +13,7 @@ export interface AccountTotals {
   outgoingPence: number; // real expenses paid out
   transferInPence: number; // top-up from the funding account
   transferOutPence: number; // moved to accounts this one funds
+  availablePence: number; // income (and top-ups) minus this account's own expenses: left to move on
   netPence: number;
 }
 
@@ -26,6 +27,12 @@ export interface MonthTotals {
 }
 
 const REDUCING = new Set(['credit_card']);
+
+/** Which total an expense feeds: its built-in key, or the one the user chose. Mirror of linked_balance(). */
+export function linkedBalance(entry: Pick<Entry, 'kind' | 'key' | 'countsToward'>): Balance['key'] | null {
+  if (entry.kind !== 'expense') return null;
+  return LINKED_EXPENSES[entry.key] ?? entry.countsToward ?? null;
+}
 
 export function toPence(pounds: number | null | undefined): number {
   const value = Number(pounds);
@@ -58,7 +65,7 @@ export function calculateMonth(state: MonthState): MonthTotals {
     } else {
       outgoing += pence;
       bucket(entry.accountId).o += pence;
-      const linked = LINKED_EXPENSES[entry.key];
+      const linked = linkedBalance(entry);
       if (linked) balancesDeltaPence[linked] += pence;
     }
   }
@@ -95,11 +102,39 @@ export function calculateMonth(state: MonthState): MonthTotals {
           outgoingPence: v.o,
           transferInPence: transferIn[id] ?? 0,
           transferOutPence: transferOut[id] ?? 0,
+          availablePence: v.i + (transferIn[id] ?? 0) - v.o,
           netPence: v.i + (transferIn[id] ?? 0) - v.o - (transferOut[id] ?? 0),
         },
       ]),
     ),
   };
+}
+
+/**
+ * When an already-saved month's totals change, every later month's carried-in balance moves by the
+ * same amount (mirror of _shift_later_months in backend/app/services/month_save.py). The shift is
+ * additive, so a starting balance set by hand with "Edit amount" survives.
+ */
+export function shiftLaterMonths(later: MonthState[], before: MonthState, after: MonthState): void {
+  const was = calculateMonth(before).balancesFinalPence;
+  const now = calculateMonth(after).balancesFinalPence;
+  const deltas: Record<string, number> = {};
+  for (const [key, finalPence] of Object.entries(now)) {
+    const delta = finalPence - (was[key] ?? finalPence);
+    if (delta !== 0) deltas[key] = delta;
+  }
+  for (const month of [...later].sort((x, y) => x.month.localeCompare(y.month))) {
+    for (const key of Object.keys(deltas)) {
+      const balance = month.balances.find((b) => b.key === key);
+      if (!balance) continue;
+      if (balance.baseManual) {
+        // This month starts from a figure the user typed, so nothing after it moves either.
+        delete deltas[key];
+        continue;
+      }
+      balance.base = (toSignedPence(balance.base) + deltas[key]) / 100;
+    }
+  }
 }
 
 export function accountTotals(totals: MonthTotals, accountId: string): AccountTotals {
@@ -109,6 +144,7 @@ export function accountTotals(totals: MonthTotals, accountId: string): AccountTo
       outgoingPence: 0,
       transferInPence: 0,
       transferOutPence: 0,
+      availablePence: 0,
       netPence: 0,
     }
   );

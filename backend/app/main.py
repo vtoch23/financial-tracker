@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import date
 
 import structlog
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.errors import AppError, ValidationError
 from app.core.logging import configure_logging
-from app.db import get_db
+from app.db import SessionLocal, get_db
 from app.models import Account, Command, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import MonthSavePayload
 from app.services.action_catalog import is_action_enabled
@@ -24,6 +24,7 @@ from app.services.auth import (
     refresh_tokens,
     register_user,
 )
+from app.services.local_transport import deliver_pending
 from app.services.month_save import submit_month_save
 
 configure_logging()
@@ -69,6 +70,12 @@ def current_user(request: Request) -> AuthenticatedUser:
     return user
 
 
+def _deliver_locally(background: BackgroundTasks) -> None:
+    """Local dev only: process outbox rows after the response, in place of relay + jobs."""
+    if settings.messaging_mode == "inprocess":
+        background.add_task(lambda: deliver_pending(SessionLocal))
+
+
 def _parse_month(month: str) -> date:
     try:
         year, mon = month.split("-")
@@ -85,20 +92,25 @@ async def healthcheck() -> dict:
 
 
 @app.post("/api/auth/register", status_code=201)
-def register(payload: Credentials, db: Session = Depends(get_db)) -> dict:
+def register(
+    payload: Credentials, background: BackgroundTasks, db: Session = Depends(get_db)
+) -> dict:
     try:
-        return register_user(db, payload.email, payload.password)
+        result = register_user(db, payload.email, payload.password)
     except ValueError as exc:
         raise ValidationError(str(exc), details={}) from exc
+    _deliver_locally(background)
+    return result
 
 
 @app.post("/api/auth/login")
-def login(payload: Credentials, db: Session = Depends(get_db)) -> dict:
+def login(payload: Credentials, background: BackgroundTasks, db: Session = Depends(get_db)) -> dict:
     result = authenticate_user(db, payload.email, payload.password)
     if result is None:
         raise HTTPException(
             status_code=401, detail={"message": "Invalid email or password", "details": {}}
         )
+    _deliver_locally(background)
     return result
 
 
@@ -114,6 +126,7 @@ def refresh(payload: RefreshPayload) -> dict:
 def save_month(
     month: str,
     payload: MonthSavePayload,
+    background: BackgroundTasks,
     idempotency_key: uuid.UUID = Header(...),
     user: AuthenticatedUser = Depends(current_user),
     db: Session = Depends(get_db),
@@ -138,6 +151,7 @@ def save_month(
             status_code=409, detail={"message": "Idempotency key already used", "details": {}}
         ) from exc
     db.commit()
+    _deliver_locally(background)
     return {"commandId": str(command.id), "status": command.status}
 
 
@@ -233,6 +247,7 @@ def get_month(
                 "key": b.key,
                 "label": b.label,
                 "basePence": b.base_pence,
+                "baseIsManual": b.base_is_manual,
                 "deltaPence": b.delta_pence,
                 "finalPence": b.final_pence,
             }

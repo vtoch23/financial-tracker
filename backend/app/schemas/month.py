@@ -6,8 +6,10 @@ from datetime import date
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
+
+from app.services.summary import BALANCE_KEYS  # noqa: E402
 
 MAX_PENCE = 10**12
 KEY_PATTERN = r"^[a-z0-9_]{1,64}$"
@@ -33,7 +35,16 @@ class EntryIn(WireModel):
     account_id: UUID
     is_custom: bool = False
     position: int = Field(default=0, ge=0)
+    # meta.countsToward ("savings" | "tax_saved" | "credit_card") links an expense to a total.
     meta: dict[str, str | int | bool | None] = Field(default_factory=dict)
+
+    @field_validator("meta")
+    @classmethod
+    def _check_counts_toward(cls, meta: dict[str, str | int | bool | None]):
+        target = meta.get("countsToward")
+        if target is not None and target not in BALANCE_KEYS:
+            raise ValueError("countsToward must be savings, tax_saved or credit_card")
+        return meta
 
 
 class BalanceIn(WireModel):
@@ -41,6 +52,8 @@ class BalanceIn(WireModel):
     label: str = Field(min_length=1, max_length=80)
     # Signed: an overpaid credit card is a legitimate negative balance.
     base_pence: int = Field(ge=-MAX_PENCE, le=MAX_PENCE)
+    # True when the user typed this starting balance (source of truth: never overwritten).
+    base_is_manual: bool = False
 
 
 class TotalsIn(WireModel):

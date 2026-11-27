@@ -118,11 +118,17 @@ def apply_month_save(
         # Server totals win; a mismatch means the client calculation drifted.
         logger.warning("client_totals_mismatch", message_id=str(message_id))
 
+    previous_finals: dict[str, int] | None = None
     if month is None:
         month = Month(user_id=user_id, month=command.month)
         db.add(month)
         db.flush()
     else:
+        if month.status == "saved":
+            previous_finals = {
+                b.key: b.final_pence
+                for b in db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id))
+            }
         db.execute(delete(MonthEntry).where(MonthEntry.month_id == month.id))
         db.execute(delete(MonthBalance).where(MonthBalance.month_id == month.id))
 
@@ -156,11 +162,14 @@ def apply_month_save(
                 key=balance.key,
                 label=balance.label,
                 base_pence=balance.base_pence,
+                base_is_manual=balance.base_is_manual,
                 delta_pence=totals.balances_delta[balance.key],
                 final_pence=totals.balances_final[balance.key],
             )
         )
 
+    if previous_finals is not None:
+        _shift_later_months(db, user_id, command.month, previous_finals, totals.balances_final)
     _carry_forward(db, user_id, command, totals.balances_final)
     _sync_user_fields(db, user_id, command)
 
@@ -233,6 +242,48 @@ def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload)
     db.flush()
 
 
+def _shift_later_months(
+    db: Session,
+    user_id: uuid.UUID,
+    saved_month: date,
+    previous_finals: dict[str, int],
+    new_finals: dict[str, int],
+) -> None:
+    """Keep carried-forward balances consistent after an earlier month changes.
+
+    A month's starting balance is last month's total. If an already-saved month's total moves by
+    some amount (say Savings +300 because December was edited), every later month's starting
+    balance and total moves by the same amount. The shift is additive, so a figure the user set
+    by hand with "Edit amount" survives, and entries, income and outgoing are never touched.
+    """
+    deltas = {
+        key: final - previous_finals[key]
+        for key, final in new_finals.items()
+        if key in previous_finals and final != previous_finals[key]
+    }
+    later_months = db.scalars(
+        select(Month)
+        .where(Month.user_id == user_id, Month.month > saved_month)
+        .order_by(Month.month)
+    ).all()
+    for later in later_months:
+        if not deltas:
+            return
+        balances = db.scalars(
+            select(MonthBalance).where(
+                MonthBalance.month_id == later.id, MonthBalance.key.in_(list(deltas))
+            )
+        ).all()
+        for balance in balances:
+            if balance.base_is_manual:
+                # This month starts from a figure the user typed. It does not follow the months
+                # before it, so nothing after it moves either.
+                deltas.pop(balance.key, None)
+                continue
+            balance.base_pence += deltas[balance.key]
+            balance.final_pence += deltas[balance.key]
+
+
 def _next_month(month: date) -> date:
     return date(month.year + (month.month == 12), month.month % 12 + 1, 1)
 
@@ -252,18 +303,29 @@ def _carry_forward(
         following = Month(user_id=user_id, month=next_date, status="draft", revision=0)
         db.add(following)
         db.flush()
-    else:
-        db.execute(delete(MonthBalance).where(MonthBalance.month_id == following.id))
+    # A starting balance the user typed on the draft is kept, not replaced by the carried total.
+    typed = {
+        b.key: b.base_pence
+        for b in db.scalars(
+            select(MonthBalance).where(
+                MonthBalance.month_id == following.id, MonthBalance.base_is_manual.is_(True)
+            )
+        )
+    }
+    db.execute(delete(MonthBalance).where(MonthBalance.month_id == following.id))
 
     for balance in command.balances:
+        manual = balance.key in typed
+        base = typed[balance.key] if manual else finals[balance.key]
         db.add(
             MonthBalance(
                 month_id=following.id,
                 key=balance.key,
                 label=balance.label,
-                base_pence=finals[balance.key],
+                base_pence=base,
+                base_is_manual=manual,
                 delta_pence=0,
-                final_pence=finals[balance.key],
+                final_pence=base,
             )
         )
 
