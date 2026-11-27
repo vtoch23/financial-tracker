@@ -11,6 +11,20 @@ from app.db import Base, get_db
 from app.main import app
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_settings(monkeypatch):
+    """Tests must never depend on the developer's .env or reach a real database or broker.
+
+    .env sets MESSAGING_MODE=inprocess for local runs; here the API must only queue work, and the
+    one test that exercises in-process delivery switches it on explicitly with its own session.
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "messaging_mode", "servicebus")
+    monkeypatch.setattr(settings, "feature_job_execution_enabled", True)
+    monkeypatch.setattr(settings, "feature_month_save_enabled", True)
+
+
 @pytest.fixture()
 def session_factory():
     # TEST_DATABASE_URL=postgresql+psycopg://... runs the suite against real Postgres.

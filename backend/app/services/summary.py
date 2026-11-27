@@ -13,13 +13,14 @@ well-known keys, so there is a single place to enter each amount:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import UUID
 
 # expense key -> balance key
 LINKED_EXPENSES = {"savings": "savings", "tax": "tax_saved", "credit_card": "credit_card"}
+BALANCE_KEYS = frozenset(LINKED_EXPENSES.values())
 # A balance whose linked expense reduces the pot (paying off a card) instead of growing it.
 REDUCING_BALANCES = frozenset({"credit_card"})
 
@@ -33,6 +34,8 @@ class _Entry(Protocol):
     def amount_pence(self) -> int: ...
     @property
     def account_id(self) -> UUID: ...
+    @property
+    def meta(self) -> Mapping[str, object]: ...
 
 
 class _Balance(Protocol):
@@ -57,6 +60,11 @@ class AccountTotals:
     transfer_out_pence: int = 0  # moved to accounts this one funds
 
     @property
+    def available_pence(self) -> int:
+        """What is left to move on after this account's own expenses are paid."""
+        return self.income_pence + self.transfer_in_pence - self.outgoing_pence
+
+    @property
     def net_pence(self) -> int:
         return (
             self.income_pence
@@ -74,6 +82,17 @@ class MonthTotals:
     balances_delta: dict[str, int] = field(default_factory=dict)
     balances_final: dict[str, int] = field(default_factory=dict)
     per_account: dict[UUID, AccountTotals] = field(default_factory=dict)
+
+
+def linked_balance(entry: _Entry) -> str | None:
+    """Which total an expense line feeds: its built-in key, or the one the user chose."""
+    if entry.kind != "expense":
+        return None
+    built_in = LINKED_EXPENSES.get(entry.key)
+    if built_in is not None:
+        return built_in
+    chosen = entry.meta.get("countsToward")
+    return chosen if isinstance(chosen, str) and chosen in BALANCE_KEYS else None
 
 
 def balance_final(key: str, base_pence: int, delta_pence: int) -> int:
@@ -100,7 +119,7 @@ def calculate_month(
     income = 0
     outgoing = 0
     per_account: dict[UUID, tuple[int, int]] = {}
-    deltas = {balance_key: 0 for balance_key in LINKED_EXPENSES.values()}
+    deltas = {balance_key: 0 for balance_key in BALANCE_KEYS}
 
     for entry in entries:
         income_part, outgoing_part = per_account.get(entry.account_id, (0, 0))
@@ -110,7 +129,7 @@ def calculate_month(
         else:
             outgoing += entry.amount_pence
             outgoing_part += entry.amount_pence
-            linked = LINKED_EXPENSES.get(entry.key)
+            linked = linked_balance(entry)
             if linked is not None:
                 deltas[linked] += entry.amount_pence
         per_account[entry.account_id] = (income_part, outgoing_part)
