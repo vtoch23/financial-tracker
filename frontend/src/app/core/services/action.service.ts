@@ -2,7 +2,6 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { LINKED_EXPENSES } from '../../month/month-calc';
 import { Account, AccountKind, Balance, Entry, MonthState, createEmptyMonth, newId } from '../../month/month.model';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
@@ -19,7 +18,7 @@ interface ServerMonth {
   revision: number;
   accounts: { id: string; name: string; kind: AccountKind; fundedByAccountId: string | null }[];
   entries: { kind: 'income' | 'expense'; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean; meta?: Record<string, unknown> }[];
-  balances: { key: Balance['key']; label: string; basePence: number; baseIsManual?: boolean; deltaPence: number }[];
+  balances: { key: Balance['key']; label: string; basePence: number; baseIsManual?: boolean }[];
   fields: { kind: 'income' | 'expense'; key: string; label: string; accountId: string | null }[];
 }
 
@@ -159,18 +158,6 @@ function toMonthState(server: ServerMonth): MonthState {
       }));
 
   const template = createEmptyMonth(server.month);
-
-  // Months saved before Tax/Savings/Credit card became default lines: recreate them from the
-  // stored balance movement so no figure is lost.
-  const labels: Record<string, string> = { savings: 'Savings', tax: 'Tax', credit_card: 'Credit card' };
-  for (const [expenseKey, balanceKey] of Object.entries(LINKED_EXPENSES)) {
-    if (entries.some((e) => e.kind === 'expense' && e.key === expenseKey)) continue;
-    // Only recreate a line when old data carried an amount; otherwise the user removed it on purpose.
-    const legacy = server.entries.length ? (server.balances.find((b) => b.key === balanceKey)?.deltaPence ?? 0) : 0;
-    if (legacy === 0) continue;
-    entries.push({ kind: 'expense', key: expenseKey, label: labels[expenseKey], amount: legacy / 100, accountId: fallbackAccount, isCustom: false, countsToward: null });
-  }
-
   const balances: Balance[] = template.balances.map((b) => {
     const found = server.balances.find((s) => s.key === b.key);
     return found

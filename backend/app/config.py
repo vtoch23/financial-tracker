@@ -4,7 +4,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "finance-tracker-backend"
     environment: str = "local"
-    debug: bool = False
 
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/finance_tracker"
     jwt_secret: str = "replace-with-secure-secret-32-chars-minimum-1234"

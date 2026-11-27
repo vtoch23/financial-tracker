@@ -44,9 +44,7 @@ describe('calculateMonth', () => {
       incomePence: 300000,
       outgoingPence: 178000,
       transferInPence: 0,
-      transferOutPence: 0,
       availablePence: 122000,
-      netPence: 122000,
     });
     expect(accountTotals(totals, CARD).outgoingPence).toBe(5000);
   });
@@ -83,13 +81,13 @@ describe('account funding', () => {
     const totals = calculateMonth(funded);
     expect([totals.incomePence, totals.outgoingPence, totals.remainingPence]).toEqual([300000, 183000, 117000]);
     const card = accountTotals(totals, CARD);
-    expect([card.outgoingPence, card.transferInPence, card.netPence]).toEqual([5000, 5000, 0]);
-    expect(accountTotals(totals, MAIN).transferOutPence).toBe(5000);
+    expect([card.outgoingPence, card.transferInPence, card.availablePence]).toEqual([5000, 5000, 0]);
   });
 
-  it('makes the funding account net equal pocket money', () => {
+  it('leaves the funding account with exactly the pocket money once the transfer is made', () => {
     const totals = calculateMonth(funded);
-    expect(accountTotals(totals, MAIN).netPence).toBe(totals.remainingPence);
+    const leftAfterTransfer = accountTotals(totals, MAIN).availablePence - accountTotals(totals, CARD).transferInPence;
+    expect(leftAfterTransfer).toBe(totals.remainingPence);
   });
 
   it('shows what is left to move: income minus the account\'s own expenses', () => {

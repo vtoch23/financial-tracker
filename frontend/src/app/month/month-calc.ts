@@ -12,10 +12,10 @@ export interface AccountTotals {
   incomePence: number; // real income paid in
   outgoingPence: number; // real expenses paid out
   transferInPence: number; // top-up from the funding account
-  transferOutPence: number; // moved to accounts this one funds
   availablePence: number; // income (and top-ups) minus this account's own expenses: left to move on
-  netPence: number;
 }
+
+const NO_ACCOUNT_TOTALS: AccountTotals = { incomePence: 0, outgoingPence: 0, transferInPence: 0, availablePence: 0 };
 
 export interface MonthTotals {
   incomePence: number;
@@ -45,7 +45,7 @@ export function toSignedPence(pounds: number | null | undefined): number {
   return Number.isFinite(value) ? Math.round(value * 100) : 0;
 }
 
-export function balanceFinalPence(balance: Pick<Balance, 'key' | 'base'>, deltaPence: number): number {
+function balanceFinalPence(balance: Pick<Balance, 'key' | 'base'>, deltaPence: number): number {
   const sign = REDUCING.has(balance.key) ? -1 : 1;
   return toSignedPence(balance.base) + sign * deltaPence;
 }
@@ -71,16 +71,10 @@ export function calculateMonth(state: MonthState): MonthTotals {
   }
 
   // Transfers only move money between accounts. A funded account is topped up by exactly its own
-  // expenses, so it nets to zero; totals are untouched (the expenses already reduced income).
+  // expenses; month totals are untouched (the expenses already reduced income).
   const transferIn: Record<string, number> = {};
-  const transferOut: Record<string, number> = {};
   for (const account of state.accounts) {
-    if (!account.fundedBy) continue;
-    const needed = perAccount[account.id]?.o ?? 0;
-    transferIn[account.id] = needed;
-    transferOut[account.fundedBy] = (transferOut[account.fundedBy] ?? 0) + needed;
-    bucket(account.id);
-    bucket(account.fundedBy);
+    if (account.fundedBy) transferIn[account.id] = bucket(account.id).o;
   }
 
   const balancesFinalPence: Record<string, number> = {};
@@ -101,9 +95,7 @@ export function calculateMonth(state: MonthState): MonthTotals {
           incomePence: v.i,
           outgoingPence: v.o,
           transferInPence: transferIn[id] ?? 0,
-          transferOutPence: transferOut[id] ?? 0,
           availablePence: v.i + (transferIn[id] ?? 0) - v.o,
-          netPence: v.i + (transferIn[id] ?? 0) - v.o - (transferOut[id] ?? 0),
         },
       ]),
     ),
@@ -138,14 +130,5 @@ export function shiftLaterMonths(later: MonthState[], before: MonthState, after:
 }
 
 export function accountTotals(totals: MonthTotals, accountId: string): AccountTotals {
-  return (
-    totals.perAccount[accountId] ?? {
-      incomePence: 0,
-      outgoingPence: 0,
-      transferInPence: 0,
-      transferOutPence: 0,
-      availablePence: 0,
-      netPence: 0,
-    }
-  );
+  return totals.perAccount[accountId] ?? NO_ACCOUNT_TOTALS;
 }

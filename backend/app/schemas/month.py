@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.services.summary import BALANCE_KEYS  # noqa: E402
+from app.services.summary import BALANCE_KEYS
 
 MAX_PENCE = 10**12
 KEY_PATTERN = r"^[a-z0-9_]{1,64}$"

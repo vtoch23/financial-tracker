@@ -17,23 +17,14 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import (
-    Account,
-    Command,
-    Inbox,
-    Month,
-    MonthBalance,
-    MonthEntry,
-    Outbox,
-    UserField,
-)
+from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import MonthSavePayload
+from app.services.outbox import enqueue_event
 from app.services.summary import calculate_month
 
 logger = structlog.get_logger()
 
 HANDLER_NAME = "month.save"
-SCHEMA_VERSION = 1
 
 
 class Outcome(enum.StrEnum):
@@ -44,19 +35,6 @@ class Outcome(enum.StrEnum):
 
 class AccountOwnershipError(Exception):
     """A payload tried to use an account id that belongs to another user."""
-
-
-def build_envelope(
-    action: str, *, correlation_id: uuid.UUID, user_id: uuid.UUID, payload: dict
-) -> dict:
-    return {
-        "action": action,
-        "correlationId": str(correlation_id),
-        "userId": str(user_id),
-        "payload": payload,
-        "version": SCHEMA_VERSION,
-        "timestamp": datetime.now(UTC).isoformat(),
-    }
 
 
 # --------------------------------------------------------------------------- API side
@@ -77,16 +55,12 @@ def submit_month_save(
 
     command = Command(id=idempotency_key, user_id=user_id, type="month.save", status="pending")
     db.add(command)
-    db.add(
-        Outbox(
-            type="month.save",
-            payload=build_envelope(
-                "month.save",
-                correlation_id=idempotency_key,
-                user_id=user_id,
-                payload=payload.model_dump(mode="json", by_alias=True),
-            ),
-        )
+    enqueue_event(
+        db,
+        "month.save",
+        user_id=user_id,
+        correlation_id=idempotency_key,
+        payload=payload.model_dump(mode="json", by_alias=True),
     )
     return command
 
@@ -107,10 +81,10 @@ def apply_month_save(
 
     month = db.scalar(select(Month).where(Month.user_id == user_id, Month.month == command.month))
     if month is not None and month.revision >= command.revision:
-        _finish_command(db, message_id, "superseded")
+        finish_command(db, message_id, "superseded")
         return Outcome.SUPERSEDED
 
-    totals = calculate_month(command.entries, command.balances, command.accounts)
+    totals = calculate_month(command.entries, command.balances)
     if command.client_totals and (
         command.client_totals.remaining_pence != totals.remaining_pence
         or command.client_totals.outgoing_pence != totals.outgoing_pence
@@ -173,25 +147,16 @@ def apply_month_save(
     _carry_forward(db, user_id, command, totals.balances_final)
     _sync_user_fields(db, user_id, command)
 
-    _finish_command(db, message_id, "succeeded")
-    db.add(
-        Outbox(
-            type="month.saved",
-            payload=build_envelope(
-                "month.saved",
-                correlation_id=message_id,
-                user_id=user_id,
-                payload={"month": command.month.isoformat(), "revision": command.revision},
-            ),
-        )
+    finish_command(db, message_id, "succeeded")
+    enqueue_event(
+        db,
+        "month.saved",
+        user_id=user_id,
+        correlation_id=message_id,
+        payload={"month": command.month.isoformat(), "revision": command.revision},
     )
     db.flush()
     return Outcome.APPLIED
-
-
-def fail_command(db: Session, command_id: uuid.UUID, error: str) -> None:
-    """Mark a command failed (used by the job before dead-lettering a poison message)."""
-    _finish_command(db, command_id, "failed", error=error[:500])
 
 
 # --------------------------------------------------------------------------- helpers
@@ -208,37 +173,35 @@ def claim_inbox(db: Session, message_id: uuid.UUID, *, handler: str = HANDLER_NA
     return True
 
 
-def _finish_command(
+def finish_command(
     db: Session, command_id: uuid.UUID, status: str, error: str | None = None
 ) -> None:
+    """Record the outcome the UI polls for. Events have no command row, so this may no-op."""
     command = db.get(Command, command_id)
     if command is None:
         return
     command.status = status
-    command.error = error
+    command.error = error[:500] if error else None
     command.completed_at = datetime.now(UTC)
 
 
 def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:
+    accounts: dict[uuid.UUID, Account] = {}
     for incoming in command.accounts:
         account = db.get(Account, incoming.id)
         if account is None:
-            account = Account(
-                id=incoming.id, user_id=user_id, name=incoming.name, kind=incoming.kind
-            )
+            account = Account(id=incoming.id, user_id=user_id)
             db.add(account)
         elif account.user_id != user_id:
             raise AccountOwnershipError(str(incoming.id))
         account.name = incoming.name
         account.kind = incoming.kind
         account.position = incoming.position
-        account.funded_by_account_id = None  # set in a second pass: the source row must exist first
+        account.funded_by_account_id = None  # set below: the funding row must exist first
+        accounts[incoming.id] = account
     db.flush()
     for incoming in command.accounts:
-        if incoming.funded_by_account_id is not None:
-            account = db.get(Account, incoming.id)
-            assert account is not None
-            account.funded_by_account_id = incoming.funded_by_account_id
+        accounts[incoming.id].funded_by_account_id = incoming.funded_by_account_id
     db.flush()
 
 
@@ -261,27 +224,29 @@ def _shift_later_months(
         for key, final in new_finals.items()
         if key in previous_finals and final != previous_finals[key]
     }
-    later_months = db.scalars(
-        select(Month)
-        .where(Month.user_id == user_id, Month.month > saved_month)
+    if not deltas:
+        return
+    later_balances = db.scalars(
+        select(MonthBalance)
+        .join(Month, Month.id == MonthBalance.month_id)
+        .where(
+            Month.user_id == user_id,
+            Month.month > saved_month,
+            MonthBalance.key.in_(list(deltas)),
+        )
         .order_by(Month.month)
-    ).all()
-    for later in later_months:
-        if not deltas:
-            return
-        balances = db.scalars(
-            select(MonthBalance).where(
-                MonthBalance.month_id == later.id, MonthBalance.key.in_(list(deltas))
-            )
-        ).all()
-        for balance in balances:
-            if balance.base_is_manual:
-                # This month starts from a figure the user typed. It does not follow the months
-                # before it, so nothing after it moves either.
-                deltas.pop(balance.key, None)
-                continue
-            balance.base_pence += deltas[balance.key]
-            balance.final_pence += deltas[balance.key]
+    )
+    for balance in later_balances:
+        delta = deltas.get(balance.key)
+        if delta is None:
+            continue
+        if balance.base_is_manual:
+            # This month starts from a figure the user typed. It does not follow the months
+            # before it, so nothing after it moves either.
+            del deltas[balance.key]
+            continue
+        balance.base_pence += delta
+        balance.final_pence += delta
 
 
 def _next_month(month: date) -> date:

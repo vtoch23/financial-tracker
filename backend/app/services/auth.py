@@ -9,17 +9,10 @@ from argon2.exceptions import VerificationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from typing_extensions import TypedDict
 
 from app.config import settings
-from app.models import Outbox, User
-from app.services.month_save import build_envelope
-
-
-class AuthenticatedUser(TypedDict):
-    id: str
-    email: str
-
+from app.models import User
+from app.services.outbox import enqueue_event
 
 _PASSWORD_HASHER = PasswordHasher()
 
@@ -41,25 +34,28 @@ def _create_token(user_id: uuid.UUID | str, email: str, *, token_type: str) -> s
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def _decode_token(token: str) -> dict | None:
-    try:
-        return jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
-        return None
-
-
-def _session_result(user: User) -> dict[str, object]:
+def _token_pair(user_id: uuid.UUID | str, email: str) -> dict[str, str]:
     return {
-        "user": {"id": str(user.id), "email": user.email},
-        "access_token": _create_token(user.id, user.email, token_type="access"),
-        "refresh_token": _create_token(user.id, user.email, token_type="refresh"),
+        "access_token": _create_token(user_id, email, token_type="access"),
+        "refresh_token": _create_token(user_id, email, token_type="refresh"),
     }
+
+
+def _decode_token(token: str, *, token_type: str) -> dict | None:
+    try:
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+    except jwt.InvalidTokenError:  # also covers expired tokens
+        return None
+    return payload if payload.get("type") == token_type else None
+
+
+def _session(user: User) -> dict[str, object]:
+    return {"user": {"id": str(user.id), "email": user.email}, **_token_pair(user.id, user.email)}
 
 
 def register_user(db: Session, email: str, password: str) -> dict[str, object]:
     """Create the user and the `user.registered` outbox event in one transaction."""
-    normalized_email = email.strip().lower()
-    user = User(email=normalized_email, password_hash=_PASSWORD_HASHER.hash(password))
+    user = User(email=email.strip().lower(), password_hash=_PASSWORD_HASHER.hash(password))
     db.add(user)
     try:
         db.flush()
@@ -68,19 +64,14 @@ def register_user(db: Session, email: str, password: str) -> dict[str, object]:
         raise ValueError("User already exists") from exc
 
     # No password, hash or token ever goes into an event.
-    db.add(
-        Outbox(
-            type="user.registered",
-            payload=build_envelope(
-                "user.registered",
-                correlation_id=uuid.uuid4(),
-                user_id=user.id,
-                payload={"email": user.email, "createdAt": datetime.now(UTC).isoformat()},
-            ),
-        )
+    enqueue_event(
+        db,
+        "user.registered",
+        user_id=user.id,
+        payload={"email": user.email, "createdAt": datetime.now(UTC).isoformat()},
     )
     db.commit()
-    return _session_result(user)
+    return _session(user)
 
 
 def authenticate_user(db: Session, email: str, password: str) -> dict[str, object] | None:
@@ -92,36 +83,20 @@ def authenticate_user(db: Session, email: str, password: str) -> dict[str, objec
     except VerificationError:
         return None
 
-    db.add(
-        Outbox(
-            type="user.logged_in",
-            payload=build_envelope(
-                "user.logged_in",
-                correlation_id=uuid.uuid4(),
-                user_id=user.id,
-                payload={"at": datetime.now(UTC).isoformat()},
-            ),
-        )
+    enqueue_event(
+        db, "user.logged_in", user_id=user.id, payload={"at": datetime.now(UTC).isoformat()}
     )
     db.commit()
-    return _session_result(user)
+    return _session(user)
 
 
 def refresh_tokens(refresh_token: str) -> dict[str, str]:
-    payload = _decode_token(refresh_token)
-    if payload is None or payload.get("type") != "refresh":
+    payload = _decode_token(refresh_token, token_type="refresh")
+    if payload is None:
         raise ValueError("Invalid refresh token")
-
-    user_id = str(payload["sub"])
-    email = str(payload["email"])
-    return {
-        "access_token": _create_token(user_id, email, token_type="access"),
-        "refresh_token": _create_token(user_id, email, token_type="refresh"),
-    }
+    return _token_pair(payload["sub"], payload["email"])
 
 
-def get_current_user_from_token(token: str) -> AuthenticatedUser | None:
-    payload = _decode_token(token)
-    if payload is None or payload.get("type") != "access":
-        return None
-    return {"id": str(payload["sub"]), "email": str(payload["email"])}
+def user_id_from_access_token(token: str) -> uuid.UUID | None:
+    payload = _decode_token(token, token_type="access")
+    return uuid.UUID(payload["sub"]) if payload else None

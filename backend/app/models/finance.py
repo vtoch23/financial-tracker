@@ -27,11 +27,6 @@ from app.db import Base
 # JSONB on Postgres, plain JSON elsewhere (SQLite in unit tests).
 JsonType = JSON().with_variant(JSONB(), "postgresql")
 
-ACCOUNT_KINDS = ("current", "savings", "credit_card", "cash")
-MONTH_STATUSES = ("draft", "saved")
-ENTRY_KINDS = ("income", "expense")
-COMMAND_STATUSES = ("pending", "succeeded", "superseded", "failed")
-
 
 def _uuid_pk() -> Mapped[uuid.UUID]:
     return mapped_column(Uuid, primary_key=True, default=uuid.uuid4)

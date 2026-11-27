@@ -36,7 +36,7 @@ make frontend                     # UI on :4200
 **Local messaging:** `.env` sets `MESSAGING_MODE=inprocess`, so the API processes saves itself with the same handlers (no broker needed). Set `servicebus` to use the relay and jobs instead.
 
 Jobs (need the Service Bus emulator): `docker compose --profile jobs up --build`. The same backend image runs every entry point:
-`python -m app.jobs.month_save | user_registered | user_logged_in | relay`.
+`python -m app.jobs <month.save | user.registered | user.logged_in | relay>`.
 
 ## Tests and checks
 
