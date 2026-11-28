@@ -7,7 +7,15 @@ export const LINKED_EXPENSES: Record<string, Balance['key']> = {
   savings: 'savings',
   tax: 'tax_saved',
   credit_card: 'credit_card',
+  mortgage: 'mortgage',
 };
+
+/**
+ * Totals whose payments are partly interest. A mortgage payment is: most of it covers the month's
+ * interest at first and only the rest comes off what is owed. Everything else takes a payment in
+ * full — money moved into savings is all savings. Mirror of INTEREST_BEARING in the backend.
+ */
+export const INTEREST_BEARING = new Set<Balance['key']>(['mortgage']);
 
 /** Mirror of backend/app/services/summary.py. Keep the two in step; both are tested with the same numbers. */
 export interface AccountTotals {
@@ -100,7 +108,8 @@ export function toSignedPence(pounds: number | null | undefined): number {
  * a lender bills it. Nothing is charged on a total with no rate, nor on one that is not in debt
  * (an overpaid card sits below zero and is owed nothing).
  */
-export function monthlyInterestPence(balance: Pick<Balance, 'base' | 'annualRate'>): number {
+export function monthlyInterestPence(balance: Pick<Balance, 'key' | 'base' | 'annualRate'>): number {
+  if (!INTEREST_BEARING.has(balance.key)) return 0;
   const rate = Number(balance.annualRate);
   if (!Number.isFinite(rate) || rate <= 0) return 0;
   return Math.round((Math.max(0, toSignedPence(balance.base)) * rate) / 1200);
@@ -227,21 +236,6 @@ export function applyLayout(target: MonthState, source: MonthState): void {
     const source_ = source.balances.find((b) => b.key === balance.key);
     if (source_) balance.annualRate = source_.annualRate;
   }
-}
-
-/**
- * Layout belongs to the user, not to one month, so saving a month puts its layout on every later
- * month — not just the next one. Dropping a line drops its amount too, so a month whose totals
- * move carries that change on to the months after it, the same way editing a saved month does.
- * Mirror of _apply_layout_to_later_months in backend/app/services/month_save.py.
- */
-export function applyLayoutToLaterMonths(later: MonthState[], source: MonthState): void {
-  const ordered = [...later].sort((x, y) => x.month.localeCompare(y.month));
-  ordered.forEach((month, i) => {
-    const before = cloneMonth(month);
-    applyLayout(month, source);
-    shiftLaterMonths(ordered.slice(i + 1), before, month);
-  });
 }
 
 /**

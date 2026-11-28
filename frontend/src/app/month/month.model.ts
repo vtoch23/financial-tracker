@@ -68,6 +68,13 @@ export function customKey(): string {
   return 'c_' + newId().replace(/-/g, '').slice(0, 12);
 }
 
+/**
+ * What a mortgage charges until the user says otherwise, as a percentage a year. A mortgage always
+ * charges something, so starting at zero would quietly take the whole payment off the debt and
+ * overstate how fast it is clearing. Each total's rate is editable on the page.
+ */
+export const MORTGAGE_DEFAULT_RATE = 2.91;
+
 const DEFAULT_EXPENSES: [string, string][] = [
   ['transport', 'Transport'],
   ['rent', 'Rent'],
@@ -77,6 +84,7 @@ const DEFAULT_EXPENSES: [string, string][] = [
   ['tax', 'Tax'], // adds to "Tax saved"
   ['savings', 'Savings'], // adds to "Savings"
   ['credit_card', 'Credit card'], // payment, reduces "Credit card remaining"
+  ['mortgage', 'Mortgage'], // payment, reduces "Mortgage remaining" by its capital part
 ];
 
 /** A brand new month: everything zero, names editable, no demo data. */
@@ -96,7 +104,8 @@ export function createEmptyMonth(month: string): MonthState {
       { key: 'savings', label: 'Savings', base: 0, baseManual: false, annualRate: 0 },
       { key: 'tax_saved', label: 'Tax saved', base: 0, baseManual: false, annualRate: 0 },
       { key: 'credit_card', label: 'Credit card remaining', base: 0, baseManual: false, annualRate: 0 },
-      { key: 'mortgage', label: 'Mortgage remaining', base: 0, baseManual: false, annualRate: 0 },
+      // The one total a payment does not come off in full: see MORTGAGE_DEFAULT_RATE.
+      { key: 'mortgage', label: 'Mortgage remaining', base: 0, baseManual: false, annualRate: MORTGAGE_DEFAULT_RATE },
     ],
   };
 }

@@ -2,8 +2,13 @@
 
 `apply_month_save` is the replay-safe handler. Everything happens in the caller's transaction:
 inbox claim, stale-revision guard, replace entries/balances, recompute totals server-side,
-carry balances into next month's draft, push this month's layout onto every later month, refresh
-the user's custom-field definitions, and write the `month.saved` outbox event. The caller commits.
+carry balances into next month's draft, refresh the user's custom-field definitions, and write the
+`month.saved` outbox event. The caller commits.
+
+A month that already exists is never rewritten by saving another one: its own lines stay, and only
+its carried-in balances move (see `_shift_later_months`). The next month's draft is built from this
+month when there is not one yet, and "Copy from previous month" in the app is the explicit way to
+bring last month's figures across.
 """
 
 from __future__ import annotations
@@ -148,7 +153,6 @@ def apply_month_save(
     if previous_finals is not None:
         _shift_later_months(db, user_id, command.month, previous_finals, totals.balances_final)
     _carry_forward(db, user_id, command, totals.balances_final)
-    _apply_layout_to_later_months(db, user_id, command)
     _sync_user_fields(db, user_id, command)
 
     finish_command(db, message_id, "succeeded")
@@ -361,76 +365,6 @@ class _Pot:
     annual_rate_bp: int = 0
 
 
-def _apply_layout_to_later_months(
-    db: Session, user_id: uuid.UUID, command: MonthSavePayload
-) -> None:
-    """Every later month follows this month's layout: which lines exist and where they sit.
-
-    Layout is a property of the user, not of one month: the lines (and their labels, order, account
-    and `countsToward`) are copied onto every later month, while the amounts stay per-month. A line
-    the later month already has keeps its amount, one it gains starts at zero, and one this month no
-    longer has is dropped along with its amount.
-
-    Only dropping a line moves money, so each later month whose totals change is recomputed and the
-    change is carried on to the months after it, exactly as editing a saved month does. A month with
-    no lines at all is left alone: it predates `_carry_forward` writing them, and the app builds its
-    lines from the field catalogue, which `_sync_user_fields` keeps on this same layout.
-    """
-    wanted = {entry.key: entry for entry in command.entries}
-    later = db.scalars(
-        select(Month)
-        .where(Month.user_id == user_id, Month.month > command.month)
-        .order_by(Month.month)
-    )
-    for month in list(later):
-        rows = {
-            row.key: row
-            for row in db.scalars(select(MonthEntry).where(MonthEntry.month_id == month.id))
-        }
-        if not rows:
-            continue
-        balances = list(db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id)))
-        # The bases are untouched here, so before and after differ only in the lines and the rate.
-        pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in balances]
-        before = calculate_month([_as_line(r) for r in rows.values()], pots)
-
-        # The rate a debt charges belongs to the debt, not to one month, so it travels with the
-        # layout; the bases do not, as each month carries its own in from the month before it.
-        rates = {b.key: b.annual_rate_bp for b in command.balances}
-        for balance in balances:
-            balance.annual_rate_bp = rates.get(balance.key, balance.annual_rate_bp)
-        pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in balances]
-
-        for key, row in rows.items():
-            if key not in wanted:
-                db.delete(row)
-        kept = []
-        for key, entry in wanted.items():
-            row = rows.get(key)
-            if row is None:
-                row = MonthEntry(month_id=month.id, key=key, amount_pence=0)
-                db.add(row)
-            row.kind = entry.kind
-            row.label = entry.label
-            row.is_custom = entry.is_custom
-            row.account_id = entry.account_id
-            row.position = entry.position
-            row.meta = dict(entry.meta)
-            kept.append(row)
-
-        after = calculate_month([_as_line(r) for r in kept], pots)
-        if after == before:
-            continue
-        month.total_income_pence = after.income_pence
-        month.total_outgoing_pence = after.outgoing_pence
-        month.remaining_pence = after.remaining_pence
-        for balance in balances:
-            balance.delta_pence = after.balances_delta[balance.key]
-            balance.final_pence = after.balances_final[balance.key]
-        _shift_later_months(db, user_id, month.month, before.balances_final, after.balances_final)
-    db.flush()
-
-
 def _as_line(row: MonthEntry) -> _Line:
     return _Line(kind=row.kind, key=row.key, amount_pence=row.amount_pence, meta=row.meta)
 
@@ -438,9 +372,9 @@ def _as_line(row: MonthEntry) -> _Line:
 def _sync_user_fields(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:
     """Upsert field definitions; archive the ones this month no longer has.
 
-    The catalogue is what a month we hold nothing for is built from, so it has to agree with the
-    layout `_apply_layout_to_later_months` just gave every later month: the month being saved
-    decides, whether or not it is the latest one.
+    The catalogue is what a month we hold nothing for is built from, so the month being saved
+    decides what a brand new month starts with. Months that already exist are left alone: each
+    keeps the lines it holds, including ones added to that month and no other.
     """
     existing = {
         (f.kind, f.key): f

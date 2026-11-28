@@ -8,10 +8,10 @@ import {
   accountTotals,
   applyLayout,
   balanceDirection,
-  applyLayoutToLaterMonths,
   calculateMonth,
   carriesToNextMonth,
   formatMoney,
+  INTEREST_BEARING,
   clearAmounts,
   fillFromMonth,
   monthlyInterestPence,
@@ -201,8 +201,8 @@ function todayKey(): string {
                           <button type="button" draggable="true" class="h-7 w-4 shrink-0 cursor-grab text-sm leading-none text-slate-300 hover:text-slate-600 focus:text-slate-600 focus:outline-none" (dragstart)="startDrag($event, entry, box)" (dragend)="endDrag()" (keydown)="onHandleKey($event, entry, account)" [attr.aria-label]="'Move ' + entry.label" [attr.title]="dragHint(entry)">⠿</button>
                           @if (entry.isCustom) {
                             <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Custom field name" />
-                            <select class="h-6 w-[86px] shrink-0 rounded-md border border-slate-200 bg-white px-1 text-[10px] font-semibold text-slate-500" [ngModel]="entry.countsToward" (ngModelChange)="setCountsToward(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="Make this expense count toward one of the totals on the right">
-                              <option [ngValue]="null">No total</option>
+                            <select class="h-6 w-[92x] shrink-0 rounded-md border border-slate-200 bg-white px-1 text-[10px] font-semibold text-slate-500" [ngModel]="entry.countsToward" (ngModelChange)="setCountsToward(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="Make this expense count toward one of the totals on the right">
+                              <option [ngValue]="null">Add to total</option>
                               @for (b of state.balances; track b.key) { <option [ngValue]="b.key">{{ shortLabel(b) }}</option> }
                             </select>
                           } @else {
@@ -271,6 +271,7 @@ function todayKey(): string {
                     </p>
                   }
 
+                  @if (chargesInterest(b)) {
                   <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400">
                     @if (editingRate !== b.key) {
                       <button type="button" class="hover:underline" [class]="b.annualRate > 0 ? 'text-indigo-600' : 'text-slate-400'" (click)="beginRateEdit(b)" [attr.title]="rateHint(b)">
@@ -282,6 +283,7 @@ function todayKey(): string {
                       <button type="button" class="ml-1 text-sm text-slate-400 hover:text-slate-700" (click)="cancelRateEdit()" aria-label="Cancel rate edit" title="Leave the rate as it was (Esc)">×</button>
                     }
                   </p>
+                  }
                 </div>
               }
             </dl>
@@ -693,6 +695,11 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   // ---- interest ------------------------------------------------------------------------------
+  /** Only a mortgage splits a payment into interest and capital; the rest take one in full. */
+  protected chargesInterest(b: Balance): boolean {
+    return INTEREST_BEARING.has(b.key);
+  }
+
   /** This month's interest on the total, charged only in a month that pays something against it. */
   protected interestOf(b: Balance): number {
     return this.totals.balancesInterestPence[b.key] ?? 0;
@@ -1024,12 +1031,10 @@ export class MonthWorkspaceComponent implements DoCheck {
       this.snapshots.set(nextKey, next);
     }
 
-    // Where each line sits, and which lines there are, is user-level: every later month follows
-    // this one, not only the next. Each month keeps its own amounts.
-    applyLayoutToLaterMonths(
-      [...this.snapshots.values()].filter((m) => m.month > saved.month),
-      saved,
-    );
+    // Nothing else is touched. A month that already exists is its own: the lines it holds, and the
+    // ones the user has added to it, are not replaced by the month being saved here. Only a month
+    // that does not exist yet is built from this one, just above, and "Copy from previous month"
+    // is how figures are brought across on purpose.
   }
 
   private async syncFromServer(signedIn: boolean): Promise<void> {

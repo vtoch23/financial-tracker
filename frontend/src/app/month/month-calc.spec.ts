@@ -1,4 +1,4 @@
-import { accountTotals, applyLayout, applyLayoutToLaterMonths, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, monthlyInterestPence, linkedBalance, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths } from './month-calc';
+import { accountTotals, applyLayout, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, monthlyInterestPence, linkedBalance, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths } from './month-calc';
 import { buildMonthPayload } from './month-payload';
 import { Entry, MonthState, createEmptyMonth } from './month.model';
 
@@ -213,7 +213,7 @@ describe('counts toward and typed starting balances', () => {
   });
 });
 
-describe('layout follows the user into every later month', () => {
+describe('a month that already exists keeps its own lines', () => {
   const SAVINGS = 'savings-account';
   /** November with the Savings and Credit card expenses moved off the main account. */
   const rearranged = (): MonthState => {
@@ -224,58 +224,49 @@ describe('layout follows the user into every later month', () => {
     return next;
   };
 
-  it('moves a line to the same account in a later month, keeping that month\'s amount', () => {
-    const december = structuredClone({ ...month, month: '2026-12' });
-    december.entries.find((e) => e.key === 'savings')!.amount = 450;
+  /** `applyLayout` is only used to build a month we hold nothing for, never on an existing one. */
+  it('builds a month we hold nothing for from the layout of the latest one we do', () => {
+    const fresh = structuredClone({ ...month, month: '2026-12' });
+    fresh.entries.find((e) => e.key === 'savings')!.amount = 450;
 
-    applyLayout(december, rearranged());
+    applyLayout(fresh, rearranged());
 
-    const savings = december.entries.find((e) => e.key === 'savings')!;
+    const savings = fresh.entries.find((e) => e.key === 'savings')!;
     expect(savings.accountId).toBe(SAVINGS);
-    expect(savings.amount).toBe(450); // December's own figure, not November's
-    expect(december.entries.find((e) => e.key === 'credit_card')!.accountId).toBe(CARD);
-    expect(december.accounts.map((a) => a.id)).toEqual([MAIN, CARD, SAVINGS]);
+    expect(savings.amount).toBe(450); // its own figure, not November's
+    expect(fresh.entries.find((e) => e.key === 'credit_card')!.accountId).toBe(CARD);
+    expect(fresh.accounts.map((a) => a.id)).toEqual([MAIN, CARD, SAVINGS]);
   });
 
-  it('adds a line the later month never had, at zero, and drops one that is gone', () => {
+  it('gives it a line the source has, at zero, and leaves out one the source has dropped', () => {
     const source = structuredClone(month);
     source.entries = source.entries.filter((e) => e.key !== 'c_massage');
     source.entries.push({ kind: 'expense', key: 'c_dentist', label: 'Dentist', amount: 90, accountId: CARD, isCustom: true, countsToward: null, countsTowardDirection: null });
 
-    const december = structuredClone({ ...month, month: '2026-12' });
-    applyLayout(december, source);
+    const fresh = structuredClone({ ...month, month: '2026-12' });
+    applyLayout(fresh, source);
 
-    expect(december.entries.find((e) => e.key === 'c_massage')).toBeUndefined();
-    expect(december.entries.find((e) => e.key === 'c_dentist')!.amount).toBe(0);
+    expect(fresh.entries.find((e) => e.key === 'c_massage')).toBeUndefined();
+    expect(fresh.entries.find((e) => e.key === 'c_dentist')!.amount).toBe(0);
   });
 
-  it('reaches every later month, not just the next one', () => {
+  /**
+   * The point of the whole group: saving a month must not reach into the months after it. A box
+   * added to December alone stays in December, and November's boxes are not forced upon it.
+   */
+  it('never has its lines replaced by another month, in either direction', () => {
     const december = structuredClone({ ...month, month: '2026-12' });
-    const january = structuredClone({ ...month, month: '2027-01' });
-    const february = structuredClone({ ...month, month: '2027-02' });
+    december.entries.push({ kind: 'expense', key: 'c_december_only', label: 'Christmas', amount: 300, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null });
+    const before = structuredClone(december);
 
-    applyLayoutToLaterMonths([february, december, january], rearranged()); // deliberately unordered
+    // Saving November is the only thing that used to rewrite December. Nothing does now, so the
+    // only functions that copy lines are the ones the user asks for by name.
+    const november = rearranged();
+    november.entries.push({ kind: 'expense', key: 'c_november_only', label: 'MOT', amount: 60, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null });
 
-    for (const m of [december, january, february]) {
-      expect(m.entries.find((e) => e.key === 'savings')!.accountId).toBe(SAVINGS);
-      expect(m.accounts.some((a) => a.id === SAVINGS)).toBeTrue();
-    }
-  });
-
-  it('dropping a line drops its amount, so the months after it start lower', () => {
-    const source = structuredClone(month);
-    source.entries = source.entries.filter((e) => e.key !== 'savings');
-
-    // December pays 200 into savings and January starts from December's total.
-    const december = structuredClone({ ...month, month: '2026-12' });
-    const january = structuredClone({ ...month, month: '2027-01' });
-    const januaryBase = january.balances.find((b) => b.key === 'savings')!.base;
-
-    applyLayoutToLaterMonths([december, january], source);
-
-    expect(december.entries.find((e) => e.key === 'savings')).toBeUndefined();
-    expect(calculateMonth(december).balancesFinalPence['savings']).toBe(50000); // base only
-    expect(january.balances.find((b) => b.key === 'savings')!.base).toBe(januaryBase - 200);
+    expect(december).toEqual(before);
+    expect(december.entries.find((e) => e.key === 'c_december_only')).toBeDefined();
+    expect(december.entries.find((e) => e.key === 'c_november_only')).toBeUndefined();
   });
 });
 
@@ -538,13 +529,13 @@ describe('moving an expense between accounts', () => {
     expect(moved?.position).toBe(buildMonthPayload(state).entries.findIndex((e) => e.key === 'c_massage') - 1);
   });
 
-  it('follows the user into the later months, like any other layout change', () => {
+  it('stays in its own month, leaving the months after it as they are', () => {
     const state = structuredClone(month);
-    moveExpense(state, 'rent', CARD, null);
     const december = structuredClone({ ...month, month: '2026-12' });
-    applyLayoutToLaterMonths([december], state);
-    expect(december.entries.find((e) => e.key === 'rent')?.accountId).toBe(CARD);
-    expect(december.entries.find((e) => e.key === 'rent')?.amount).toBe(1000); // its own amount stays
+    const before = structuredClone(december);
+    moveExpense(state, 'rent', CARD, null);
+    expect(state.entries.find((e) => e.key === 'rent')?.accountId).toBe(CARD);
+    expect(december).toEqual(before);
   });
 });
 
@@ -677,9 +668,11 @@ describe('interest on what is owed', () => {
 
   it('works out a month of interest from the annual rate', () => {
     // 2.91% of £205,733 is £5,986.83 a year, so £498.90 a month.
-    expect(monthlyInterestPence({ base: 205733, annualRate: 2.91 })).toBe(49890);
-    expect(monthlyInterestPence({ base: 205733, annualRate: 0 })).toBe(0);
-    expect(monthlyInterestPence({ base: -5000, annualRate: 2.91 })).toBe(0); // nothing owed
+    expect(monthlyInterestPence({ key: 'mortgage', base: 205733, annualRate: 2.91 })).toBe(49890);
+    expect(monthlyInterestPence({ key: 'mortgage', base: 205733, annualRate: 0 })).toBe(0);
+    expect(monthlyInterestPence({ key: 'mortgage', base: -5000, annualRate: 2.91 })).toBe(0); // nothing owed
+    // Only a mortgage is split: every other total takes a payment in full.
+    expect(monthlyInterestPence({ key: 'credit_card', base: 205733, annualRate: 2.91 })).toBe(0);
   });
 
   it('takes the interest out of the payment and puts the rest against the debt', () => {
@@ -717,6 +710,14 @@ describe('interest on what is owed', () => {
     expect(buildMonthPayload(mortgage(900, 0)).balances[0].annualRateBp).toBe(0);
   });
 
+  // The worked example every amortisation table uses: I = B x r, C = M - I, B - C left owing.
+  it('matches the standard worked example: £200,000 at 4.5%, paying £1,265.30', () => {
+    const totals = calculateMonth(mortgage(1265.3, 4.5, 200000));
+    expect(totals.balancesInterestPence['mortgage']).toBe(75000); // I = 200,000 x 0.00375
+    expect(totals.balancesDeltaPence['mortgage']).toBe(-51530); // C = 1,265.30 - 750
+    expect(totals.balancesFinalPence['mortgage']).toBe(19948470); // £199,484.70 still owing
+  });
+
   it('carries the rate into the later months, since it belongs to the debt', () => {
     const december: MonthState = { ...mortgage(0, 0, 0), month: '2026-12' };
     applyLayout(december, mortgage(900));
@@ -734,5 +735,30 @@ describe('interest on what is owed', () => {
     }
     expect(months).toEqual([49890, 49793, 49695]); // interest falls as the balance does
     expect(Math.round(base)).toBe(204527);
+  });
+});
+
+describe('the built-in Mortgage box', () => {
+  it('feeds the Mortgage total on its own, with no "counts toward" to pick', () => {
+    expect(linkedBalance({ kind: 'expense', key: 'mortgage', countsToward: null, countsTowardDirection: null })).toBe('mortgage');
+  });
+
+  it('is one of the boxes a new month starts with, and the mortgage starts with its rate', () => {
+    const month = createEmptyMonth('2026-11');
+    const box = month.entries.find((e) => e.key === 'mortgage');
+    expect(box?.label).toBe('Mortgage');
+    expect(box?.isCustom).toBe(false);
+    expect(month.balances.find((b) => b.key === 'mortgage')?.annualRate).toBe(2.91);
+    // The rest charge nothing: money put into savings is all savings.
+    expect(month.balances.filter((b) => b.key !== 'mortgage').map((b) => b.annualRate)).toEqual([0, 0, 0]);
+  });
+
+  it('takes only the capital off a £205,733 mortgage when £900 goes in the box', () => {
+    const month = createEmptyMonth('2026-11');
+    month.balances.find((b) => b.key === 'mortgage')!.base = 205733;
+    month.entries.find((e) => e.key === 'mortgage')!.amount = 900;
+    const totals = calculateMonth(month);
+    expect(totals.balancesInterestPence['mortgage']).toBe(49890);
+    expect(totals.balancesFinalPence['mortgage']).toBe(20573300 - 40110);
   });
 });

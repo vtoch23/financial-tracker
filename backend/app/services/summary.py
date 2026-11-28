@@ -26,7 +26,14 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
-LINKED_EXPENSES = {"savings": "savings", "tax": "tax_saved", "credit_card": "credit_card"}
+LINKED_EXPENSES = {
+    "savings": "savings",
+    "tax": "tax_saved",
+    "credit_card": "credit_card",
+    "mortgage": "mortgage",
+}
+# Totals whose payments are partly interest: only what a payment leaves over comes off the debt.
+INTEREST_BEARING = frozenset({"mortgage"})
 BALANCE_KEYS = frozenset({"savings", "tax_saved", "credit_card", "mortgage"})
 # A balance its lines pay off (a card, a mortgage) instead of growing.
 REDUCING_BALANCES = frozenset({"credit_card", "mortgage"})
@@ -82,7 +89,7 @@ def balance_direction(entry: _Entry, key: str) -> int:
     return -1 if key in REDUCING_BALANCES else 1
 
 
-def monthly_interest(base_pence: int, annual_rate_bp: int) -> int:
+def monthly_interest(key: str, base_pence: int, annual_rate_bp: int) -> int:
     """One month's interest on what is owed: the opening balance times a twelfth of the rate.
 
     The rate is in basis points a year (291 = 2.91%), so 2.91% on 20,573,300p is 49,890p. Interest
@@ -90,7 +97,7 @@ def monthly_interest(base_pence: int, annual_rate_bp: int) -> int:
     bills it. A total with no rate, or one not in debt, is charged nothing. Mirror of
     `monthlyInterestPence` in the frontend's month-calc.ts.
     """
-    if annual_rate_bp <= 0:
+    if key not in INTEREST_BEARING or annual_rate_bp <= 0:
         return 0
     return round(max(0, base_pence) * annual_rate_bp / 120_000)
 
@@ -130,7 +137,7 @@ def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> 
     # Interest is added to what is owed, so a payment only comes off the debt by what is left of
     # it once the month's interest is covered: that remainder is the capital repaid.
     interest = {
-        b.key: monthly_interest(b.base_pence, b.annual_rate_bp) if b.key in paid else 0
+        b.key: monthly_interest(b.key, b.base_pence, b.annual_rate_bp) if b.key in paid else 0
         for b in balances
     }
     for key, charged in interest.items():

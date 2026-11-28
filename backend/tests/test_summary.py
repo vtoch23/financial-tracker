@@ -211,9 +211,34 @@ def test_no_rate_means_the_whole_payment_comes_off_as_before() -> None:
     assert totals.balances_final["mortgage"] == 20_573_300 - 90000
 
 
-def test_a_card_can_charge_interest_too_and_a_pot_in_credit_is_charged_none() -> None:
+def test_only_a_mortgage_splits_a_payment_and_a_debt_in_credit_is_charged_none() -> None:
+    """A card payment comes off the card in full, rate or no rate: only a mortgage is split."""
     card = calculate_month([expense("credit_card", 30000)], [Balance("credit_card", 90000, 1999)])
-    assert card.balances_interest["credit_card"] == round(90000 * 1999 / 120_000)
-    # An overpaid card is owed nothing, so there is nothing to charge interest on.
-    overpaid = calculate_month([expense("credit_card", 100)], [Balance("credit_card", -5000, 1999)])
-    assert overpaid.balances_interest["credit_card"] == 0
+    assert card.balances_interest["credit_card"] == 0
+    assert card.balances_final["credit_card"] == 90000 - 30000
+    # Overpaid: nothing is owed, so there is nothing to charge interest on.
+    overpaid = calculate_month(
+        [expense("mortgage", 100)], [Balance("mortgage", -5000, 291)]
+    )
+    assert overpaid.balances_interest["mortgage"] == 0
+
+
+def test_the_built_in_mortgage_expense_pays_the_mortgage_down_on_its_own() -> None:
+    """No "counts toward" needed: the Mortgage box feeds the Mortgage total, like Savings does."""
+    totals = calculate_month([expense("mortgage", 90000)], [MORTGAGE])
+    assert totals.balances_interest["mortgage"] == 49890
+    assert totals.balances_final["mortgage"] == 20_573_300 + 49890 - 90000
+
+
+def test_the_standard_worked_example() -> None:
+    """£200,000 at 4.5%, paying £1,265.30: £750 of interest, £515.30 of capital, £199,484.70 left.
+
+    I = B x r, C = M - I, and what is owed falls by C. Same numbers as the frontend's spec.
+    """
+    totals = calculate_month(
+        [expense("c_mortgage", 126530, {"countsToward": "mortgage"})],
+        [Balance("mortgage", 20_000_000, 450)],
+    )
+    assert totals.balances_interest["mortgage"] == 75000
+    assert totals.balances_delta["mortgage"] == -51530
+    assert totals.balances_final["mortgage"] == 19_948_470

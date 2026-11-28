@@ -484,7 +484,7 @@ def _three_saved_months(db, user_id) -> None:
         _save_payload(db, user_id, month_payload(month=month, revision=revision))
 
 
-def test_moving_a_line_to_another_account_reaches_every_later_month(db) -> None:
+def test_moving_a_line_leaves_the_months_after_it_alone(db) -> None:
     user_id = make_user(db)
     _three_saved_months(db, user_id)
 
@@ -500,16 +500,15 @@ def test_moving_a_line_to_another_account_reaches_every_later_month(db) -> None:
             entry["accountId"] = str(CARD)
     _save_payload(db, user_id, moved)
 
+    # November moved its own lines, and nothing else did.
+    assert _entries(db, "2026-11-01")["savings"].account_id == SAVINGS_ACCOUNT
     for month in ("2026-12-01", "2027-01-01", "2027-02-01"):
         rows = _entries(db, month)
-        assert rows["savings"].account_id == SAVINGS_ACCOUNT, month
-        assert rows["credit_card"].account_id == CARD, month
-    # The saved months keep their own figures; February's draft starts its spending at zero.
-    assert _entries(db, "2027-01-01")["savings"].amount_pence == 20000
-    assert _entries(db, "2027-02-01")["savings"].amount_pence == 0
+        assert rows["savings"].account_id == MAIN, month
+        assert rows["savings"].amount_pence == (20000 if month != "2027-02-01" else 0), month
 
 
-def test_the_february_draft_follows_the_layout_and_the_field_catalogue(db) -> None:
+def test_the_catalogue_follows_the_saved_month_but_the_months_do_not(db) -> None:
     user_id = make_user(db)
     _three_saved_months(db, user_id)
 
@@ -522,13 +521,13 @@ def test_the_february_draft_follows_the_layout_and_the_field_catalogue(db) -> No
             entry["accountId"] = str(SAVINGS_ACCOUNT)
     _save_payload(db, user_id, moved)
 
-    # The draft's own line moved, and so did the catalogue a brand new month is built from.
-    assert _entries(db, "2027-02-01")["savings"].account_id == SAVINGS_ACCOUNT
+    # A month that exists keeps its own line; only what a brand new month is built from moves.
+    assert _entries(db, "2027-02-01")["savings"].account_id == MAIN
     savings = db.scalar(select(UserField).where(UserField.key == "savings"))
     assert savings.default_account_id == SAVINGS_ACCOUNT
 
 
-def test_a_line_added_to_an_earlier_month_appears_at_zero_in_later_months(db) -> None:
+def test_a_line_added_to_an_earlier_month_is_not_forced_on_later_months(db) -> None:
     user_id = make_user(db)
     _three_saved_months(db, user_id)
 
@@ -545,13 +544,15 @@ def test_a_line_added_to_an_earlier_month_appears_at_zero_in_later_months(db) ->
     )
     _save_payload(db, user_id, added)
 
+    # November has it; the months that already exist are left as their owner arranged them.
+    assert _entries(db, "2026-11-01")["c_dentist"].amount_pence == 9000
     for month in ("2026-12-01", "2027-01-01"):
-        dentist = _entries(db, month)["c_dentist"]
-        assert dentist.amount_pence == 0, month  # the line carries, the amount does not
-        assert dentist.account_id == CARD, month
+        assert "c_dentist" not in _entries(db, month), month
+    # It does reach a month built from scratch later, through the field catalogue.
+    assert db.scalar(select(UserField).where(UserField.key == "c_dentist")).archived is False
 
 
-def test_deleting_a_line_removes_it_from_later_months_and_corrects_their_totals(db) -> None:
+def test_deleting_a_line_leaves_the_later_months_and_their_totals_alone(db) -> None:
     user_id = make_user(db)
     # A real carry-forward chain: each month pays 20,000 into savings and starts where the last ended.
     _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000)  # final 70,000
@@ -565,20 +566,59 @@ def test_deleting_a_line_removes_it_from_later_months_and_corrects_their_totals(
     _save_payload(db, user_id, dropped)
 
     december = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
-    assert "savings" not in _entries(db, "2026-12-01")
-    assert december.total_outgoing_pence == 163000  # 183,000 less the 20,000 that is gone
-    assert december.remaining_pence == 300000 - 163000
+    # December still pays into savings: dropping the line in November is November's business.
+    assert "savings" in _entries(db, "2026-12-01")
+    assert december.total_outgoing_pence == 183000
+    assert december.remaining_pence == 300000 - 183000
 
-    # Savings now sits still at the 50,000 it started from: no month pays into it any more.
+    # The balances still follow: November now adds nothing, so every later month starts 20,000
+    # lower and keeps paying its own 20,000 in on top of that.
     dec_savings = _balance(db, "2026-12-01", "savings")
     assert (dec_savings.base_pence, dec_savings.delta_pence, dec_savings.final_pence) == (
         50000,
-        0,
-        50000,
+        20000,
+        70000,
     )
-    # January followed December, and February's draft followed January.
-    assert _balance(db, "2027-01-01", "savings").base_pence == 50000
-    assert _balance(db, "2027-02-01", "savings").base_pence == 50000
+    assert _balance(db, "2027-01-01", "savings").base_pence == 70000
+    assert _balance(db, "2027-02-01", "savings").base_pence == 90000
+
+
+def test_a_box_added_to_december_survives_saving_november(db) -> None:
+    """The reported bug: November kept being copied over December, taking its own boxes with it."""
+    user_id = make_user(db)
+    _save_payload(db, user_id, month_payload())
+
+    december = month_payload(month="2026-12-01", revision=1)
+    december["entries"].append(
+        {
+            "kind": "expense",
+            "key": "c_christmas",
+            "label": "Christmas",
+            "amountPence": 30000,
+            "accountId": str(MAIN),
+            "isCustom": True,
+        }
+    )
+    december["entries"].append(
+        {
+            "kind": "income",
+            "key": "c_bonus",
+            "label": "Bonus",
+            "amountPence": 50000,
+            "accountId": str(MAIN),
+            "isCustom": True,
+        }
+    )
+    _save_payload(db, user_id, december)
+
+    # November is saved again, as it is whenever a figure in it is corrected.
+    _save_payload(db, user_id, month_payload(revision=2))
+
+    rows = _entries(db, "2026-12-01")
+    assert rows["c_christmas"].amount_pence == 30000
+    assert rows["c_bonus"].amount_pence == 50000
+    # And November did not pick December's boxes up either.
+    assert "c_christmas" not in _entries(db, "2026-11-01")
 
 
 def test_layout_never_reaches_backwards(db) -> None:
@@ -594,7 +634,7 @@ def test_layout_never_reaches_backwards(db) -> None:
     assert "savings" not in _entries(db, "2027-01-01")
 
 
-def test_dropping_a_line_from_an_earlier_month_also_drops_it_from_the_catalogue(db) -> None:
+def test_dropping_a_line_drops_it_from_the_catalogue_but_not_from_saved_months(db) -> None:
     """A later month is already saved, so the edit is not of the latest month."""
     user_id = make_user(db)
     _three_saved_months(db, user_id)
@@ -603,9 +643,9 @@ def test_dropping_a_line_from_an_earlier_month_also_drops_it_from_the_catalogue(
     dropped["entries"] = [e for e in dropped["entries"] if e["key"] != "c_massage"]
     _save_payload(db, user_id, dropped)
 
-    # Gone from the saved months after it, and from what a brand new month is built from.
-    assert "c_massage" not in _entries(db, "2026-12-01")
-    assert "c_massage" not in _entries(db, "2027-01-01")
+    # Gone from what a brand new month is built from, but the months that have it keep it.
+    assert "c_massage" in _entries(db, "2026-12-01")
+    assert "c_massage" in _entries(db, "2027-01-01")
     massage = db.scalar(select(UserField).where(UserField.key == "c_massage"))
     assert massage.archived is True
 
