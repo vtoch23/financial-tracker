@@ -1,6 +1,6 @@
-import { accountTotals, applyLayout, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, fundingSources, fundingWouldLoop, monthlyInterestPence, linkedBalance, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths, syncDepositBalances } from './month-calc';
+import { accountTotals, applyLayout, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, fundingSources, fundingWouldLoop, monthlyInterestPence, linkedBalance, moveAccount, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths, syncDepositBalances, syncTransferEntries } from './month-calc';
 import { buildMonthPayload } from './month-payload';
-import { Entry, MonthState, createEmptyMonth, depositBalanceKey } from './month.model';
+import { Entry, MonthState, createEmptyMonth, depositBalanceKey, transferEntryKey } from './month.model';
 
 // Same anonymised numbers as backend/tests/test_summary.py: keep both in step.
 const MAIN = 'main';
@@ -75,37 +75,47 @@ describe('calculateMonth', () => {
 });
 
 describe('account funding', () => {
+  const transfer = (accountId: string, pounds: number): Entry => ({
+    kind: 'transfer',
+    key: transferEntryKey(accountId),
+    label: 'Deposit',
+    amount: pounds,
+    accountId,
+    isCustom: false,
+    countsToward: null,
+    countsTowardDirection: null,
+  });
+
+  // CARD's own "Deposit" figure is typed, not derived; it happens to match CARD's own
+  // expense (c_massage, 50) so that account nets to nothing, same as the old auto-sized example.
   const funded: MonthState = {
     ...month,
     accounts: [month.accounts[0], { ...month.accounts[1], fundedBy: MAIN }],
+    entries: [...month.entries, transfer(CARD, 50)],
   };
 
-  it('tops the funded account up by its own expenses and leaves month totals alone', () => {
+  it('shows the typed figure as In on the funded account, and leaves month totals alone', () => {
     const totals = calculateMonth(funded);
     expect([totals.incomePence, totals.outgoingPence, totals.remainingPence]).toEqual([300000, 183000, 117000]);
     const card = accountTotals(totals, CARD);
     expect([card.outgoingPence, card.transferInPence, card.availablePence]).toEqual([5000, 5000, 0]);
   });
 
-  it('leaves the funding account with exactly the pocket money once the transfer is made', () => {
+  it("adds the same figure to the funding account's Out, so its Remaining is what is truly left", () => {
     const totals = calculateMonth(funded);
-    const leftAfterTransfer = accountTotals(totals, MAIN).availablePence - accountTotals(totals, CARD).transferInPence;
-    expect(leftAfterTransfer).toBe(totals.remainingPence);
-  });
-
-  it('shows what is left to move: income minus the account\'s own expenses', () => {
-    const totals = calculateMonth(funded);
-    expect(accountTotals(totals, MAIN).availablePence).toBe(122000);
-    expect(accountTotals(totals, CARD).availablePence).toBe(0);
+    const main = accountTotals(totals, MAIN);
+    // Barclays' own expenses (1780) plus the 50 it sends Revolut, taken off its own income (3000).
+    expect(main.outgoingPence).toBe(178000 + 5000);
+    expect(main.availablePence).toBe(totals.remainingPence);
   });
 
   it('sends the funding link in the payload', () => {
     expect(buildMonthPayload(funded).accounts[1].fundedByAccountId).toBe(MAIN);
   });
 
-  it('sizes a chain so each link covers what it passes on', () => {
-    // Barclays -> Revolut -> the savings pot. Revolut spends 100 of its own and passes 300 on,
-    // so Barclays must send it 400 and the pot gets its 300.
+  it('adds each link of a chain to its own funder, independently of the others', () => {
+    // Barclays -> Revolut -> the savings pot, each with its own typed "Deposit" figure:
+    // 40 into Revolut, 30 on into the pot. Neither is derived from the other.
     const POT = 'pot';
     const chained: MonthState = {
       ...month,
@@ -118,6 +128,8 @@ describe('account funding', () => {
         { kind: 'income', key: 'main_income', label: 'Main income', amount: 1000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null },
         { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 100, accountId: CARD, isCustom: true, countsToward: null, countsTowardDirection: null },
         { kind: 'expense', key: 'c_fees', label: 'Fees', amount: 300, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null },
+        transfer(CARD, 400),
+        transfer(POT, 300),
       ],
       balances: [],
     };
@@ -125,7 +137,14 @@ describe('account funding', () => {
     expect(accountTotals(totals, POT).transferInPence).toBe(30000);
     expect(accountTotals(totals, CARD).transferInPence).toBe(40000);
     expect(accountTotals(totals, MAIN).transferInPence).toBe(0);
-    // Everything the chain spent still comes off the month once, and only once.
+    // Out picks up what each account passes on to an *ordinary* account it funds: Barclays' Out is
+    // the 400 it sends Revolut. Revolut's is its own 100 only — the 300 it sends on to the pot is
+    // left out, since the pot is savings and that money is a split of what Revolut already spent
+    // once as its own Fees expense, not a further amount leaving Revolut.
+    expect(accountTotals(totals, CARD).outgoingPence).toBe(10000);
+    expect(accountTotals(totals, MAIN).outgoingPence).toBe(40000);
+    // A transfer is never spending, however many links pass it on: only the real expenses count.
+    expect(totals.outgoingPence).toBe(10000 + 30000);
     expect(totals.remainingPence).toBe(60000);
   });
 
@@ -154,6 +173,125 @@ describe('account funding', () => {
       balances: [],
     };
     expect(() => calculateMonth(looped)).not.toThrow();
+  });
+});
+
+describe('syncTransferEntries', () => {
+  const POT = 'pot';
+  const withFunding = (): MonthState => ({
+    ...structuredClone(month),
+    accounts: [month.accounts[0], { ...month.accounts[1], fundedBy: MAIN }],
+  });
+
+  it("gives a funded account its 'Deposit' line, at zero", () => {
+    const state = withFunding();
+    expect(syncTransferEntries(state)).toBe(true);
+    const entry = state.entries.find((e) => e.kind === 'transfer');
+    expect(entry).toEqual({ kind: 'transfer', key: transferEntryKey(CARD), label: 'Deposit', amount: 0, accountId: CARD, isCustom: false, countsToward: null, countsTowardDirection: null });
+  });
+
+  it('changes nothing on a second pass, so a change-detection run is cheap', () => {
+    const state = withFunding();
+    syncTransferEntries(state);
+    expect(syncTransferEntries(state)).toBe(false);
+  });
+
+  it('keeps a typed figure once it exists', () => {
+    const state = withFunding();
+    syncTransferEntries(state);
+    state.entries.find((e) => e.kind === 'transfer')!.amount = 40;
+    expect(syncTransferEntries(state)).toBe(false);
+    expect(state.entries.find((e) => e.kind === 'transfer')?.amount).toBe(40);
+  });
+
+  it('drops the line once the account is no longer funded by another', () => {
+    const state = withFunding();
+    syncTransferEntries(state);
+    state.accounts[1].fundedBy = null;
+    expect(syncTransferEntries(state)).toBe(true);
+    expect(state.entries.some((e) => e.kind === 'transfer')).toBe(false);
+  });
+
+  it('redirects to the new funder without touching the figure, when Funded from changes', () => {
+    const state: MonthState = {
+      ...structuredClone(month),
+      accounts: [
+        { id: MAIN, name: 'Barclays', kind: 'current', fundedBy: null },
+        { id: CARD, name: 'Revolut', kind: 'current', fundedBy: MAIN },
+        { id: POT, name: 'Trading 212', kind: 'savings', fundedBy: null },
+      ],
+    };
+    syncTransferEntries(state);
+    state.entries.find((e) => e.kind === 'transfer')!.amount = 75;
+    state.accounts[1].fundedBy = POT; // Revolut is now funded by the pot instead of Barclays
+
+    expect(syncTransferEntries(state)).toBe(false); // the same line still belongs to Revolut
+    const totals = calculateMonth(state);
+    expect(accountTotals(totals, POT).outgoingPence).toBe(7500); // the pot now sends it, not Barclays
+    expect(accountTotals(totals, MAIN).outgoingPence).toBe(178000); // its own expenses only, untouched
+  });
+});
+
+describe("a savings or investments account's Deposit feeds its own total", () => {
+  const POT = 'pot';
+  const POT_TOTAL = depositBalanceKey(POT);
+
+  const funded = (kind: 'savings' | 'investments'): MonthState => ({
+    ...structuredClone(month),
+    accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind, fundedBy: MAIN }],
+    balances: [...month.balances, { key: POT_TOTAL, label: 'Trading 212', base: 5000, baseManual: false, annualRate: 0 }],
+    entries: [...month.entries, { kind: 'transfer', key: transferEntryKey(POT), label: 'Deposit', amount: 300, accountId: POT, isCustom: false, countsToward: null, countsTowardDirection: null }],
+  });
+
+  it('adds the typed Deposit figure to the total, for both savings and investments kinds', () => {
+    for (const kind of ['savings', 'investments'] as const) {
+      const totals = calculateMonth(funded(kind));
+      expect(totals.balancesFinalPence[POT_TOTAL]).toBe(500000 + 30000); // carried 5,000 + 300 deposited
+    }
+  });
+
+  it("does not touch the month's own income or outgoing, same as any other transfer", () => {
+    const base = calculateMonth(month);
+    const totals = calculateMonth(funded('savings'));
+    expect(totals.outgoingPence).toBe(base.outgoingPence);
+    expect(totals.incomePence).toBe(base.incomePence);
+  });
+
+  it("does not also count as an expense of the account funding it, unlike an ordinary transfer", () => {
+    // MAIN already has a Savings expense (200) that pays for this deposit; counting the deposit as
+    // a second expense of MAIN, on top of that, would take the same money off MAIN twice. This is
+    // what distinguishes a deposit into a savings or investments account from funding an ordinary
+    // one — see the equivalent "adds each link of a chain..." case in the account-funding specs.
+    const base = calculateMonth(month);
+    const totals = calculateMonth(funded('savings'));
+    expect(accountTotals(totals, MAIN).outgoingPence).toBe(accountTotals(base, MAIN).outgoingPence);
+    // It still shows as In on the pot itself — only MAIN's Out is spared, not the pot's own figures.
+    expect(accountTotals(totals, POT).transferInPence).toBe(30000);
+  });
+
+  it('leaves an older money-in line alone once the account is no longer savings or investments', () => {
+    // The account used to be savings and had a money-in line; its kind has since changed to
+    // current, so the Deposit line (gone, per syncTransferEntries) cannot feed the total any more,
+    // but the old money-in line still does, exactly as it always has.
+    const state: MonthState = {
+      ...structuredClone(month),
+      accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'current', fundedBy: null }],
+      balances: [...month.balances, { key: POT_TOTAL, label: 'Trading 212', base: 5000, baseManual: false, annualRate: 0 }],
+      entries: [...month.entries, { kind: 'deposit', key: 'c_old', label: 'Old split', amount: 200, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null }],
+    };
+    expect(calculateMonth(state).balancesFinalPence[POT_TOTAL]).toBe(500000 + 20000);
+  });
+
+  it('does not let a transfer feed the total of an account that is not savings or investments', () => {
+    const current: MonthState = {
+      ...structuredClone(month),
+      accounts: [...month.accounts, { id: POT, name: 'Cash pot', kind: 'current', fundedBy: MAIN }],
+      balances: [...month.balances, { key: POT_TOTAL, label: 'Cash pot', base: 5000, baseManual: false, annualRate: 0 }],
+      entries: [...month.entries, { kind: 'transfer', key: transferEntryKey(POT), label: 'Deposit', amount: 300, accountId: POT, isCustom: false, countsToward: null, countsTowardDirection: null }],
+    };
+    const totals = calculateMonth(current);
+    expect(totals.balancesFinalPence[POT_TOTAL]).toBe(500000); // untouched: current is not a deposit kind
+    expect(accountTotals(totals, POT).transferInPence).toBe(30000); // still shows as In on the account itself
   });
 });
 
@@ -782,9 +920,10 @@ describe('income boxes that move a total', () => {
     expect(main.availablePence).toBe(278400);
   });
 
-  it('does not inflate the top-up a funded account is sent', () => {
-    // Revolut is funded by Barclays and pays 1,949 of its own expenses, while a 347 refund lands
-    // in it earmarked for the card. Barclays must still send the full 1,949.
+  it('keeps a typed transfer separate from earmarked income on the same account', () => {
+    // Revolut is funded by Barclays, which types in 1,949 to cover Revolut's own expenses, while
+    // a 347 refund lands in Revolut earmarked for the card. The earmarked refund neither inflates
+    // nor deflates the typed figure.
     const funded: MonthState = {
       ...month,
       accounts: [
@@ -794,6 +933,7 @@ describe('income boxes that move a total', () => {
       entries: [
         income('c_refunds', 347, 'credit_card', 'subtract'),
         { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 1949, accountId: CARD, isCustom: true, countsToward: null, countsTowardDirection: null },
+        { kind: 'transfer', key: transferEntryKey(CARD), label: 'Deposit', amount: 1949, accountId: CARD, isCustom: false, countsToward: null, countsTowardDirection: null },
       ],
       balances: [{ key: 'credit_card', label: 'Credit card remaining', base: 676, baseManual: false, annualRate: 0 }],
     };
@@ -944,6 +1084,59 @@ describe('moving an expense between accounts', () => {
     moveExpense(state, 'rent', CARD, null);
     expect(state.entries.find((e) => e.key === 'rent')?.accountId).toBe(CARD);
     expect(december).toEqual(before);
+  });
+});
+
+describe('moving an account', () => {
+  const POT = 'pot';
+  const withThree: MonthState = {
+    ...month,
+    accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'savings', fundedBy: null }],
+  };
+  const ids = (state: MonthState) => state.accounts.map((a) => a.id);
+
+  it('moves one account before another, leaving the rest in place', () => {
+    const state = structuredClone(withThree);
+    expect(moveAccount(state, POT, MAIN)).toBe(true);
+    expect(ids(state)).toEqual([POT, MAIN, CARD]);
+  });
+
+  it('sends an account to the end of the list', () => {
+    const state = structuredClone(withThree);
+    expect(moveAccount(state, MAIN, null)).toBe(true);
+    expect(ids(state)).toEqual([CARD, POT, MAIN]);
+  });
+
+  it('changes nothing about the account itself: its lines, totals and fundedBy all travel with it', () => {
+    const state = structuredClone(withThree);
+    const before = structuredClone(state.accounts.find((a) => a.id === MAIN));
+    moveAccount(state, MAIN, null);
+    expect(state.accounts.find((a) => a.id === MAIN)).toEqual(before);
+    expect(state.entries.filter((e) => e.accountId === MAIN)).toEqual(month.entries.filter((e) => e.accountId === MAIN));
+  });
+
+  it('answers false, and changes nothing, when dropped where it already is', () => {
+    // withThree is ordered [MAIN, CARD, POT].
+    const state = structuredClone(withThree);
+    expect(moveAccount(state, MAIN, CARD)).toBe(false); // already right before CARD
+    expect(moveAccount(state, CARD, POT)).toBe(false); // already right before POT
+    expect(moveAccount(state, POT, null)).toBe(false); // already last
+    expect(moveAccount(state, MAIN, MAIN)).toBe(false); // before itself
+    expect(state).toEqual(withThree);
+  });
+
+  it('leaves the list alone for an unknown account', () => {
+    const state = structuredClone(withThree);
+    expect(moveAccount(state, 'gone', MAIN)).toBe(false);
+    expect(state).toEqual(withThree);
+  });
+
+  it('is sent to the server as the new order, so the move survives a save', () => {
+    const state = structuredClone(withThree);
+    moveAccount(state, POT, MAIN);
+    const sent = buildMonthPayload(state).accounts;
+    expect(sent.map((a) => a.id)).toEqual([POT, MAIN, CARD]);
+    expect(sent.map((a) => a.position)).toEqual([0, 1, 2]);
   });
 });
 

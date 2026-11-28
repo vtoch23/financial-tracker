@@ -94,19 +94,27 @@ class Month(Base):
 
 
 class MonthEntry(Base):
-    """An income, expense or deposit line. Custom fields are simply rows with is_custom = true.
+    """An income, expense, deposit or transfer line. Custom fields are rows with is_custom = true.
 
     A *deposit* is a money-in line on an account that holds money put aside (savings or
     investments): it records where money an expense has already moved then went. It takes nothing
     off the month — counting it would take the same money off twice — so it is a separate kind.
     What it does feed is the account's own carried total, `deposits_<account id>`, which builds up
     month by month.
+
+    A *transfer* is the "Deposit" line an account funded from another has: how much moves in
+    from the account funding it, typed directly rather than derived. It changes no total either,
+    for the same reason a deposit does not; the per-account math that adds it to the funding
+    account's own outgoing lives in the frontend only (see month-calc.ts), same as every other
+    per-account figure.
     """
 
     __tablename__ = "month_entries"
     __table_args__ = (
         UniqueConstraint("month_id", "key", name="uq_month_entries_month_key"),
-        CheckConstraint("kind IN ('income','expense','deposit')", name="ck_month_entries_kind"),
+        CheckConstraint(
+            "kind IN ('income','expense','deposit','transfer')", name="ck_month_entries_kind"
+        ),
         CheckConstraint("amount_pence >= 0", name="ck_month_entries_amount"),
     )
 

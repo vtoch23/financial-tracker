@@ -25,9 +25,13 @@ What a deposit does feed is a carried-forward total of its own, one per account,
 
 That total behaves like any other pot — it starts at what the month before it finished at, and
 the user may type a starting figure instead — so the money paid into the account builds up month
-on month instead of reading as this month's split alone. Nothing here looks at the account's
-kind: the key is built from the account id, so which kinds take money-in lines is settled in the
-UI alone (see DEPOSIT_ACCOUNT_KINDS in the frontend's month.model.ts).
+on month instead of reading as this month's split alone.
+
+A *transfer* is the "Deposit" line an account funded from another has (see `MonthEntry.kind`): how
+much moves in from the account funding it, typed directly rather than derived. On a savings or
+investments account it feeds the same total a deposit does — it has replaced money-in lines as the
+only way such an account grows one — so `calculate_month` needs to know which accounts those are;
+everywhere else, an account's kind plays no part.
 
 Each contribution is signed, and `final = base + delta`. Which way a line goes is the total's own
 direction — a card or a mortgage is paid off, the rest grow — unless the line says otherwise with
@@ -59,6 +63,9 @@ DIRECTIONS = {"add": 1, "subtract": -1}
 # A savings account's own carried total, fed by its money-in lines. The account id is in the key
 # so the total survives a rename, and `^[a-z0-9_]{1,64}$` (the wire format) allows no dashes.
 DEPOSIT_BALANCE_PREFIX = "deposits_"
+# Account kinds that take money in and keep it, rather than spend it — the ones a transfer feeds
+# a deposit total for. Mirror of DEPOSIT_ACCOUNT_KINDS in the frontend's month.model.ts.
+DEPOSIT_ACCOUNT_KINDS = frozenset({"savings", "investments"})
 
 
 def deposit_balance_key(account_id: object) -> str:
@@ -103,15 +110,28 @@ class MonthTotals:
     balances_final: dict[str, int]
 
 
-def linked_balance(entry: _Entry) -> str | None:
+def linked_balance(
+    entry: _Entry, deposit_account_ids: frozenset[object] = frozenset()
+) -> str | None:
     """Which total a line feeds: a built-in expense key, or the total the user chose.
 
     A money-in line always feeds the total belonging to the account it was paid into, whatever an
     older line of its own may still name: it is a split of money an expense has already moved, so
     letting it choose a built-in total as well would count the same money twice.
+
+    A transfer feeds the same total, but only on an account in `deposit_account_ids` — a savings
+    or investments account, which has no money-in lines of its own left to add (see
+    DEPOSIT_ACCOUNT_KINDS and the frontend's month-calc.ts, which mirrors this exactly). The caller
+    passes the ids, since nothing else this function sees says what kind an account currently is.
     """
     if entry.kind == "deposit":
         return deposit_balance_key(entry.account_id)
+    if entry.kind == "transfer":
+        return (
+            deposit_balance_key(entry.account_id)
+            if entry.account_id in deposit_account_ids
+            else None
+        )
     built_in = LINKED_EXPENSES.get(entry.key) if entry.kind == "expense" else None
     chosen = built_in or entry.meta.get("countsToward")
     return chosen if isinstance(chosen, str) and chosen in BALANCE_KEYS else None
@@ -142,11 +162,16 @@ def monthly_interest(key: str, base_pence: int, annual_rate_bp: int) -> int:
     return round(max(0, base_pence) * annual_rate_bp / 120_000)
 
 
-def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> MonthTotals:
+def calculate_month(
+    entries: Iterable[_Entry],
+    balances: Iterable[_Balance],
+    deposit_account_ids: frozenset[object] = frozenset(),
+) -> MonthTotals:
     """income = income lines; outgoing = expense lines (savings, tax and card payments included)
     plus earmarked income; remaining = income - outgoing; each balance carries forward as base
     plus its signed movements. A deposit is a breakdown of money already counted, so it adds
-    nothing to income or outgoing; it only builds up its own account's total.
+    nothing to income or outgoing; it only builds up its own account's total. A transfer does the
+    same, on a savings or investments account (`deposit_account_ids`) — see `linked_balance`.
 
     Income that names a total is counted twice over, once in and once out, so it shows up in the
     month's income without ever reaching what is left to spend.
@@ -158,7 +183,7 @@ def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> 
     # a month left empty does not quietly grow the mortgage before its payment has been entered.
     paid: set[str] = set()
     for entry in entries:
-        linked = linked_balance(entry)
+        linked = linked_balance(entry, deposit_account_ids)
         if entry.kind == "income":
             income += entry.amount_pence
             if linked is not None:

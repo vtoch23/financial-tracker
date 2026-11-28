@@ -30,7 +30,10 @@ class AccountIn(WireModel):
 class EntryIn(WireModel):
     # "deposit" is a money-in line on an account that holds money put aside: it says where money
     # an expense has already moved then went. It changes no total of its own.
-    kind: Literal["income", "expense", "deposit"]
+    # "transfer" is the "Deposit" line a funded account has: how much moves in from the
+    # account funding it, typed directly by the user. Like a deposit it changes no total, and the
+    # frontend is what adds it to the funding account's own outgoing — the backend only stores it.
+    kind: Literal["income", "expense", "deposit", "transfer"]
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
     amount_pence: int = Field(ge=0, le=MAX_PENCE)
@@ -93,9 +96,9 @@ class MonthSavePayload(WireModel):
             raise ValueError("account names must be unique")
 
         # Any account may fund any other, and a chain is fine (the current account tops up the
-        # card, which tops up the savings pot): the transfer each one needs is its own outgoings
-        # plus whatever it passes on. The one shape that cannot work is a loop, where no account
-        # can be sized without already knowing the answer.
+        # card, which tops up the savings pot): each link's own "Deposit" figure is typed in
+        # independently. The one shape that cannot work is a loop, where funding never bottoms out
+        # at an account that pays for itself.
         funded = {a.id: a.funded_by_account_id for a in self.accounts if a.funded_by_account_id}
         for account_id, source_id in funded.items():
             if source_id == account_id:

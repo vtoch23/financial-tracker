@@ -1,20 +1,28 @@
 export type AccountKind = 'current' | 'savings' | 'credit_card' | 'cash' | 'investments';
 /**
- * A line on the page. A *deposit* is a money-in line on an account that holds money put aside — a
- * savings or an investments account (see `DEPOSIT_ACCOUNT_KINDS`). It says where money an expense
- * has already moved then went, so it takes nothing off the month. What it does feed is the
- * account's own carried total, which builds up month after month (see `depositBalanceKey`).
+ * A line on the page.
+ *
+ * A *deposit* is a money-in line on an account that holds money put aside — a savings or an
+ * investments account (see `DEPOSIT_ACCOUNT_KINDS`). It says where money an expense has already
+ * moved then went, so it takes nothing off the month. What it does feed is the account's own
+ * carried total, which builds up month after month (see `depositBalanceKey`).
+ *
+ * A *transfer* is the "Deposit" line on an account funded from another (see `Account.fundedBy`
+ * and `transferEntryKey`): how much moves in from the account that funds it. It is typed directly,
+ * not spending and not income, so like a deposit it changes neither the month's income nor its
+ * outgoing — but it does show on both ends: as this account's In, and as Out on the account funding
+ * it. There is exactly one per funded account, kept in step by `syncTransferEntries`.
  */
-export type EntryKind = 'income' | 'expense' | 'deposit';
+export type EntryKind = 'income' | 'expense' | 'deposit' | 'transfer';
 
 export interface Account {
   id: string;
   name: string;
   kind: AccountKind;
   /**
-   * When set, this account is topped up by a transfer from that account, sized to cover its own
-   * outgoings — its expenses and its savings deposits — plus whatever it passes on to the
-   * accounts it funds in turn. Any account may fund any other; only a loop is refused.
+   * When set, this account is funded by a transfer from that account: see the "Deposit" line
+   * on it, a transfer entry the user types an amount into (`transferEntryKey`). Any account may
+   * fund any other; only a loop is refused.
    */
   fundedBy: string | null;
 }
@@ -36,6 +44,15 @@ export function depositBalanceKey(accountId: string): DepositBalanceKey {
 
 export function isDepositBalance(key: string): key is DepositBalanceKey {
   return key.startsWith('deposits_');
+}
+
+/**
+ * The key of the one "Deposit" entry a funded account has: how much moves into it from the
+ * account funding it, typed in directly. Keyed by account like `depositBalanceKey`, for the same
+ * reason — it survives a rename, and the wire format allows no dashes.
+ */
+export function transferEntryKey(accountId: string): string {
+  return `transfer_${accountId.replace(/-/g, '')}`;
 }
 
 /** An income or expense line. Amounts are pounds in the UI and converted to pence at the edge. */

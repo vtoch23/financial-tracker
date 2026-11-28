@@ -256,6 +256,95 @@ def test_funding_account_is_persisted_and_totals_unchanged(db) -> None:
     assert (month.total_outgoing_pence, month.remaining_pence) == (183000, 117000)
 
 
+def test_transfer_entry_on_a_non_deposit_account_touches_no_total_and_does_not_carry(db) -> None:
+    """A "Deposit" line is typed by the user, not derived; the backend just stores it like any
+    other entry. CARD here is a credit card, not a savings or investments account, so it feeds no
+    total — the per-account math that adds it to the funding account's own outgoing lives in the
+    frontend only — and, like an expense, does not carry its amount into next month's draft."""
+    user_id = make_user(db)
+    payload = month_payload()
+    payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
+    payload["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_card",
+            "label": "Deposit",
+            "amountPence": 194900,
+            "accountId": str(CARD),
+        }
+    )
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    saved = db.scalar(select(MonthEntry).where(MonthEntry.key == "transfer_card"))
+    assert saved is not None and (saved.kind, saved.amount_pence) == ("transfer", 194900)
+    month = db.scalar(select(Month).where(Month.status == "saved"))
+    # Unaffected by the transfer entry: the backend has no notion of who it is "funding".
+    assert (month.total_outgoing_pence, month.remaining_pence) == (183000, 117000)
+
+    draft = db.scalar(select(Month).where(Month.status == "draft"))
+    carried = db.scalar(
+        select(MonthEntry).where(MonthEntry.month_id == draft.id, MonthEntry.key == "transfer_card")
+    )
+    assert carried is not None and carried.amount_pence == 0
+
+
+@pytest.mark.parametrize("kind", ["savings", "investments"])
+def test_transfer_entry_on_a_savings_or_investments_account_feeds_its_total(db, kind) -> None:
+    """A Deposit line is the only money-in a savings or investments account takes now, so the
+    server has to feed its total from it directly — a mismatch here would mean the figure the
+    frontend showed before saving does not survive the save."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    payload = month_payload()
+    payload["accounts"].append(
+        {"id": str(pot), "name": "Trading 212", "kind": kind, "fundedByAccountId": str(MAIN)}
+    )
+    payload["entries"].append(
+        {
+            "kind": "transfer",
+            "key": f"transfer_{pot.hex}",
+            "label": "Deposit",
+            "amountPence": 30000,
+            "accountId": str(pot),
+        }
+    )
+    payload["balances"].append(
+        {"key": deposit_balance_key(pot), "label": "Trading 212", "basePence": 50000}
+    )
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    month = db.scalar(select(Month).where(Month.status == "saved"))
+    total = db.get(MonthBalance, (month.id, deposit_balance_key(pot)))
+    assert total is not None
+    assert (total.base_pence, total.delta_pence, total.final_pence) == (50000, 30000, 80000)
+    # Still untouched: a transfer is never real spending, whatever account it lands on.
+    assert month.total_outgoing_pence == 183000
+
+
+def test_swapping_two_accounts_names_does_not_collide_on_the_unique_constraint(db) -> None:
+    """Renaming is in two passes precisely so this works: setting each account's new name in turn
+    would try to give MAIN the name CARD still holds before CARD has been renamed away from it."""
+    user_id = make_user(db)
+    first = month_payload()
+    key = submit_and_apply(db, user_id, first)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=first)
+    db.commit()
+
+    swapped = month_payload(revision=2)
+    swapped["accounts"][0]["name"] = "Credit card"  # was "Main account"
+    swapped["accounts"][1]["name"] = "Main account"  # was "Credit card"
+    key = submit_and_apply(db, user_id, swapped)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=swapped)
+    db.commit()
+
+    assert db.get(Account, MAIN).name == "Credit card"
+    assert db.get(Account, CARD).name == "Main account"
+
+
 @pytest.mark.parametrize(
     "funding",
     [

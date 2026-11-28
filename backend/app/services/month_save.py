@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import EntryIn, MonthSavePayload
 from app.services.outbox import enqueue_event
-from app.services.summary import calculate_month, linked_balance
+from app.services.summary import DEPOSIT_ACCOUNT_KINDS, calculate_month, linked_balance
 
 logger = structlog.get_logger()
 
@@ -90,7 +90,7 @@ def apply_month_save(
         finish_command(db, message_id, "superseded")
         return Outcome.SUPERSEDED
 
-    totals = calculate_month(command.entries, command.balances)
+    totals = calculate_month(command.entries, command.balances, _deposit_account_ids(command))
     if command.client_totals and (
         command.client_totals.remaining_pence != totals.remaining_pence
         or command.client_totals.outgoing_pence != totals.outgoing_pence
@@ -192,20 +192,46 @@ def finish_command(
     command.completed_at = datetime.now(UTC)
 
 
+def _placeholder_name(account_id: uuid.UUID) -> str:
+    """A name no real account would ever have, used to clear the way for a rename (see below)."""
+    return f"__pending_rename__{account_id}"
+
+
+def _deposit_account_ids(command: MonthSavePayload) -> frozenset[uuid.UUID]:
+    """Ids of accounts in this payload whose Deposit line feeds a total (see `calculate_month`)."""
+    return frozenset(a.id for a in command.accounts if a.kind in DEPOSIT_ACCOUNT_KINDS)
+
+
 def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:
+    """Create or update every account the payload names, then link its funding.
+
+    Names are renamed in two passes. Account names are unique per user, so giving each account its
+    target name as we go can collide with whatever another account's row still holds — swapping two
+    accounts' names (or several, round-robin) is the clearest case, and the schema already allows it
+    since it only checks the payload's own names are unique, not the order rows are written in. The
+    first pass moves every touched account out of the way with a name nothing real would collide
+    with, and flushes so the database has seen it; the second pass then gives every row its real
+    name, by which point nothing still holds a name this payload wants to reuse.
+    """
     accounts: dict[uuid.UUID, Account] = {}
     for incoming in command.accounts:
         account = db.get(Account, incoming.id)
         if account is None:
-            account = Account(id=incoming.id, user_id=user_id)
+            account = Account(id=incoming.id, user_id=user_id, name=_placeholder_name(incoming.id))
             db.add(account)
         elif account.user_id != user_id:
             raise AccountOwnershipError(str(incoming.id))
+        else:
+            account.name = _placeholder_name(incoming.id)
+        accounts[incoming.id] = account
+    db.flush()
+
+    for incoming in command.accounts:
+        account = accounts[incoming.id]
         account.name = incoming.name
         account.kind = incoming.kind
         account.position = incoming.position
         account.funded_by_account_id = None  # set below: the funding row must exist first
-        accounts[incoming.id] = account
     db.flush()
     for incoming in command.accounts:
         accounts[incoming.id].funded_by_account_id = incoming.funded_by_account_id
@@ -267,8 +293,9 @@ def _carries_over(entry: EntryIn) -> bool:
     refund that paid the credit card down is a one-off, and the total it moved is already inside
     the base carried forward. A deposit does not either, for the same reason — what the account
     holds is carried forward as that account's own total, so repeating the amount would add this
-    month's split to next month's on top of it. Mirror of `carriesToNextMonth` in the frontend's
-    month-calc.ts.
+    month's split to next month's on top of it. A transfer does not either: how much moves between
+    two of the user's own accounts is a fresh decision each month, same as an expense. Mirror of
+    `carriesToNextMonth` in the frontend's month-calc.ts.
     """
     return entry.kind == "income" and linked_balance(entry) is None
 
@@ -349,7 +376,7 @@ def _carry_forward(
         pots.append(_Pot(balance.key, base, balance.annual_rate_bp))
 
     # Nothing that moves a pot carries an amount, so the deltas above stay zero.
-    draft_totals = calculate_month(lines, pots)
+    draft_totals = calculate_month(lines, pots, _deposit_account_ids(command))
     following.total_income_pence = draft_totals.income_pence
     following.total_outgoing_pence = draft_totals.outgoing_pence
     following.remaining_pence = draft_totals.remaining_pence
