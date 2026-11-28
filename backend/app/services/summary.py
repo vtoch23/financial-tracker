@@ -11,6 +11,23 @@ them: the built-in expenses below, or any line whose `meta.countsToward` names a
     expense 'tax'         -> balance 'tax_saved'    (final = base + amount)
     expense 'credit_card' -> balance 'credit_card'  (final = base - payment)
 
+A *deposit* is a money-in line on a savings account: it says how money that has already been
+saved was then split up, into as many named pots as the user wants. The Savings expense leaving
+the account that pays it is the month's saving and the only thing that feeds the Savings total;
+a deposit takes nothing off the month, so counting it as an outgoing would take the same money
+off twice.
+
+What a deposit does feed is a carried-forward total of its own, one per savings account, keyed
+`deposits_<account id>`:
+
+    deposit on account A -> balance 'deposits_<A>'  (final = base + what A's lines come to)
+
+That total behaves like any other pot — it starts at what the month before it finished at, and
+the user may type a starting figure instead — so the money paid into a savings account builds up
+month on month instead of reading as this month's split alone. It sits beside Savings rather than
+inside it: Savings is the running total of everything ever saved, and this is the part of it
+held in that one account.
+
 Each contribution is signed, and `final = base + delta`. Which way a line goes is the total's own
 direction — a card or a mortgage is paid off, the rest grow — unless the line says otherwise with
 `meta.countsTowardDirection`, which is how an income box chooses (a refund paying off the card).
@@ -38,6 +55,19 @@ BALANCE_KEYS = frozenset({"savings", "tax_saved", "credit_card", "mortgage"})
 # A balance its lines pay off (a card, a mortgage) instead of growing.
 REDUCING_BALANCES = frozenset({"credit_card", "mortgage"})
 DIRECTIONS = {"add": 1, "subtract": -1}
+# A savings account's own carried total, fed by its money-in lines. The account id is in the key
+# so the total survives a rename, and `^[a-z0-9_]{1,64}$` (the wire format) allows no dashes.
+DEPOSIT_BALANCE_PREFIX = "deposits_"
+
+
+def deposit_balance_key(account_id: object) -> str:
+    """The key of the carried total belonging to one savings account."""
+    return DEPOSIT_BALANCE_PREFIX + str(account_id).replace("-", "")
+
+
+def is_deposit_balance(key: str) -> bool:
+    """A total a savings account's money-in lines feed, rather than one of the four built-ins."""
+    return key.startswith(DEPOSIT_BALANCE_PREFIX)
 
 
 class _Entry(Protocol):
@@ -47,6 +77,8 @@ class _Entry(Protocol):
     def key(self) -> str: ...
     @property
     def amount_pence(self) -> int: ...
+    @property
+    def account_id(self) -> object: ...
     @property
     def meta(self) -> Mapping[str, object]: ...
 
@@ -71,7 +103,14 @@ class MonthTotals:
 
 
 def linked_balance(entry: _Entry) -> str | None:
-    """Which total a line feeds: a built-in expense key, or the total the user chose."""
+    """Which total a line feeds: a built-in expense key, or the total the user chose.
+
+    A money-in line always feeds the total belonging to the account it was paid into, whatever an
+    older line of its own may still name: it is a split of money the Savings expense has already
+    moved, so letting it choose Savings as well would count the same money twice.
+    """
+    if entry.kind == "deposit":
+        return deposit_balance_key(entry.account_id)
     built_in = LINKED_EXPENSES.get(entry.key) if entry.kind == "expense" else None
     chosen = built_in or entry.meta.get("countsToward")
     return chosen if isinstance(chosen, str) and chosen in BALANCE_KEYS else None
@@ -109,27 +148,33 @@ def balance_final(key: str, base_pence: int, delta_pence: int) -> int:
 
 def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> MonthTotals:
     """income = income lines; outgoing = expense lines (savings, tax and card payments included)
-    plus earmarked income; remaining = income - outgoing; each balance carries forward as base plus
-    its signed movements.
+    plus earmarked income; remaining = income - outgoing; each balance carries forward as base
+    plus its signed movements. A deposit is a breakdown of money already counted, so it adds
+    nothing to income or outgoing; it only builds up its own account's total.
 
     Income that names a total is counted twice over, once in and once out, so it shows up in the
     month's income without ever reaching what is left to spend.
     """
+    pots = list(balances)
     income = outgoing = 0
-    deltas = dict.fromkeys(BALANCE_KEYS, 0)
+    deltas = dict.fromkeys(BALANCE_KEYS, 0) | {b.key: 0 for b in pots}
     # Totals this month put something against: only those are charged their month of interest, so
     # a month left empty does not quietly grow the mortgage before its payment has been entered.
     paid: set[str] = set()
     for entry in entries:
         linked = linked_balance(entry)
-        if entry.kind == "expense":
-            outgoing += entry.amount_pence
-        else:
+        if entry.kind == "income":
             income += entry.amount_pence
             if linked is not None:
                 outgoing += entry.amount_pence
+        elif entry.kind == "expense":
+            outgoing += entry.amount_pence
+        # A deposit is left out of both: the Savings expense already took this money off the
+        # month, and taking it off again here would count it twice. It still feeds its total.
         if linked:
-            deltas[linked] += balance_direction(entry, linked) * entry.amount_pence
+            deltas[linked] = (
+                deltas.get(linked, 0) + balance_direction(entry, linked) * entry.amount_pence
+            )
             # An empty box is a line waiting to be filled in, not a payment: no interest.
             if entry.amount_pence > 0:
                 paid.add(linked)
@@ -138,12 +183,12 @@ def calculate_month(entries: Iterable[_Entry], balances: Iterable[_Balance]) -> 
     # it once the month's interest is covered: that remainder is the capital repaid.
     interest = {
         b.key: monthly_interest(b.key, b.base_pence, b.annual_rate_bp) if b.key in paid else 0
-        for b in balances
+        for b in pots
     }
     for key, charged in interest.items():
         deltas[key] = deltas.get(key, 0) + charged
 
-    finals = {b.key: balance_final(b.key, b.base_pence, deltas.get(b.key, 0)) for b in balances}
+    finals = {b.key: balance_final(b.key, b.base_pence, deltas.get(b.key, 0)) for b in pots}
     return MonthTotals(
         income_pence=income,
         outgoing_pence=outgoing,

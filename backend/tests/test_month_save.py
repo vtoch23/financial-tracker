@@ -17,6 +17,7 @@ from app.services.month_save import (
     apply_month_save,
     submit_month_save,
 )
+from app.services.summary import deposit_balance_key
 from tests.conftest import CARD, MAIN, month_payload
 
 
@@ -269,11 +270,140 @@ def test_invalid_funding_is_rejected(funding) -> None:
         MonthSavePayload.model_validate(payload)
 
 
-def test_chained_funding_is_rejected() -> None:
+def test_funding_in_a_loop_is_rejected() -> None:
+    """Two accounts funding each other: neither transfer can be worked out without the other."""
     payload = month_payload()
     payload["accounts"][0]["fundedByAccountId"] = str(CARD)
     payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
     with pytest.raises(ValidationError):
+        MonthSavePayload.model_validate(payload)
+
+
+def test_chained_funding_is_accepted(db) -> None:
+    """A current account tops the card up, and the card tops a savings pot up: a chain is fine."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    payload = month_payload()
+    payload["accounts"].append({"id": str(pot), "name": "Trading 212", "kind": "savings"})
+    payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
+    payload["accounts"][2]["fundedByAccountId"] = str(CARD)
+
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    assert db.get(Account, CARD).funded_by_account_id == MAIN
+    assert db.get(Account, pot).funded_by_account_id == CARD
+
+
+def _with_money_in(payload: dict, pot: uuid.UUID, pence: int = 20000, *, base: int = 0) -> dict:
+    """Add a savings account that splits the month's 20,000 Savings expense into a named pot.
+
+    The account's own total comes with it, as the app sends it: the figure it carried in, which
+    the money-in line then builds on.
+    """
+    payload["accounts"].append({"id": str(pot), "name": "Trading 212", "kind": "savings"})
+    payload["entries"].append(
+        {
+            "kind": "deposit",
+            "key": "c_house",
+            "label": "House",
+            "amountPence": pence,
+            "accountId": str(pot),
+            "isCustom": True,
+        }
+    )
+    payload["balances"].append(
+        {
+            "key": deposit_balance_key(pot),
+            "label": "Trading 212",
+            "basePence": base,
+        }
+    )
+    return payload
+
+
+def test_money_in_is_saved_and_changes_no_month_total(db) -> None:
+    """A deposit is stored as its own kind. It splits what the Savings expense already moved, so
+    the month's figures are the ones the fixture has without it."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    payload = _with_money_in(month_payload(), pot)
+
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    line = db.scalar(select(MonthEntry).where(MonthEntry.key == "c_house"))
+    assert line is not None and (line.kind, line.amount_pence) == ("deposit", 20000)
+    month = db.scalar(select(Month).where(Month.status == "saved"))
+    assert (month.total_outgoing_pence, month.remaining_pence) == (183000, 117000)
+    # Savings is 50,000 carried in plus the 20,000 expense, and not the split on top of it.
+    savings = db.get(MonthBalance, (month.id, "savings"))
+    assert savings is not None and savings.final_pence == 70000
+
+
+def test_money_in_builds_up_the_accounts_own_total(db) -> None:
+    """The account's total takes the split and nothing else: 30,000 carried in plus 20,000 in."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    payload = _with_money_in(month_payload(), pot, base=30000)
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    month = db.scalar(select(Month).where(Month.status == "saved"))
+    total = db.get(MonthBalance, (month.id, deposit_balance_key(pot)))
+    assert total is not None
+    assert (total.base_pence, total.delta_pence, total.final_pence) == (30000, 20000, 50000)
+
+
+def test_the_account_total_carries_into_next_month_but_the_amount_does_not(db) -> None:
+    """The total carries, so the saving accumulates; the amount does not, or it would be counted
+    into next month's total as well as this one's."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    payload = _with_money_in(month_payload(), pot, base=30000)
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    draft = db.scalar(select(Month).where(Month.status == "draft"))
+    carried = db.scalar(
+        select(MonthEntry).where(MonthEntry.month_id == draft.id, MonthEntry.key == "c_house")
+    )
+    # The line comes across so next month can be split the same way, with the amount cleared.
+    assert carried is not None and carried.amount_pence == 0
+    assert db.get(MonthBalance, (draft.id, "savings")).base_pence == 70000
+    total = db.get(MonthBalance, (draft.id, deposit_balance_key(pot)))
+    assert total is not None and (total.base_pence, total.final_pence) == (50000, 50000)
+
+
+def test_a_second_month_adds_to_the_total_the_first_one_left(db) -> None:
+    """November leaves 50,000 in the account; December's own 5,000 takes it to 55,000."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    november = _with_money_in(month_payload(), pot, base=30000)
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    december = _with_money_in(month_payload(month="2026-12-01"), pot, 5000, base=50000)
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    saved = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    total = db.get(MonthBalance, (saved.id, deposit_balance_key(pot)))
+    assert total is not None and total.final_pence == 55000
+
+
+def test_an_account_total_naming_no_account_of_this_month_is_rejected(db) -> None:
+    payload = month_payload()
+    payload["balances"].append(
+        {"key": deposit_balance_key(uuid.uuid4()), "label": "Gone", "basePence": 1000}
+    )
+    with pytest.raises(ValidationError, match="unknown account"):
         MonthSavePayload.model_validate(payload)
 
 
@@ -490,9 +620,7 @@ def test_moving_a_line_leaves_the_months_after_it_alone(db) -> None:
 
     # November is edited: Savings moves to its own account and the card payment onto the card.
     moved = month_payload(revision=2)
-    moved["accounts"].append(
-        {"id": str(SAVINGS_ACCOUNT), "name": "Savings pot", "kind": "savings"}
-    )
+    moved["accounts"].append({"id": str(SAVINGS_ACCOUNT), "name": "Savings pot", "kind": "savings"})
     for entry in moved["entries"]:
         if entry["key"] == "savings":
             entry["accountId"] = str(SAVINGS_ACCOUNT)
@@ -513,9 +641,7 @@ def test_the_catalogue_follows_the_saved_month_but_the_months_do_not(db) -> None
     _three_saved_months(db, user_id)
 
     moved = month_payload(revision=2)
-    moved["accounts"].append(
-        {"id": str(SAVINGS_ACCOUNT), "name": "Savings pot", "kind": "savings"}
-    )
+    moved["accounts"].append({"id": str(SAVINGS_ACCOUNT), "name": "Savings pot", "kind": "savings"})
     for entry in moved["entries"]:
         if entry["key"] == "savings":
             entry["accountId"] = str(SAVINGS_ACCOUNT)

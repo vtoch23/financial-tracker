@@ -1,6 +1,12 @@
 from dataclasses import dataclass, field
 
-from app.services.summary import calculate_month
+from app.services.summary import calculate_month, deposit_balance_key, linked_balance
+
+MAIN = "main"
+POT = "pot"
+OTHER = "other"
+POT_TOTAL = deposit_balance_key(POT)
+OTHER_TOTAL = deposit_balance_key(OTHER)
 
 
 @dataclass(frozen=True)
@@ -9,6 +15,8 @@ class Entry:
     key: str
     amount_pence: int
     meta: dict[str, object] = field(default_factory=dict)
+    # Which account the line sits in. Only a money-in line reads it, to find the total it feeds.
+    account_id: str = MAIN
 
 
 @dataclass(frozen=True)
@@ -190,7 +198,10 @@ def test_a_month_that_pays_nothing_is_charged_no_interest() -> None:
     The mortgage box carries into each new month empty, so an empty box is a line waiting for its
     amount, not a payment of nothing.
     """
-    for lines in ([expense("rent", 100000)], [expense("c_mortgage", 0, {"countsToward": "mortgage"})]):
+    for lines in (
+        [expense("rent", 100000)],
+        [expense("c_mortgage", 0, {"countsToward": "mortgage"})],
+    ):
         totals = calculate_month(lines, [MORTGAGE])
         assert totals.balances_interest["mortgage"] == 0
         assert totals.balances_final["mortgage"] == 20_573_300
@@ -205,7 +216,8 @@ def test_a_payment_smaller_than_the_interest_grows_the_debt() -> None:
 
 def test_no_rate_means_the_whole_payment_comes_off_as_before() -> None:
     totals = calculate_month(
-        [expense("c_mortgage", 90000, {"countsToward": "mortgage"})], [Balance("mortgage", 20_573_300)]
+        [expense("c_mortgage", 90000, {"countsToward": "mortgage"})],
+        [Balance("mortgage", 20_573_300)],
     )
     assert totals.balances_interest["mortgage"] == 0
     assert totals.balances_final["mortgage"] == 20_573_300 - 90000
@@ -217,9 +229,7 @@ def test_only_a_mortgage_splits_a_payment_and_a_debt_in_credit_is_charged_none()
     assert card.balances_interest["credit_card"] == 0
     assert card.balances_final["credit_card"] == 90000 - 30000
     # Overpaid: nothing is owed, so there is nothing to charge interest on.
-    overpaid = calculate_month(
-        [expense("mortgage", 100)], [Balance("mortgage", -5000, 291)]
-    )
+    overpaid = calculate_month([expense("mortgage", 100)], [Balance("mortgage", -5000, 291)])
     assert overpaid.balances_interest["mortgage"] == 0
 
 
@@ -242,3 +252,84 @@ def test_the_standard_worked_example() -> None:
     assert totals.balances_interest["mortgage"] == 75000
     assert totals.balances_delta["mortgage"] == -51530
     assert totals.balances_final["mortgage"] == 19_948_470
+
+
+# --- money in on a savings account -----------------------------------------------------------
+def deposit(key: str, amount: int, account: str = POT) -> Entry:
+    """A money-in line: it says how money the Savings expense moved was split, and moves none."""
+    return Entry("deposit", key, amount, account_id=account)
+
+
+# £1,000 saved this month, split £800 into one savings account and £200 into another, on top of
+# the £2,000 and £500 those accounts had already built up. Same numbers as the frontend spec.
+SPLIT = [
+    Entry("income", "main_income", 300000),
+    expense("savings", 100000),
+    deposit("c_house", 50000),
+    deposit("c_holiday", 30000),
+    deposit("c_rainy", 20000, OTHER),
+]
+SPLIT_BALANCES = [
+    Balance("savings", 500000),
+    Balance(POT_TOTAL, 200000),
+    Balance(OTHER_TOTAL, 50000),
+]
+
+
+def test_money_in_leaves_the_month_as_the_savings_expense_alone_would() -> None:
+    pots = calculate_month(SPLIT, SPLIT_BALANCES)
+    one_box = calculate_month(SPLIT[:2], [Balance("savings", 500000)])
+
+    assert pots.outgoing_pence == one_box.outgoing_pence == 100000
+    assert pots.remaining_pence == one_box.remaining_pence == 200000
+    # Savings takes the expense and nothing else: the split must not land on top of it.
+    assert pots.balances_final["savings"] == one_box.balances_final["savings"] == 600000
+
+
+def test_money_in_builds_up_its_own_account_total() -> None:
+    totals = calculate_month(SPLIT, SPLIT_BALANCES)
+    # What the account carried in plus what went in this month, each account on its own.
+    assert totals.balances_final[POT_TOTAL] == 280000
+    assert totals.balances_final[OTHER_TOTAL] == 70000
+    assert totals.balances_delta[POT_TOTAL] == 80000
+    assert totals.balances_delta[OTHER_TOTAL] == 20000
+
+
+def test_an_account_total_goes_on_accumulating_with_nothing_re_entered() -> None:
+    """Next month starts from this month's total, so the one after adds to the pair of them."""
+    november = calculate_month(SPLIT, SPLIT_BALANCES)
+    december = calculate_month(
+        [
+            Entry("income", "main_income", 300000),
+            expense("savings", 10000),
+            deposit("c_house", 10000),
+        ],
+        [Balance(POT_TOTAL, november.balances_final[POT_TOTAL])],
+    )
+    assert december.balances_final[POT_TOTAL] == 290000
+
+
+def test_money_in_is_invisible_to_the_month_without_a_savings_expense_to_split() -> None:
+    totals = calculate_month(
+        [Entry("income", "main_income", 300000), deposit("c_house", 80000)],
+        [Balance("savings", 500000), Balance(POT_TOTAL, 0)],
+    )
+    assert (totals.outgoing_pence, totals.remaining_pence) == (0, 300000)
+    assert totals.balances_final["savings"] == 500000
+    assert totals.balances_final[POT_TOTAL] == 80000
+
+
+def test_money_in_feeds_its_own_account_even_if_an_older_line_names_a_total() -> None:
+    stale = Entry("deposit", "c_house", 80000, {"countsToward": "savings"}, account_id=POT)
+    assert linked_balance(stale) == POT_TOTAL
+    totals = calculate_month([stale], [Balance("savings", 500000), Balance(POT_TOTAL, 0)])
+    assert totals.balances_final["savings"] == 500000
+    assert totals.balances_final[POT_TOTAL] == 80000
+    assert totals.outgoing_pence == 0
+
+
+def test_an_account_total_is_charged_no_interest() -> None:
+    """Only a debt charges interest; a rate on a savings pot would quietly grow it."""
+    totals = calculate_month([deposit("c_house", 10000)], [Balance(POT_TOTAL, 1_000_000, 450)])
+    assert totals.balances_interest[POT_TOTAL] == 0
+    assert totals.balances_final[POT_TOTAL] == 1_010_000

@@ -1,15 +1,40 @@
 export type AccountKind = 'current' | 'savings' | 'credit_card' | 'cash';
-export type EntryKind = 'income' | 'expense';
+/**
+ * A line on the page. A *deposit* is a money-in line on a savings account: it says how money the
+ * month's Savings expense has already moved was then split between named pots, so it takes
+ * nothing off the month. What it does feed is the account's own carried total, which builds up
+ * month after month (see `depositBalanceKey`).
+ */
+export type EntryKind = 'income' | 'expense' | 'deposit';
 
 export interface Account {
   id: string;
   name: string;
   kind: AccountKind;
-  /** When set, this account is topped up by a transfer from that account, sized to its own expenses. */
+  /**
+   * When set, this account is topped up by a transfer from that account, sized to cover its own
+   * outgoings — its expenses and its savings deposits — plus whatever it passes on to the
+   * accounts it funds in turn. Any account may fund any other; only a loop is refused.
+   */
   fundedBy: string | null;
 }
 
 export type BalanceDirection = 'add' | 'subtract';
+
+/**
+ * A savings account's own carried total, fed by the money-in lines paid into it. The account id is
+ * in the key, so the total survives a rename, and there are no dashes because the wire format is
+ * `^[a-z0-9_]{1,64}$`. Mirror of DEPOSIT_BALANCE_PREFIX in backend/app/services/summary.py.
+ */
+export type DepositBalanceKey = `deposits_${string}`;
+
+export function depositBalanceKey(accountId: string): DepositBalanceKey {
+  return `deposits_${accountId.replace(/-/g, '')}`;
+}
+
+export function isDepositBalance(key: string): key is DepositBalanceKey {
+  return key.startsWith('deposits_');
+}
 
 /** An income or expense line. Amounts are pounds in the UI and converted to pence at the edge. */
 export interface Entry {
@@ -19,8 +44,11 @@ export interface Entry {
   amount: number;
   accountId: string;
   isCustom: boolean;
-  /** A custom line can feed one of the totals (e.g. a card payment). Built-in lines are fixed. */
-  countsToward: Balance['key'] | null;
+  /**
+   * A custom line can feed one of the totals (e.g. a card payment). Built-in lines are fixed, and
+   * a money-in line names none: it always feeds the total of the account it was paid into.
+   */
+  countsToward: BuiltInBalanceKey | null;
   /**
    * Which way it moves that total. Null follows the total's own direction (a card or a mortgage is
    * paid off, the rest grow); an income box sets it, so a refund can pay the card down.
@@ -28,12 +56,16 @@ export interface Entry {
   countsTowardDirection: BalanceDirection | null;
 }
 
+/** The four totals every month has. A savings account's own total is keyed per account instead. */
+export type BuiltInBalanceKey = 'savings' | 'tax_saved' | 'credit_card' | 'mortgage';
+
 /**
- * A pot that carries forward: savings, tax saved, or the credit card. Only the carried-in base is
- * stored; this month's movement comes from the linked expense line (see LINKED_EXPENSES).
+ * A pot that carries forward: savings, tax saved, the credit card, the mortgage, or one savings
+ * account's own total. Only the carried-in base is stored; this month's movement comes from the
+ * lines that feed it — the linked expenses (see LINKED_EXPENSES), or an account's money-in lines.
  */
 export interface Balance {
-  key: 'savings' | 'tax_saved' | 'credit_card' | 'mortgage';
+  key: BuiltInBalanceKey | DepositBalanceKey;
   label: string;
   base: number; // starting amount: carried in from the previous month, or typed by the user
   baseManual: boolean; // true when typed: the source of truth, never overwritten by carry-forward

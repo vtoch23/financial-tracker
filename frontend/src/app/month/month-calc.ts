@@ -1,9 +1,19 @@
-import { Balance, Entry, MonthState, cloneMonth, shiftMonth } from './month.model';
+import {
+  Account,
+  Balance,
+  BuiltInBalanceKey,
+  Entry,
+  MonthState,
+  cloneMonth,
+  depositBalanceKey,
+  isDepositBalance,
+  shiftMonth,
+} from './month.model';
 
-type Linkable = Pick<Entry, 'kind' | 'key' | 'countsToward' | 'countsTowardDirection'>;
+type Linkable = Pick<Entry, 'kind' | 'key' | 'accountId' | 'countsToward' | 'countsTowardDirection'>;
 
 /** Expense key -> balance it feeds. Mirror of LINKED_EXPENSES in backend/app/services/summary.py. */
-export const LINKED_EXPENSES: Record<string, Balance['key']> = {
+export const LINKED_EXPENSES: Record<string, BuiltInBalanceKey> = {
   savings: 'savings',
   tax: 'tax_saved',
   credit_card: 'credit_card',
@@ -21,11 +31,16 @@ export const INTEREST_BEARING = new Set<Balance['key']>(['mortgage']);
 export interface AccountTotals {
   incomePence: number; // real income paid in, earmarked income included
   outgoingPence: number; // real expenses paid out
-  transferInPence: number; // top-up from the funding account
-  availablePence: number; // income (and top-ups) minus this account's expenses and its earmarked income
+  transferInPence: number; // top-up from the funding account, its own and what it passes on
+  availablePence: number; // income (and top-ups) minus this account's expenses and earmarked income
 }
 
-const NO_ACCOUNT_TOTALS: AccountTotals = { incomePence: 0, outgoingPence: 0, transferInPence: 0, availablePence: 0 };
+const NO_ACCOUNT_TOTALS: AccountTotals = {
+  incomePence: 0,
+  outgoingPence: 0,
+  transferInPence: 0,
+  availablePence: 0,
+};
 
 export interface MonthTotals {
   incomePence: number;
@@ -40,10 +55,82 @@ export interface MonthTotals {
 /** A total its lines pay off (a card, a mortgage) instead of growing. Mirror of REDUCING_BALANCES. */
 const REDUCING = new Set<Balance['key']>(['credit_card', 'mortgage']);
 
-/** Which total a line feeds: a built-in expense key, or the one the user chose. Mirror of linked_balance(). */
+/**
+ * Which total a line feeds: a built-in expense key, or the one the user chose. Mirror of
+ * linked_balance().
+ *
+ * A money-in line always feeds the total of the account it was paid into, and never Savings: the
+ * Savings expense leaving the account that pays it *is* the month's saving, and the money-in lines
+ * only say how that money was then split up, so letting one feed Savings as well would count the
+ * same money twice. An older line that still names a total is ignored for the same reason.
+ */
 export function linkedBalance(entry: Linkable): Balance['key'] | null {
+  if (entry.kind === 'deposit') return depositBalanceKey(entry.accountId);
   const builtIn = entry.kind === 'expense' ? LINKED_EXPENSES[entry.key] : undefined;
   return builtIn ?? entry.countsToward ?? null;
+}
+
+/**
+ * Give every savings account that holds money-in lines a total of its own, and take away the ones
+ * no account needs any more. Answers whether anything changed.
+ *
+ * The total is an ordinary pot: it starts where last month's finished, the user may type a
+ * starting figure instead, and this month's money-in lines add to it — so what is put aside in
+ * that account builds up month after month rather than reading as this month's split alone. It is
+ * kept while the account has money-in lines or a figure to carry, and dropped once it has neither,
+ * which loses nothing: a pot with no lines and nothing in it holds nothing. Its label follows the
+ * account's name, since that is what the page calls the total.
+ */
+export function syncDepositBalances(state: MonthState): boolean {
+  const wanted = new Set<string>();
+  let changed = false;
+  for (const account of state.accounts) {
+    const key = depositBalanceKey(account.id);
+    const existing = state.balances.find((b) => b.key === key);
+    const carries = existing !== undefined && (toSignedPence(existing.base) !== 0 || existing.baseManual);
+    const hasLines = state.entries.some((e) => e.kind === 'deposit' && e.accountId === account.id);
+    if (!hasLines && !carries) continue;
+    wanted.add(key);
+    if (existing === undefined) {
+      state.balances.push({ key, label: account.name, base: 0, baseManual: false, annualRate: 0 });
+      changed = true;
+    } else if (existing.label !== account.name) {
+      existing.label = account.name;
+      changed = true;
+    }
+  }
+  const kept = state.balances.filter((b) => !isDepositBalance(b.key) || wanted.has(b.key));
+  if (kept.length !== state.balances.length) {
+    state.balances = kept;
+    changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Walking up the funding chain from `sourceId`, do we arrive back at `accountId`?
+ *
+ * Funding may be chained — the current account tops the card up, the card tops the savings pot up
+ * — because each account's transfer is its own outgoings plus whatever it passes on. A loop is
+ * the one shape with no answer, so it is the only one refused. The visited set also stops a loop
+ * already present in the data from spinning here. Mirror of the check in the backend's schema.
+ */
+export function fundingWouldLoop(accounts: Account[], accountId: string, sourceId: string): boolean {
+  const sourceOf = new Map(accounts.map((a) => [a.id, a.fundedBy]));
+  const seen = new Set<string>();
+  let node: string | null | undefined = sourceId;
+  while (node) {
+    if (node === accountId) return true;
+    if (seen.has(node)) return false; // a loop that does not pass through `accountId`
+    seen.add(node);
+    node = sourceOf.get(node);
+  }
+  return false;
+}
+
+/** The accounts `account` may be funded from: every other one that would not make a loop. */
+export function fundingSources(accounts: Account[], account: Account): Account[] {
+  return accounts.filter((a) => a.id !== account.id && !fundingWouldLoop(accounts, account.id, a.id));
 }
 
 /**
@@ -58,8 +145,8 @@ export function balanceDirection(entry: Linkable, key: Balance['key']): 1 | -1 {
 /**
  * Does this line's amount belong to the next month too, or only to the month it was entered in?
  *
- * Only plain income carries: a salary turns up again. An expense does not — each month's spending
- * is entered fresh. Neither does income that names a total: a refund that paid the credit card
+ * Only plain income carries: a salary turns up again. An expense or a deposit does not — each
+ * month's spending and saving is entered fresh. Neither does income that names a total: a refund that paid the credit card
  * down is a one-off, and the total it moved is already inside the figure carried into the next
  * month, so bringing the amount over as well would take it off a second time. Mirror of
  * `_carries_over` in backend/app/services/month_save.py.
@@ -126,7 +213,12 @@ export function calculateMonth(state: MonthState): MonthTotals {
   // i: income paid in, o: expenses paid out, e: income already spoken for by a total
   const perAccount: Record<string, { i: number; o: number; e: number }> = {};
   const bucket = (id: string) => (perAccount[id] ??= { i: 0, o: 0, e: 0 });
+  // The four built-ins always show a movement, even of zero; a savings account's own total is
+  // only here when the month has one.
   const balancesDeltaPence: Record<string, number> = { savings: 0, tax_saved: 0, credit_card: 0, mortgage: 0 };
+  for (const balance of state.balances) balancesDeltaPence[balance.key] ??= 0;
+  // Every account has a row, so one with no lines of its own still shows what it was sent.
+  for (const account of state.accounts) bucket(account.id);
   // Totals this month put something against: only those are charged their month of interest, so a
   // month left empty does not quietly grow the mortgage before its payment has been entered.
   const paid = new Set<string>();
@@ -134,32 +226,56 @@ export function calculateMonth(state: MonthState): MonthTotals {
   for (const entry of state.entries) {
     const pence = toPence(entry.amount);
     const linked = linkedBalance(entry);
-    if (entry.kind === 'expense') {
-      outgoing += pence;
-      bucket(entry.accountId).o += pence;
-    } else {
+    if (entry.kind === 'income') {
       income += pence;
       bucket(entry.accountId).i += pence;
       if (linked) {
         // Earmarked income arrives and goes straight back out to its total, so it is counted once
-        // each way and never reaches pocket money or "remaining to move". It is not an expense of
-        // the account, so it must stay out of `o`, which is what sizes the transfer below.
+        // each way and never reaches pocket money or "remaining to move". It is not an outgoing of
+        // the account, so it must stay out of `o`, which sizes the transfer below.
         outgoing += pence;
         bucket(entry.accountId).e += pence;
       }
+    } else if (entry.kind === 'expense') {
+      outgoing += pence;
+      bucket(entry.accountId).o += pence;
     }
+    // Money in on a savings account is in neither: it says how what was already saved has been
+    // split up, and the Savings expense that moved the money has been counted once already, so
+    // counting it here would take it off the month twice. All it does is build up the account's
+    // own total, which `linked` names.
     if (linked) {
-      balancesDeltaPence[linked] += balanceDirection(entry, linked) * pence;
+      balancesDeltaPence[linked] = (balancesDeltaPence[linked] ?? 0) + balanceDirection(entry, linked) * pence;
       // An empty box is a line waiting to be filled in, not a payment, so it charges no interest.
       if (pence > 0) paid.add(linked);
     }
   }
 
-  // Transfers only move money between accounts. A funded account is topped up by exactly its own
-  // expenses; month totals are untouched (the expenses already reduced income).
+  // Transfers only move money between accounts; month totals are untouched (the expenses they
+  // cover already reduced income). A funded account is topped up by exactly what it has to cover:
+  // its own expenses, plus whatever it passes on to the accounts it funds in turn, so a chain
+  // (current -> card -> savings pot) sizes every link correctly. Money-in lines are left out:
+  // they are a split of money the Savings expense has already moved, not a cost of their own.
+  const fundedBy: Record<string, string[]> = {};
+  for (const account of state.accounts) {
+    if (account.fundedBy) (fundedBy[account.fundedBy] ??= []).push(account.id);
+  }
+  const needed = new Map<string, number>();
+  const open = new Set<string>(); // guards against a loop in stored data
+  const needs = (id: string): number => {
+    const known = needed.get(id);
+    if (known !== undefined) return known;
+    if (open.has(id)) return 0;
+    open.add(id);
+    const total =
+      (perAccount[id]?.o ?? 0) + (fundedBy[id] ?? []).reduce((sum, child) => sum + needs(child), 0);
+    open.delete(id);
+    needed.set(id, total);
+    return total;
+  };
   const transferIn: Record<string, number> = {};
   for (const account of state.accounts) {
-    if (account.fundedBy) transferIn[account.id] = bucket(account.id).o;
+    if (account.fundedBy) transferIn[account.id] = needs(account.id);
   }
 
   // Interest is added to what is owed, so a payment only comes off the debt by what is left of it
@@ -207,8 +323,16 @@ export function shiftLaterMonths(later: MonthState[], before: MonthState, after:
     const delta = finalPence - (was[key] ?? finalPence);
     if (delta !== 0) deltas[key] = delta;
   }
+  let previous = after;
   for (const month of [...later].sort((x, y) => x.month.localeCompare(y.month))) {
+    // A month saved before this account had a total of its own has no pot to move, so it is given
+    // one, starting at what the month before it now finishes at. That figure already has the
+    // movement in it, so the shift below leaves these alone. Without this, a savings account's
+    // total would be the one figure that went stale when an earlier month was edited.
+    const seeded = month.month === shiftMonth(previous.month, 1) ? seedDepositTotals(month, previous) : new Set<string>();
+    previous = month;
     for (const key of Object.keys(deltas)) {
+      if (seeded.has(key)) continue;
       const balance = month.balances.find((b) => b.key === key);
       if (!balance) continue;
       if (balance.baseManual) {
@@ -219,6 +343,22 @@ export function shiftLaterMonths(later: MonthState[], before: MonthState, after:
       balance.base = (toSignedPence(balance.base) + deltas[key]) / 100;
     }
   }
+}
+
+/**
+ * Give `month` any savings-account total that `previous` has and it lacks, starting at what
+ * `previous` finishes at. Answers which keys were added, since those need no shifting afterwards.
+ */
+function seedDepositTotals(month: MonthState, previous: MonthState): Set<string> {
+  const added = new Set<string>();
+  const finals = calculateMonth(previous).balancesFinalPence;
+  for (const pot of previous.balances) {
+    if (!isDepositBalance(pot.key) || month.balances.some((b) => b.key === pot.key)) continue;
+    if (!month.accounts.some((a) => depositBalanceKey(a.id) === pot.key)) continue;
+    month.balances.push({ key: pot.key, label: pot.label, base: (finals[pot.key] ?? 0) / 100, baseManual: false, annualRate: 0 });
+    added.add(pot.key);
+  }
+  return added;
 }
 
 /**
@@ -275,6 +415,11 @@ export function rebaseFromPreviousMonths(months: MonthState[]): void {
     const previous = byMonth.get(shiftMonth(month.month, -1));
     if (!previous) continue;
     const finals = calculateMonth(previous).balancesFinalPence;
+    // A savings account's total exists from the month it was first paid into, so a later month may
+    // have none of its own — nothing was put in that month, or it was saved before accounts had
+    // totals at all. It is given one here, so what the account holds goes on carrying along the
+    // chain as every other pot does.
+    seedDepositTotals(month, previous);
     for (const balance of month.balances) {
       const final = finals[balance.key];
       if (!balance.baseManual && final !== undefined) balance.base = final / 100;

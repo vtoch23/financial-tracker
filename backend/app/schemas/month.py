@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.services.summary import BALANCE_KEYS, DIRECTIONS
+from app.services.summary import BALANCE_KEYS, DIRECTIONS, deposit_balance_key, is_deposit_balance
 
 MAX_PENCE = 10**12
 KEY_PATTERN = r"^[a-z0-9_]{1,64}$"
@@ -28,7 +28,9 @@ class AccountIn(WireModel):
 
 
 class EntryIn(WireModel):
-    kind: Literal["income", "expense"]
+    # "deposit" is a money-in line on a savings account: it says how money the Savings expense
+    # has already moved was then split up. It changes no total of its own.
+    kind: Literal["income", "expense", "deposit"]
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
     amount_pence: int = Field(ge=0, le=MAX_PENCE)
@@ -52,6 +54,8 @@ class EntryIn(WireModel):
 
 
 class BalanceIn(WireModel):
+    # One of the four built-in totals, or `deposits_<account id>`: a savings account's own total,
+    # which its money-in lines build up and which carries forward like any other pot.
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
     # Signed: an overpaid credit card is a legitimate negative balance.
@@ -88,14 +92,23 @@ class MonthSavePayload(WireModel):
         if len({a.name.strip().lower() for a in self.accounts}) != len(self.accounts):
             raise ValueError("account names must be unique")
 
+        # Any account may fund any other, and a chain is fine (the current account tops up the
+        # card, which tops up the savings pot): the transfer each one needs is its own outgoings
+        # plus whatever it passes on. The one shape that cannot work is a loop, where no account
+        # can be sized without already knowing the answer.
         funded = {a.id: a.funded_by_account_id for a in self.accounts if a.funded_by_account_id}
         for account_id, source_id in funded.items():
             if source_id == account_id:
                 raise ValueError("an account cannot fund itself")
             if source_id not in account_ids:
                 raise ValueError("funding account is not part of this month")
-            if source_id in funded:
-                raise ValueError("a funding account cannot itself be funded by a transfer")
+        for start in funded:
+            node, seen = start, set()
+            while node in funded:
+                if node in seen:
+                    raise ValueError("accounts cannot fund each other in a loop")
+                seen.add(node)
+                node = funded[node]
 
         entry_keys = [(e.kind, e.key) for e in self.entries]
         if len(set(entry_keys)) != len(entry_keys):
@@ -106,4 +119,10 @@ class MonthSavePayload(WireModel):
         balance_keys = [b.key for b in self.balances]
         if len(set(balance_keys)) != len(balance_keys):
             raise ValueError("duplicate balance keys")
+        # A savings account's own total belongs to one of this month's accounts; a key naming an
+        # account that is not here would carry forward for ever with nothing to feed it.
+        pot_of = {deposit_balance_key(a): a for a in account_ids}
+        for key in balance_keys:
+            if is_deposit_balance(key) and key not in pot_of:
+                raise ValueError("balance names an unknown account")
         return self

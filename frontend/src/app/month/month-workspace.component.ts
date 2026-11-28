@@ -11,6 +11,7 @@ import {
   calculateMonth,
   carriesToNextMonth,
   formatMoney,
+  fundingSources,
   INTEREST_BEARING,
   clearAmounts,
   fillFromMonth,
@@ -18,6 +19,7 @@ import {
   moveExpense,
   rebaseFromPreviousMonths,
   shiftLaterMonths,
+  syncDepositBalances,
   toPence,
   toSignedPence,
 } from './month-calc';
@@ -27,12 +29,14 @@ import {
   Account,
   Balance,
   BalanceDirection,
+  BuiltInBalanceKey,
   Entry,
   EntryKind,
   MonthState,
   cloneMonth,
   createEmptyMonth,
   customKey,
+  isDepositBalance,
   monthLabel,
   monthShortLabel,
   newId,
@@ -167,19 +171,36 @@ function todayKey(): string {
 
                   @if (state.accounts.length > 1) {
                     <label class="mb-2 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Funded from
-                      <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600 disabled:opacity-50" [ngModel]="account.fundedBy" (ngModelChange)="setFunding(account, $event)" [disabled]="fundsOthers(account.id)" [attr.title]="fundsOthers(account.id) ? 'This account funds another one' : null" aria-label="Funded from">
+                      <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600" [ngModel]="account.fundedBy" (ngModelChange)="setFunding(account, $event)" title="Pick any other account to top this one up. The transfer covers everything this account has to pay for — its expenses, its money in, and anything it passes on to an account it funds in turn. The only choice missing is one that would make a loop." aria-label="Funded from">
                         <option [ngValue]="null">Its own income</option>
                         @for (o of fundingOptions(account); track o.id) { <option [ngValue]="o.id">{{ o.name }}</option> }
                       </select>
                     </label>
                   }
 
-                  @if (account.fundedBy) {
+                  @if (showsMoneyIn(account)) {
                     <div class="mb-2">
-                      <p class="mb-1 text-[10px] font-bold uppercase tracking-wider text-emerald-700">Money in</p>
-                      <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" [attr.title]="'Covers the expenses below, moved from ' + accountName(account.fundedBy)">
-                        <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Move to here</span>
-                        <span class="text-base font-black text-indigo-900" data-testid="transfer-in">{{ money(accountTotals(account.id).transferInPence) }}</span>
+                      <div class="mb-1 flex items-center justify-between">
+                        <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Money in</p>
+                        @if (takesDeposits(account)) {
+                          <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50" (click)="addEntry(account.id, 'deposit')" [attr.title]="'Adds a money-in line to ' + account.name + ' — name it after what you are putting the money aside for. These lines split up what the Savings expense already set aside, so they take nothing more off the month; they build up ' + account.name + ' total on the right, month after month.'">+ Money in</button>
+                        }
+                      </div>
+                      <div class="space-y-1.5">
+                        @if (account.fundedBy) {
+                          <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" [attr.title]="'Covers everything below, moved from ' + accountName(account.fundedBy)">
+                            <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Move to here</span>
+                            <span class="text-base font-black text-indigo-900" data-testid="transfer-in">{{ money(accountTotals(account.id).transferInPence) }}</span>
+                          </div>
+                        }
+                        @for (entry of entriesFor(account.id, 'deposit'); track entry.key) {
+                          <div class="flex h-10 items-center gap-1.5 rounded-xl border border-dashed border-emerald-300 bg-emerald-50/50 px-2 focus-within:ring-2 focus-within:ring-emerald-100">
+                            <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-emerald-800 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Money in field name" />
+                            <span class="text-sm font-bold text-slate-400">£</span>
+                            <input class="w-20 border-0 bg-transparent text-right text-base font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
+                            <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label" [attr.title]="'Removes the ' + entry.label + ' money-in line from this month'">×</button>
+                          </div>
+                        }
                       </div>
                     </div>
                   }
@@ -203,7 +224,7 @@ function todayKey(): string {
                             <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Custom field name" />
                             <select class="h-6 w-[92x] shrink-0 rounded-md border border-slate-200 bg-white px-1 text-[10px] font-semibold text-slate-500" [ngModel]="entry.countsToward" (ngModelChange)="setCountsToward(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="Make this expense count toward one of the totals on the right">
                               <option [ngValue]="null">Add to total</option>
-                              @for (b of state.balances; track b.key) { <option [ngValue]="b.key">{{ shortLabel(b) }}</option> }
+                              @for (b of builtInBalances; track b.key) { <option [ngValue]="b.key">{{ shortLabel(b) }}</option> }
                             </select>
                           } @else {
                             <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider" [class]="expenseLabelClass(entry)">{{ entry.label }}</span>
@@ -240,7 +261,7 @@ function todayKey(): string {
               @for (b of state.balances; track b.key) {
                 <div class="py-3">
                   <div class="flex items-center justify-between">
-                    <dt class="text-xs font-semibold text-slate-500">{{ totalLabel(b) }}</dt>
+                    <dt class="text-xs font-semibold text-slate-500" [attr.title]="totalHint(b)">{{ totalLabel(b) }}</dt>
                     <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b)" title="Type the amount this total starts the month at. It stays as you typed it.">Edit start</button>
                   </div>
                   <dd class="mt-1 text-right text-lg font-black" [class]="totalColour(b)">
@@ -260,6 +281,11 @@ function todayKey(): string {
                       <button type="button" class="font-bold text-indigo-600 hover:underline" (click)="useCarriedForward(b)" title="Go back to starting from last month's total">use last month's total</button>
                     }
                   </p>
+
+                  <!-- What this month's money-in lines added to a savings account's own total -->
+                  @if (isDepositTotal(b) && addedOf(b) !== 0) {
+                    <p class="mt-0.5 text-right text-[10px] font-semibold text-emerald-700" data-testid="deposit-added">{{ money(addedOf(b)) }} in this month</p>
+                  }
 
                   <!-- What a payment actually took off, once the month's interest is covered -->
                   @if (interestOf(b) > 0) {
@@ -361,6 +387,10 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected totals: MonthTotals = calculateMonth(this.state);
 
   ngDoCheck(): void {
+    // A savings account's own total appears and goes with its money-in lines, and is named after
+    // the account, so it is brought into step here: every path that can add a line, remove an
+    // account or rename one passes through a change-detection pass before the page is read again.
+    syncDepositBalances(this.state);
     this.totals = calculateMonth(this.state);
   }
 
@@ -423,17 +453,31 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.accountTotals(id).availablePence;
   }
 
+  /** A savings account is a place to put money aside, so it is the one that takes money-in lines. */
+  protected takesDeposits(account: Account): boolean {
+    return account.kind === 'savings';
+  }
+
+  /** Lines already here are shown whatever the account's type now is, so none can go missing. */
+  protected hasDeposits(account: Account): boolean {
+    return this.state.entries.some((e) => e.kind === 'deposit' && e.accountId === account.id);
+  }
+
+  protected showsMoneyIn(account: Account): boolean {
+    return account.fundedBy !== null || this.takesDeposits(account) || this.hasDeposits(account);
+  }
+
   protected accountName(id: string): string {
     return this.state.accounts.find((a) => a.id === id)?.name ?? '';
   }
 
-  protected fundsOthers(id: string): boolean {
-    return this.state.accounts.some((a) => a.fundedBy === id);
-  }
-
-  /** Only accounts that are not themselves funded can fund another (no chains). */
+  /**
+   * Every other account may fund this one, chains included — the transfer each link needs is its
+   * own outgoings plus whatever it passes on. Only a choice that would make a loop is left out,
+   * because then no account's transfer could be worked out at all.
+   */
   protected fundingOptions(account: Account): Account[] {
-    return this.state.accounts.filter((a) => a.id !== account.id && !a.fundedBy);
+    return fundingSources(this.state.accounts, account);
   }
 
   protected setFunding(account: Account, sourceId: string | null): void {
@@ -461,24 +505,50 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.state.entries.filter((e) => e.accountId === accountId && e.kind === kind);
   }
 
-  private static readonly TOTALS: Record<Balance['key'], { long: string; short: string; colour: string }> = {
+  private static readonly TOTALS: Record<BuiltInBalanceKey, { long: string; short: string; colour: string }> = {
     savings: { long: 'Savings total', short: 'Savings', colour: 'text-emerald-700' },
     tax_saved: { long: 'Tax saved total', short: 'Tax saved', colour: 'text-amber-700' },
     credit_card: { long: 'Credit card remaining', short: 'Credit card', colour: 'text-rose-600' },
     mortgage: { long: 'Mortgage remaining', short: 'Mortgage', colour: 'text-sky-700' },
   };
 
+  /** A total one savings account's money-in lines build up, rather than one of the four built-ins. */
+  protected isDepositTotal(b: Balance): boolean {
+    return isDepositBalance(b.key);
+  }
+
+  /** A savings account's total is named after the account, and its label follows the name. */
   protected totalLabel(b: Balance): string {
-    return MonthWorkspaceComponent.TOTALS[b.key].long;
+    return this.isDepositTotal(b) ? `${b.label} total` : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey].long;
   }
 
   /** The name used in the small "counts toward" dropdowns, where there is no room for the long one. */
   protected shortLabel(b: Balance): string {
-    return MonthWorkspaceComponent.TOTALS[b.key].short;
+    return this.isDepositTotal(b) ? b.label : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey].short;
   }
 
   protected totalColour(b: Balance): string {
-    return MonthWorkspaceComponent.TOTALS[b.key].colour;
+    return this.isDepositTotal(b) ? 'text-emerald-700' : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey].colour;
+  }
+
+  protected totalHint(b: Balance): string {
+    return this.isDepositTotal(b)
+      ? `Everything the money-in lines on ${b.label} have added up to, this month's on top of what it carried in. The Savings expense is what you saved; this is the part of it sitting in ${b.label}, so it is inside Savings total rather than on top of it.`
+      : '';
+  }
+
+  /** What this month's money-in lines added to a savings account's own total. */
+  protected addedOf(b: Balance): number {
+    return this.totals.balancesDeltaPence[b.key] ?? 0;
+  }
+
+  /**
+   * The four totals a line may be pointed at. A savings account's own total is left out: it is fed
+   * by the money-in lines paid into that account and nothing else, and an expense or income box
+   * pointed at it would be real money moving, not a split of what was already saved.
+   */
+  protected get builtInBalances(): Balance[] {
+    return this.state.balances.filter((b) => !this.isDepositTotal(b));
   }
 
   /**
@@ -490,7 +560,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected get incomeTotalOptions(): { value: string; label: string }[] {
     return [
       { value: '', label: 'Total income' },
-      ...this.state.balances.flatMap((b) => [
+      ...this.builtInBalances.flatMap((b) => [
         { value: `${b.key}:add`, label: `Add to ${this.shortLabel(b)}` },
         { value: `${b.key}:subtract`, label: `Take off ${this.shortLabel(b)}` },
       ]),
@@ -504,7 +574,7 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   protected setIncomeTotal(entry: Entry, value: string): void {
     const [key, direction] = value.split(':');
-    entry.countsToward = (key || null) as Balance['key'] | null;
+    entry.countsToward = (key || null) as BuiltInBalanceKey | null;
     entry.countsTowardDirection = entry.countsToward ? (direction as BalanceDirection) : null;
     this.markChanged();
   }
@@ -528,9 +598,10 @@ export class MonthWorkspaceComponent implements DoCheck {
     if (this.state.accounts.length < 2) return;
     const remaining = this.state.accounts.filter((a) => a.id !== id);
     const fallback = remaining[0].id;
-    // Custom expenses die with their account; income and built-in lines move to the first account.
+    // Custom expenses and money-in lines die with their account; income and built-in lines move
+    // to the first account.
     this.state.entries = this.state.entries.filter(
-      (e) => !(e.accountId === id && e.isCustom && e.kind === 'expense'),
+      (e) => !(e.accountId === id && e.isCustom && e.kind !== 'income'),
     );
     for (const e of this.state.entries) if (e.accountId === id) e.accountId = fallback;
     for (const a of remaining) if (a.fundedBy === id) a.fundedBy = null;
@@ -540,17 +611,25 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   protected removeAccountHint(account: Account): string {
     const fallback = this.state.accounts.find((a) => a.id !== account.id);
-    return `Removes ${account.name}. Its own custom expenses go with it; the built-in lines and any income move to ${fallback?.name ?? 'the first account'}.`;
+    return `Removes ${account.name}. Its own custom expenses and money-in lines go with it, and so does its total on the right; the built-in lines and any income move to ${fallback?.name ?? 'the first account'}.`;
   }
+
+  private static readonly NEW_LABELS: Record<EntryKind, string> = {
+    income: 'Extra income',
+    expense: 'Custom expense',
+    deposit: 'Money in',
+  };
 
   protected addEntry(accountId: string, kind: EntryKind): void {
     this.state.entries.push({
       kind,
       key: customKey(),
-      label: kind === 'income' ? 'Extra income' : 'Custom expense',
+      label: MonthWorkspaceComponent.NEW_LABELS[kind],
       amount: 0,
       accountId,
       isCustom: true,
+      // A money-in line names no total: the Savings expense already moved this money, and
+      // pointing the split at a pot as well would count the same money twice.
       countsToward: null,
       countsTowardDirection: null,
     });
@@ -761,7 +840,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.markChanged();
   }
 
-  protected setCountsToward(entry: Entry, target: Balance['key'] | null): void {
+  protected setCountsToward(entry: Entry, target: BuiltInBalanceKey | null): void {
     entry.countsToward = target;
     this.markChanged();
   }
@@ -1046,6 +1125,10 @@ export class MonthWorkspaceComponent implements DoCheck {
     }
     try {
       const months = await this.api.loadMonths();
+      // Before the months are chained together: a savings account's total has to exist on each of
+      // them for the chaining below to carry it, and a month saved before accounts had totals of
+      // their own comes back without one.
+      for (const m of months) syncDepositBalances(m);
       // Each month starts where the one before it finished, so that is worked out here rather
       // than taken on trust: a figure stored before a total learned to follow a line, or while
       // this month was not loaded, would otherwise keep every month after it out by the same

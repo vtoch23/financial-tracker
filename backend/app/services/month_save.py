@@ -266,7 +266,10 @@ def _carries_over(entry: EntryIn) -> bool:
 
     Only plain income carries. An expense does not, and neither does income that names a total: a
     refund that paid the credit card down is a one-off, and the total it moved is already inside
-    the base carried forward. Mirror of `carriesToNextMonth` in the frontend's month-calc.ts.
+    the base carried forward. A deposit does not either, for the same reason — what the account
+    holds is carried forward as that account's own total, so repeating the amount would add this
+    month's split to next month's on top of it. Mirror of `carriesToNextMonth` in the frontend's
+    month-calc.ts.
     """
     return entry.kind == "income" and linked_balance(entry) is None
 
@@ -282,6 +285,9 @@ def _carry_forward(
     carried across and applying the amount again would move the total twice. "Copy from previous
     month" in the app is the explicit way to bring last month's figures over. A next month that is
     already saved is never rewritten.
+
+    Every pot in the payload carries, a savings account's own total among them, so money paid into
+    that account goes on building up month after month.
     """
     next_date = _next_month(command.month)
     following = db.scalar(select(Month).where(Month.user_id == user_id, Month.month == next_date))
@@ -353,6 +359,7 @@ class _Line:
     kind: str
     key: str
     amount_pence: int
+    account_id: uuid.UUID
     meta: Mapping[str, object]
 
 
@@ -366,7 +373,13 @@ class _Pot:
 
 
 def _as_line(row: MonthEntry) -> _Line:
-    return _Line(kind=row.kind, key=row.key, amount_pence=row.amount_pence, meta=row.meta)
+    return _Line(
+        kind=row.kind,
+        key=row.key,
+        amount_pence=row.amount_pence,
+        account_id=row.account_id,
+        meta=row.meta,
+    )
 
 
 def _sync_user_fields(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:

@@ -1,6 +1,6 @@
-import { accountTotals, applyLayout, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, monthlyInterestPence, linkedBalance, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths } from './month-calc';
+import { accountTotals, applyLayout, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, fundingSources, fundingWouldLoop, monthlyInterestPence, linkedBalance, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths, syncDepositBalances } from './month-calc';
 import { buildMonthPayload } from './month-payload';
-import { Entry, MonthState, createEmptyMonth } from './month.model';
+import { Entry, MonthState, createEmptyMonth, depositBalanceKey } from './month.model';
 
 // Same anonymised numbers as backend/tests/test_summary.py: keep both in step.
 const MAIN = 'main';
@@ -102,6 +102,293 @@ describe('account funding', () => {
   it('sends the funding link in the payload', () => {
     expect(buildMonthPayload(funded).accounts[1].fundedByAccountId).toBe(MAIN);
   });
+
+  it('sizes a chain so each link covers what it passes on', () => {
+    // Barclays -> Revolut -> the savings pot. Revolut spends 100 of its own and passes 300 on,
+    // so Barclays must send it 400 and the pot gets its 300.
+    const POT = 'pot';
+    const chained: MonthState = {
+      ...month,
+      accounts: [
+        { id: MAIN, name: 'Barclays', kind: 'current', fundedBy: null },
+        { id: CARD, name: 'Revolut', kind: 'current', fundedBy: MAIN },
+        { id: POT, name: 'Trading 212', kind: 'savings', fundedBy: CARD },
+      ],
+      entries: [
+        { kind: 'income', key: 'main_income', label: 'Main income', amount: 1000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null },
+        { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 100, accountId: CARD, isCustom: true, countsToward: null, countsTowardDirection: null },
+        { kind: 'expense', key: 'c_fees', label: 'Fees', amount: 300, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null },
+      ],
+      balances: [],
+    };
+    const totals = calculateMonth(chained);
+    expect(accountTotals(totals, POT).transferInPence).toBe(30000);
+    expect(accountTotals(totals, CARD).transferInPence).toBe(40000);
+    expect(accountTotals(totals, MAIN).transferInPence).toBe(0);
+    // Everything the chain spent still comes off the month once, and only once.
+    expect(totals.remainingPence).toBe(60000);
+  });
+
+  it('offers every other account as a funding source, and no loop', () => {
+    const accounts = [
+      { id: MAIN, name: 'Barclays', kind: 'current' as const, fundedBy: null },
+      { id: CARD, name: 'Revolut', kind: 'current' as const, fundedBy: MAIN },
+      { id: 'pot', name: 'Trading 212', kind: 'savings' as const, fundedBy: null },
+    ];
+    // Revolut is already funded by Barclays, and may still fund the pot: that is a chain.
+    expect(fundingSources(accounts, accounts[2]).map((a) => a.id)).toEqual([MAIN, CARD]);
+    // Barclays cannot be funded by Revolut, which it already funds: that would be a loop.
+    expect(fundingSources(accounts, accounts[0]).map((a) => a.id)).toEqual(['pot']);
+    expect(fundingWouldLoop(accounts, MAIN, CARD)).toBe(true);
+    expect(fundingWouldLoop(accounts, 'pot', CARD)).toBe(false);
+  });
+
+  it('does not spin on a loop already in the data', () => {
+    const looped: MonthState = {
+      ...month,
+      accounts: [
+        { id: MAIN, name: 'A', kind: 'current', fundedBy: CARD },
+        { id: CARD, name: 'B', kind: 'current', fundedBy: MAIN },
+      ],
+      entries: [{ kind: 'expense', key: 'c_bits', label: 'Bits', amount: 100, accountId: CARD, isCustom: true, countsToward: null, countsTowardDirection: null }],
+      balances: [],
+    };
+    expect(() => calculateMonth(looped)).not.toThrow();
+  });
+});
+
+describe('money in on a savings account', () => {
+  const POT = 'pot';
+  const OTHER = 'other';
+  const POT_TOTAL = depositBalanceKey(POT);
+  const OTHER_TOTAL = depositBalanceKey(OTHER);
+
+  /**
+   * £1,000 is saved this month: that is the Savings expense leaving Barclays. The two savings
+   * accounts then say how it was split — £800 in Trading 212, £200 in Chip — which is a
+   * breakdown of that same £1,000 and not more saving on top of it. Each account's own total
+   * carries £2,000 and £500 in from the months before, and this month's split builds on those.
+   *
+   * A fresh one per spec: these walk months forward and edit them as the app does, and a shared
+   * fixture would let one spec's edit turn up in the next.
+   */
+  const splitMonth = (): MonthState => ({
+    month: '2026-11',
+    revision: 1,
+    accounts: [
+      { id: MAIN, name: 'Barclays', kind: 'current', fundedBy: null },
+      { id: POT, name: 'Trading 212', kind: 'savings', fundedBy: MAIN },
+      { id: OTHER, name: 'Chip', kind: 'savings', fundedBy: MAIN },
+    ],
+    entries: [
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null },
+      { kind: 'expense', key: 'savings', label: 'Savings', amount: 1000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null },
+      { kind: 'deposit', key: 'c_house', label: 'House', amount: 500, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null },
+      { kind: 'deposit', key: 'c_holiday', label: 'Holiday', amount: 300, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null },
+      { kind: 'deposit', key: 'c_rainy', label: 'Rainy day', amount: 200, accountId: OTHER, isCustom: true, countsToward: null, countsTowardDirection: null },
+    ],
+    balances: [
+      { key: 'savings', label: 'Savings', base: 5000, baseManual: false, annualRate: 0 },
+      { key: POT_TOTAL, label: 'Trading 212', base: 2000, baseManual: false, annualRate: 0 },
+      { key: OTHER_TOTAL, label: 'Chip', base: 500, baseManual: false, annualRate: 0 },
+    ],
+  });
+
+  it('leaves the month exactly as the Savings expense alone would', () => {
+    const split = splitMonth();
+    const totals = calculateMonth(split);
+    expect(totals.incomePence).toBe(300000);
+    expect(totals.outgoingPence).toBe(100000); // the £1,000 Savings expense, and nothing more
+    expect(totals.remainingPence).toBe(200000);
+  });
+
+  it('feeds the Savings total from the Savings expense only', () => {
+    const split = splitMonth();
+    // 5,000 carried in + the 1,000 saved. The 1,000 of money-in lines must not land again.
+    expect(calculateMonth(split).balancesFinalPence['savings']).toBe(600000);
+  });
+
+  it('is invisible to the month even without a Savings expense to split', () => {
+    const split = splitMonth();
+    const noExpense: MonthState = { ...split, entries: [split.entries[0], ...split.entries.slice(2)] };
+    const totals = calculateMonth(noExpense);
+    expect([totals.outgoingPence, totals.remainingPence]).toEqual([0, 300000]);
+    expect(totals.balancesFinalPence['savings']).toBe(500000);
+  });
+
+  it("builds each account's lines up on what its own total carried in", () => {
+    const split = splitMonth();
+    const totals = calculateMonth(split);
+    // 2,000 carried in + 800 put in this month, and 500 + 200 in the other account.
+    expect(totals.balancesFinalPence[POT_TOTAL]).toBe(280000);
+    expect(totals.balancesFinalPence[OTHER_TOTAL]).toBe(70000);
+    // The movement alone is this month's split, which is what the page shows beside the total.
+    expect(totals.balancesDeltaPence[POT_TOTAL]).toBe(80000);
+    expect(totals.balancesDeltaPence[OTHER_TOTAL]).toBe(20000);
+  });
+
+  it('goes on accumulating as the months pass, with nothing re-entered', () => {
+    const split = splitMonth();
+    // November's total is what December starts from, and December's own lines add to it.
+    const november = calculateMonth(split);
+    const december: MonthState = {
+      ...split,
+      month: '2026-12',
+      balances: split.balances.map((b) => ({ ...b, base: (november.balancesFinalPence[b.key] ?? 0) / 100 })),
+      entries: split.entries.map((e) => (e.key === 'c_house' ? { ...e, amount: 100 } : e.kind === 'deposit' ? { ...e, amount: 0 } : e)),
+    };
+    expect(calculateMonth(december).balancesFinalPence[POT_TOTAL]).toBe(290000); // 2,800 + 100
+    expect(calculateMonth(december).balancesFinalPence[OTHER_TOTAL]).toBe(70000); // nothing added
+  });
+
+  it('carries the total into the next month when the months are walked in order', () => {
+    const split = splitMonth();
+    const december: MonthState = {
+      ...split,
+      month: '2026-12',
+      entries: split.entries.map((e) => (e.kind === 'deposit' ? { ...e, amount: 0 } : e)),
+      balances: split.balances.map((b) => ({ ...b, base: 0 })),
+    };
+    rebaseFromPreviousMonths([split, december]);
+    expect(december.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(2800);
+    expect(december.balances.find((b) => b.key === OTHER_TOTAL)?.base).toBe(700);
+  });
+
+  it('carries the total into a month with no money-in lines of its own', () => {
+    const split = splitMonth();
+    // December was saved before the account had a total, so it has neither the lines nor the pot.
+    const december: MonthState = { ...split, month: '2026-12', entries: [split.entries[0]], balances: [{ ...split.balances[0] }] };
+    rebaseFromPreviousMonths([split, december]);
+    expect(december.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(2800);
+    expect(calculateMonth(december).balancesFinalPence[POT_TOTAL]).toBe(280000);
+  });
+
+  it("moves every later month's total when an earlier month is edited", () => {
+    const split = splitMonth();
+    const december: MonthState = { ...split, month: '2026-12', balances: split.balances.map((b) => ({ ...b, base: 2800 })) };
+    const more: MonthState = { ...split, entries: split.entries.map((e) => (e.key === 'c_house' ? { ...e, amount: 600 } : e)) };
+    shiftLaterMonths([december], split, more);
+    expect(december.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(2900); // 100 more saved
+  });
+
+  it('gives a later month the total it never had when an earlier month is edited', () => {
+    const split = splitMonth();
+    // December predates the account having a total, so there is nothing there to shift.
+    const december: MonthState = { ...split, month: '2026-12', entries: [split.entries[0]], balances: [{ ...split.balances[0] }] };
+    const more: MonthState = { ...split, entries: split.entries.map((e) => (e.key === 'c_house' ? { ...e, amount: 600 } : e)) };
+    shiftLaterMonths([december], split, more);
+    expect(december.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(2900); // 2,000 + 600 + 300
+  });
+
+  it('keeps a starting figure the user typed, and lets it be edited', () => {
+    const split = splitMonth();
+    const typed: MonthState = {
+      ...split,
+      balances: split.balances.map((b) => (b.key === POT_TOTAL ? { ...b, base: 10000, baseManual: true } : b)),
+    };
+    const december: MonthState = { ...typed, month: '2026-12' };
+    rebaseFromPreviousMonths([typed, december]);
+    expect(december.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(10000);
+    expect(calculateMonth(typed).balancesFinalPence[POT_TOTAL]).toBe(1080000); // 10,000 + 800
+  });
+
+  it('does not size the transfer into the account that holds it', () => {
+    const split = splitMonth();
+    // Barclays has already sent the money as the Savings expense; topping the pot up by the
+    // split as well would take it out of Barclays twice.
+    const totals = calculateMonth(split);
+    expect(accountTotals(totals, POT).transferInPence).toBe(0);
+    expect(accountTotals(totals, MAIN).availablePence).toBe(200000);
+  });
+
+  it('sends money-in lines and their totals to the server', () => {
+    const split = splitMonth();
+    const payload = buildMonthPayload(split);
+    const house = payload.entries.find((e) => e.key === 'c_house');
+    expect(house?.kind).toBe('deposit');
+    expect(house?.amountPence).toBe(50000);
+    expect(house?.meta).toEqual({}); // it names no total: its account's total is the one it feeds
+    expect(payload.balances.find((b) => b.key === POT_TOTAL)).toEqual({ key: POT_TOTAL, label: 'Trading 212', basePence: 200000, baseIsManual: false, annualRateBp: 0 });
+  });
+
+  it('feeds its own account and never Savings, even if an older line still names one', () => {
+    const split = splitMonth();
+    const stale: Entry = { ...split.entries[2], countsToward: 'savings', countsTowardDirection: 'add' };
+    expect(linkedBalance(stale)).toBe(POT_TOTAL);
+    const totals = calculateMonth({ ...split, entries: [...split.entries.slice(0, 2), stale] });
+    expect(totals.balancesFinalPence['savings']).toBe(600000);
+    expect(totals.balancesFinalPence[POT_TOTAL]).toBe(250000); // 2,000 carried in + 500
+  });
+
+  it('does not carry a money-in amount into next month, only the total it fed', () => {
+    const split = splitMonth();
+    expect(carriesToNextMonth(split.entries[2])).toBe(false);
+  });
+});
+
+describe('syncDepositBalances', () => {
+  const POT = 'pot';
+  const POT_TOTAL = depositBalanceKey(POT);
+
+  const withPot = (): MonthState => ({
+    month: '2026-11',
+    revision: 1,
+    accounts: [
+      { id: MAIN, name: 'Barclays', kind: 'current', fundedBy: null },
+      { id: POT, name: 'Trading 212', kind: 'savings', fundedBy: MAIN },
+    ],
+    entries: [
+      { kind: 'deposit', key: 'c_house', label: 'House', amount: 500, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null },
+    ],
+    balances: [{ key: 'savings', label: 'Savings', base: 5000, baseManual: false, annualRate: 0 }],
+  });
+
+  it('gives an account with money-in lines a total of its own, named after it', () => {
+    const state = withPot();
+    expect(syncDepositBalances(state)).toBe(true);
+    expect(state.balances.find((b) => b.key === POT_TOTAL)).toEqual({ key: POT_TOTAL, label: 'Trading 212', base: 0, baseManual: false, annualRate: 0 });
+  });
+
+  it('changes nothing on a second pass, so a change-detection run is cheap', () => {
+    const state = withPot();
+    syncDepositBalances(state);
+    expect(syncDepositBalances(state)).toBe(false);
+  });
+
+  it('follows a rename, and keeps what the total has carried in', () => {
+    const state = withPot();
+    syncDepositBalances(state);
+    const total = state.balances.find((b) => b.key === POT_TOTAL)!;
+    total.base = 2000;
+    state.accounts[1].name = 'Trading';
+    expect(syncDepositBalances(state)).toBe(true);
+    expect(total.label).toBe('Trading');
+    expect(total.base).toBe(2000); // the key holds the account id, so a rename moves nothing
+  });
+
+  it('keeps the total of an account whose lines are all gone but which still holds money', () => {
+    const state = withPot();
+    syncDepositBalances(state);
+    state.balances.find((b) => b.key === POT_TOTAL)!.base = 2000;
+    state.entries = [];
+    syncDepositBalances(state);
+    expect(state.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(2000);
+  });
+
+  it('drops a total with no lines and nothing in it, and one whose account has gone', () => {
+    const empty = withPot();
+    empty.entries = [];
+    syncDepositBalances(empty);
+    expect(empty.balances.map((b) => b.key)).toEqual(['savings']);
+
+    const removed = withPot();
+    syncDepositBalances(removed);
+    removed.balances.find((b) => b.key === POT_TOTAL)!.base = 2000;
+    removed.accounts = removed.accounts.filter((a) => a.id !== POT);
+    removed.entries = [];
+    expect(syncDepositBalances(removed)).toBe(true);
+    expect(removed.balances.map((b) => b.key)).toEqual(['savings']);
+  });
 });
 
 describe('negative balances', () => {
@@ -181,13 +468,13 @@ describe('counts toward and typed starting balances', () => {
   });
 
   it('an income box can count toward a total, and a built-in key wins over a choice', () => {
-    expect(linkedBalance({ kind: 'income', key: 'c_x', countsToward: 'savings', countsTowardDirection: null })).toBe('savings');
-    expect(linkedBalance({ kind: 'expense', key: 'c_x', countsToward: null, countsTowardDirection: null })).toBeNull();
-    expect(linkedBalance({ kind: 'expense', key: 'tax', countsToward: 'savings', countsTowardDirection: null })).toBe('tax_saved');
+    expect(linkedBalance({ kind: 'income', key: 'c_x', accountId: MAIN, countsToward: 'savings', countsTowardDirection: null })).toBe('savings');
+    expect(linkedBalance({ kind: 'expense', key: 'c_x', accountId: MAIN, countsToward: null, countsTowardDirection: null })).toBeNull();
+    expect(linkedBalance({ kind: 'expense', key: 'tax', accountId: MAIN, countsToward: 'savings', countsTowardDirection: null })).toBe('tax_saved');
   });
 
   it('a total decides which way a line moves it, unless the line says so itself', () => {
-    const line = (countsTowardDirection: 'add' | 'subtract' | null) => ({ kind: 'income' as const, key: 'c_x', countsToward: 'credit_card' as const, countsTowardDirection });
+    const line = (countsTowardDirection: 'add' | 'subtract' | null) => ({ kind: 'income' as const, key: 'c_x', accountId: MAIN, countsToward: 'credit_card' as const, countsTowardDirection });
     expect(balanceDirection(line(null), 'credit_card')).toBe(-1); // a card is paid off
     expect(balanceDirection(line(null), 'savings')).toBe(1); //     savings grow
     expect(balanceDirection(line('add'), 'credit_card')).toBe(1);
@@ -740,7 +1027,7 @@ describe('interest on what is owed', () => {
 
 describe('the built-in Mortgage box', () => {
   it('feeds the Mortgage total on its own, with no "counts toward" to pick', () => {
-    expect(linkedBalance({ kind: 'expense', key: 'mortgage', countsToward: null, countsTowardDirection: null })).toBe('mortgage');
+    expect(linkedBalance({ kind: 'expense', key: 'mortgage', accountId: 'main', countsToward: null, countsTowardDirection: null })).toBe('mortgage');
   });
 
   it('is one of the boxes a new month starts with, and the mortgage starts with its rate', () => {

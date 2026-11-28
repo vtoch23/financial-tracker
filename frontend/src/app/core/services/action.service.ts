@@ -2,7 +2,7 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { Account, AccountKind, Balance, BalanceDirection, Entry, MonthState, createEmptyMonth, newId } from '../../month/month.model';
+import { Account, AccountKind, Balance, BalanceDirection, BuiltInBalanceKey, DepositBalanceKey, Entry, EntryKind, MonthState, createEmptyMonth, isDepositBalance, newId } from '../../month/month.model';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
 
@@ -17,9 +17,9 @@ interface ServerMonth {
   status: 'draft' | 'saved';
   revision: number;
   accounts: { id: string; name: string; kind: AccountKind; fundedByAccountId: string | null }[];
-  entries: { kind: 'income' | 'expense'; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean; meta?: Record<string, unknown> }[];
-  balances: { key: Balance['key']; label: string; basePence: number; baseIsManual?: boolean; annualRateBp?: number }[];
-  fields: { kind: 'income' | 'expense'; key: string; label: string; accountId: string | null }[];
+  entries: { kind: EntryKind; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean; meta?: Record<string, unknown> }[];
+  balances: { key: string; label: string; basePence: number; baseIsManual?: boolean; annualRateBp?: number }[];
+  fields: { kind: EntryKind; key: string; label: string; accountId: string | null }[];
 }
 
 const TOKEN_KEY = 'ft.accessToken';
@@ -147,8 +147,12 @@ function toMonthState(server: ServerMonth): MonthState {
         amount: e.amountPence / 100,
         accountId: e.accountId,
         isCustom: e.isCustom,
-        countsToward: asBalanceKey(e.meta?.['countsToward']),
-        countsTowardDirection: asDirection(e.meta?.['countsTowardDirection']),
+        // A money-in line names no total of its own: it always feeds the one belonging to the
+        // account it was paid into. Months saved before that was settled still carry a name in
+        // their meta; dropping it here keeps it out of the payload, so it clears on the next
+        // save. The totals ignore it either way (see linkedBalance).
+        countsToward: e.kind === 'deposit' ? null : asBalanceKey(e.meta?.['countsToward']),
+        countsTowardDirection: e.kind === 'deposit' ? null : asDirection(e.meta?.['countsTowardDirection']),
       }))
     : server.fields.map((f) => ({
         kind: f.kind,
@@ -162,17 +166,29 @@ function toMonthState(server: ServerMonth): MonthState {
       }));
 
   const template = createEmptyMonth(server.month);
-  const balances: Balance[] = template.balances.map((b) => {
-    const found = server.balances.find((s) => s.key === b.key);
-    return found
-      ? { key: b.key, label: found.label, base: found.basePence / 100, baseManual: found.baseIsManual ?? false, annualRate: (found.annualRateBp ?? 0) / 100 }
-      : { ...b };
-  });
+  const balances: Balance[] = [
+    ...template.balances.map((b) => {
+      const found = server.balances.find((s) => s.key === b.key);
+      return found
+        ? { key: b.key, label: found.label, base: found.basePence / 100, baseManual: found.baseIsManual ?? false, annualRate: (found.annualRateBp ?? 0) / 100 }
+        : { ...b };
+    }),
+    // A savings account's own total: one per account, so there is none of it in the template.
+    // It is taken as it comes, and `syncDepositBalances` drops any whose account has gone.
+    ...server.balances.filter((b) => isDepositBalance(b.key)).map((b) => ({
+      key: b.key as DepositBalanceKey,
+      label: b.label,
+      base: b.basePence / 100,
+      baseManual: b.baseIsManual ?? false,
+      annualRate: (b.annualRateBp ?? 0) / 100,
+    })),
+  ];
 
   return { month: server.month, revision: server.revision, accounts: accounts.length ? accounts : template.accounts, entries, balances };
 }
 
-function asBalanceKey(value: unknown): Balance['key'] | null {
+/** Only a built-in total may be named by a line: a savings account's own total is fed by its own money-in lines. */
+function asBalanceKey(value: unknown): BuiltInBalanceKey | null {
   return value === 'savings' || value === 'tax_saved' || value === 'credit_card' || value === 'mortgage' ? value : null;
 }
 
