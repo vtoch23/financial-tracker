@@ -54,7 +54,8 @@ class Account(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_accounts_user_name"),
         CheckConstraint(
-            "kind IN ('current','savings','credit_card','cash')", name="ck_accounts_kind"
+            "kind IN ('current','savings','credit_card','cash','investments')",
+            name="ck_accounts_kind",
         ),
     )
 
@@ -95,10 +96,11 @@ class Month(Base):
 class MonthEntry(Base):
     """An income, expense or deposit line. Custom fields are simply rows with is_custom = true.
 
-    A *deposit* is a money-in line on a savings account: it records how money the month's Savings
-    expense has already moved was then split between named pots. It takes nothing off the month —
-    counting it would take the same money off twice — so it is a separate kind. What it does feed
-    is the account's own carried total, `deposits_<account id>`, which builds up month by month.
+    A *deposit* is a money-in line on an account that holds money put aside (savings or
+    investments): it records where money an expense has already moved then went. It takes nothing
+    off the month — counting it would take the same money off twice — so it is a separate kind.
+    What it does feed is the account's own carried total, `deposits_<account id>`, which builds up
+    month by month.
     """
 
     __tablename__ = "month_entries"
@@ -123,8 +125,8 @@ class MonthEntry(Base):
 
 
 class MonthBalance(Base):
-    """Carried-forward pot: savings, tax_saved, credit_card, mortgage, or one savings account's
-    own total (`deposits_<account id>`, built up by the money-in lines paid into that account)."""
+    """Carried-forward pot: savings, tax_saved, credit_card, mortgage, or one account's own total
+    (`deposits_<account id>`, built up by the money-in lines paid into that account)."""
 
     __tablename__ = "month_balances"
     # No sign constraint on delta_pence: a movement is signed, so a line may pay a pot down.

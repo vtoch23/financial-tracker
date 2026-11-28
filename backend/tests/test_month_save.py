@@ -296,13 +296,21 @@ def test_chained_funding_is_accepted(db) -> None:
     assert db.get(Account, pot).funded_by_account_id == CARD
 
 
-def _with_money_in(payload: dict, pot: uuid.UUID, pence: int = 20000, *, base: int = 0) -> dict:
-    """Add a savings account that splits the month's 20,000 Savings expense into a named pot.
+def _with_money_in(
+    payload: dict,
+    pot: uuid.UUID,
+    pence: int = 20000,
+    *,
+    base: int = 0,
+    kind: str = "savings",
+) -> dict:
+    """Add an account that splits the month's 20,000 Savings expense into a named pot.
 
     The account's own total comes with it, as the app sends it: the figure it carried in, which
-    the money-in line then builds on.
+    the money-in line then builds on. `kind` is the account's type — savings and investments both
+    take money-in lines, and nothing here reads the kind, which is what the tests below pin down.
     """
-    payload["accounts"].append({"id": str(pot), "name": "Trading 212", "kind": "savings"})
+    payload["accounts"].append({"id": str(pot), "name": "Trading 212", "kind": kind})
     payload["entries"].append(
         {
             "kind": "deposit",
@@ -393,6 +401,52 @@ def test_a_second_month_adds_to_the_total_the_first_one_left(db) -> None:
     apply_month_save(db, message_id=key, user_id=user_id, payload=december)
     db.commit()
 
+    saved = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    total = db.get(MonthBalance, (saved.id, deposit_balance_key(pot)))
+    assert total is not None and total.final_pence == 55000
+
+
+def test_money_in_on_an_investments_account_is_saved_and_carries_forward(db) -> None:
+    """An investments account takes money-in lines and carries its own total, exactly as a savings
+    account does: nothing on this side reads the account's kind."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    payload = _with_money_in(month_payload(), pot, base=30000, kind="investments")
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    assert db.get(Account, pot).kind == "investments"
+    month = db.scalar(select(Month).where(Month.status == "saved"))
+    # The month's own figures are untouched: the Investing money was already counted on its way out.
+    assert (month.total_outgoing_pence, month.remaining_pence) == (183000, 117000)
+    total = db.get(MonthBalance, (month.id, deposit_balance_key(pot)))
+    assert total is not None
+    assert (total.base_pence, total.delta_pence, total.final_pence) == (30000, 20000, 50000)
+    # And it propagates: next month's draft starts where this one finished.
+    draft = db.scalar(select(Month).where(Month.status == "draft"))
+    carried = db.get(MonthBalance, (draft.id, deposit_balance_key(pot)))
+    assert carried is not None and carried.base_pence == 50000
+
+
+def test_changing_an_account_to_investments_keeps_the_total_it_already_holds(db) -> None:
+    """A kind is just a label on the account. The total is keyed by account id, so switching a
+    savings account to investments goes on from the figure it already holds."""
+    user_id = make_user(db)
+    pot = uuid.uuid4()
+    november = _with_money_in(month_payload(), pot, base=30000)
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    december = _with_money_in(
+        month_payload(month="2026-12-01"), pot, 5000, base=50000, kind="investments"
+    )
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    assert db.get(Account, pot).kind == "investments"
     saved = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
     total = db.get(MonthBalance, (saved.id, deposit_balance_key(pot)))
     assert total is not None and total.final_pence == 55000

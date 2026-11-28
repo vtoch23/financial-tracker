@@ -30,12 +30,14 @@ import {
   Balance,
   BalanceDirection,
   BuiltInBalanceKey,
+  DEPOSIT_ACCOUNT_KINDS,
   Entry,
   EntryKind,
   MonthState,
   cloneMonth,
   createEmptyMonth,
   customKey,
+  depositBalanceKey,
   isDepositBalance,
   monthLabel,
   monthShortLabel,
@@ -45,6 +47,9 @@ import {
 import { OverviewColumn, OverviewDialogComponent, OverviewRow } from './overview-dialog.component';
 
 type SaveState = 'idle' | 'saving' | 'done' | 'error';
+
+/** The two figures on a total the user may type in: what it starts the month at, and its rate. */
+type EditField = 'base' | 'rate';
 
 function todayKey(): string {
   const d = new Date();
@@ -64,7 +69,7 @@ function todayKey(): string {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50" [disabled]="!canCopyFromPrevious" (click)="copyFromPreviousMonth()" title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.">
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50" [disabled]="!canGoBack" (click)="copyFromPreviousMonth()" title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.">
           <span aria-hidden="true">←</span> Copy from previous month
         </button>
         <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-white" [disabled]="!hasAmounts" (click)="clearAll()" title="Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month's figure. Nothing is saved until you press Save month.">
@@ -183,7 +188,7 @@ function todayKey(): string {
                       <div class="mb-1 flex items-center justify-between">
                         <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Money in</p>
                         @if (takesDeposits(account)) {
-                          <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50" (click)="addEntry(account.id, 'deposit')" [attr.title]="'Adds a money-in line to ' + account.name + ' — name it after what you are putting the money aside for. These lines split up what the Savings expense already set aside, so they take nothing more off the month; they build up ' + account.name + ' total on the right, month after month.'">+ Money in</button>
+                          <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50" (click)="addEntry(account.id, 'deposit')" [attr.title]="addDepositHint(account)">+ Money in</button>
                         }
                       </div>
                       <div class="space-y-1.5">
@@ -214,7 +219,7 @@ function todayKey(): string {
                       @if (showsRemainingToMove(account)) {
                         <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" title="Income paid into this account minus its own expenses: what is left to move to the other accounts">
                           <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Remaining to move</span>
-                          <span class="text-base font-black" [class]="availableOf(account.id) < 0 ? 'text-rose-600' : 'text-indigo-900'" data-testid="remaining-to-move">{{ money(availableOf(account.id)) }}</span>
+                          <span class="text-base font-black" [class]="accountTotals(account.id).availablePence < 0 ? 'text-rose-600' : 'text-indigo-900'" data-testid="remaining-to-move">{{ money(accountTotals(account.id).availablePence) }}</span>
                         </div>
                       }
                       @for (entry of entriesFor(account.id, 'expense'); track entry.key) {
@@ -243,7 +248,7 @@ function todayKey(): string {
 
                   <dl class="mt-2 grid grid-cols-2 gap-2 border-t border-slate-100 pt-2 text-center">
                     <div><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id)) }}</dd></div>
-                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">Out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ money(outOf(account.id)) }}</dd></div>
+                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">Out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ money(accountTotals(account.id).outgoingPence) }}</dd></div>
                   </dl>
                 </article>
               }
@@ -262,10 +267,10 @@ function todayKey(): string {
                 <div class="py-3">
                   <div class="flex items-center justify-between">
                     <dt class="text-xs font-semibold text-slate-500" [attr.title]="totalHint(b)">{{ totalLabel(b) }}</dt>
-                    <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b)" title="Type the amount this total starts the month at. It stays as you typed it.">Edit start</button>
+                    <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b, 'base')" title="Type the amount this total starts the month at. It stays as you typed it.">Edit start</button>
                   </div>
                   <dd class="mt-1 text-right text-lg font-black" [class]="totalColour(b)">
-                    @if (editing !== b.key) {
+                    @if (!isEditing(b, 'base')) {
                       {{ money(finalOf(b)) }}
                     } @else {
                       <span class="mr-1 text-sm">£</span>
@@ -282,7 +287,7 @@ function todayKey(): string {
                     }
                   </p>
 
-                  <!-- What this month's money-in lines added to a savings account's own total -->
+                  <!-- What this month's money-in lines added to an account's own total -->
                   @if (isDepositTotal(b) && addedOf(b) !== 0) {
                     <p class="mt-0.5 text-right text-[10px] font-semibold text-emerald-700" data-testid="deposit-added">{{ money(addedOf(b)) }} in this month</p>
                   }
@@ -299,14 +304,14 @@ function todayKey(): string {
 
                   @if (chargesInterest(b)) {
                   <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400">
-                    @if (editingRate !== b.key) {
-                      <button type="button" class="hover:underline" [class]="b.annualRate > 0 ? 'text-indigo-600' : 'text-slate-400'" (click)="beginRateEdit(b)" [attr.title]="rateHint(b)">
+                    @if (!isEditing(b, 'rate')) {
+                      <button type="button" class="hover:underline" [class]="b.annualRate > 0 ? 'text-indigo-600' : 'text-slate-400'" (click)="beginEdit(b, 'rate')" [attr.title]="rateHint(b)">
                         @if (b.annualRate > 0) { {{ b.annualRate }}% a year } @else { add an interest rate }
                       </button>
                     } @else {
-                      <input class="w-16 border-b border-slate-300 bg-transparent text-right font-black outline-none" type="number" min="0" max="100" step="0.01" [(ngModel)]="rateDraft" (keyup.enter)="saveRate(b)" (keyup.escape)="cancelRateEdit()" [attr.aria-label]="totalLabel(b) + ' interest rate, percent a year'" />% a year
-                      <button type="button" class="ml-1 rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-bold text-white" (click)="saveRate(b)" title="Use this rate. Each month's interest is the amount owed times a twelfth of it, and only what a payment leaves over comes off the debt.">Save</button>
-                      <button type="button" class="ml-1 text-sm text-slate-400 hover:text-slate-700" (click)="cancelRateEdit()" aria-label="Cancel rate edit" title="Leave the rate as it was (Esc)">×</button>
+                      <input class="w-16 border-b border-slate-300 bg-transparent text-right font-black outline-none" type="number" min="0" max="100" step="0.01" [(ngModel)]="draft" (keyup.enter)="saveEdit(b)" (keyup.escape)="cancelEdit()" [attr.aria-label]="totalLabel(b) + ' interest rate, percent a year'" />% a year
+                      <button type="button" class="ml-1 rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-bold text-white" (click)="saveEdit(b)" title="Use this rate. Each month's interest is the amount owed times a twelfth of it, and only what a payment leaves over comes off the debt.">Save</button>
+                      <button type="button" class="ml-1 text-sm text-slate-400 hover:text-slate-700" (click)="cancelEdit()" aria-label="Cancel rate edit" title="Leave the rate as it was (Esc)">×</button>
                     }
                   </p>
                   }
@@ -354,10 +359,9 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected saveState: SaveState = 'idle';
   protected saveMessage = '';
   protected blockedMessage = '';
-  protected editing: Balance['key'] | null = null;
+  /** The total being typed into, and whether it is its starting amount or its interest rate. */
+  protected editing: { key: Balance['key']; field: EditField } | null = null;
   protected draft = 0;
-  protected editingRate: Balance['key'] | null = null;
-  protected rateDraft = 0;
 
   protected infoOpen = false;
   protected overviewOpen = false;
@@ -387,7 +391,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected totals: MonthTotals = calculateMonth(this.state);
 
   ngDoCheck(): void {
-    // A savings account's own total appears and goes with its money-in lines, and is named after
+    // An account's own total appears and goes with its money-in lines, and is named after
     // the account, so it is brought into step here: every path that can add a line, remove an
     // account or rename one passes through a change-detection pass before the page is read again.
     syncDepositBalances(this.state);
@@ -408,16 +412,17 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.savedMonths.has(this.currentKey) ? 'This month is saved' : '';
   }
 
+  /** What we hold for the month before this one — what "back" and "copy from previous" need. */
+  private get previousSnapshot(): MonthState | undefined {
+    return this.snapshots.get(shiftMonth(this.currentKey, -1));
+  }
+
   protected get canGoBack(): boolean {
-    return this.snapshots.has(shiftMonth(this.currentKey, -1));
+    return this.previousSnapshot !== undefined;
   }
 
   protected get canGoForward(): boolean {
     return this.snapshots.has(shiftMonth(this.currentKey, 1));
-  }
-
-  protected get canCopyFromPrevious(): boolean {
-    return this.snapshots.has(shiftMonth(this.currentKey, -1));
   }
 
   /** There is something for "Clear all" to clear. */
@@ -425,23 +430,15 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.state.entries.some((e) => toPence(e.amount) > 0);
   }
 
-  protected pounds(pence: number): number {
-    return pence / 100;
-  }
-
   /** Every amount on the page goes through here, so they all read the same way. */
   protected money(pence: number): string {
     return formatMoney(pence);
   }
 
+  /** What reached the account: what was paid into it, plus any top-up it was sent. */
   protected inOf(id: string): number {
     const t = this.accountTotals(id);
     return t.incomePence + t.transferInPence;
-  }
-
-  /** Out is only what was entered as expenses in this account; transfers to a funded account are not counted. */
-  protected outOf(id: string): number {
-    return this.accountTotals(id).outgoingPence;
   }
 
   /** Shown on accounts running on their own income, once there are other accounts to move money to. */
@@ -449,13 +446,16 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.state.accounts.length > 1 && !account.fundedBy;
   }
 
-  protected availableOf(id: string): number {
-    return this.accountTotals(id).availablePence;
+  /** Savings and investments accounts hold money put aside, so they take the money-in lines. */
+  protected takesDeposits(account: Account): boolean {
+    return DEPOSIT_ACCOUNT_KINDS.has(account.kind);
   }
 
-  /** A savings account is a place to put money aside, so it is the one that takes money-in lines. */
-  protected takesDeposits(account: Account): boolean {
-    return account.kind === 'savings';
+  protected addDepositHint(account: Account): string {
+    const common = `Adds a money-in line to ${account.name} — name it after what you are putting the money aside for. They build up ${account.name} total on the right, month after month.`;
+    return account.kind === 'investments'
+      ? `${common} The line records what went in; the expense that paid the money out is what the month counts, so it takes nothing more off the month.`
+      : `${common} These lines split up what the Savings expense already set aside, so they take nothing more off the month.`;
   }
 
   /** Lines already here are shown whatever the account's type now is, so none can go missing. */
@@ -512,38 +512,58 @@ export class MonthWorkspaceComponent implements DoCheck {
     mortgage: { long: 'Mortgage remaining', short: 'Mortgage', colour: 'text-sky-700' },
   };
 
-  /** A total one savings account's money-in lines build up, rather than one of the four built-ins. */
+  /** A total one account's money-in lines build up, rather than one of the four built-ins. */
   protected isDepositTotal(b: Balance): boolean {
     return isDepositBalance(b.key);
   }
 
-  /** A savings account's total is named after the account, and its label follows the name. */
+  /**
+   * How a total is presented. The four built-ins are fixed; an account's own total is named
+   * after the account, so its names follow the name the user gave it.
+   */
+  private names(b: Balance): { long: string; short: string; colour: string } {
+    return this.isDepositTotal(b)
+      ? { long: `${b.label} total`, short: b.label, colour: 'text-emerald-700' }
+      : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey];
+  }
+
   protected totalLabel(b: Balance): string {
-    return this.isDepositTotal(b) ? `${b.label} total` : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey].long;
+    return this.names(b).long;
   }
 
   /** The name used in the small "counts toward" dropdowns, where there is no room for the long one. */
   protected shortLabel(b: Balance): string {
-    return this.isDepositTotal(b) ? b.label : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey].short;
+    return this.names(b).short;
   }
 
   protected totalColour(b: Balance): string {
-    return this.isDepositTotal(b) ? 'text-emerald-700' : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey].colour;
+    return this.names(b).colour;
+  }
+
+  /** The account a per-account total belongs to: what names it, and what explains it. */
+  private depositAccount(b: Balance): Account | undefined {
+    return this.state.accounts.find((a) => depositBalanceKey(a.id) === b.key);
   }
 
   protected totalHint(b: Balance): string {
-    return this.isDepositTotal(b)
-      ? `Everything the money-in lines on ${b.label} have added up to, this month's on top of what it carried in. The Savings expense is what you saved; this is the part of it sitting in ${b.label}, so it is inside Savings total rather than on top of it.`
-      : '';
+    if (!this.isDepositTotal(b)) return '';
+    const running = `Everything the money-in lines on ${b.label} have added up to, this month's on top of what it carried in.`;
+    // A savings account's money-in lines split up what the Savings expense moved, so they sit
+    // inside Savings total. An investments account has no built-in expense of its own feeding it:
+    // whatever line paid the money out is what the month counted, so the same warning applies —
+    // the lines record where the money went, they do not take it off the month a second time.
+    return this.depositAccount(b)?.kind === 'investments'
+      ? `${running} The money-in lines only record what went into ${b.label}; the expense that paid the money out is what the month counts, so nothing is counted twice.`
+      : `${running} The Savings expense is what you saved; this is the part of it sitting in ${b.label}, so it is inside Savings total rather than on top of it.`;
   }
 
-  /** What this month's money-in lines added to a savings account's own total. */
+  /** What this month's money-in lines added to an account's own total. */
   protected addedOf(b: Balance): number {
     return this.totals.balancesDeltaPence[b.key] ?? 0;
   }
 
   /**
-   * The four totals a line may be pointed at. A savings account's own total is left out: it is fed
+   * The four totals a line may be pointed at. An account's own total is left out: it is fed
    * by the money-in lines paid into that account and nothing else, and an expense or income box
    * pointed at it would be real money moving, not a split of what was already saved.
    */
@@ -582,6 +602,11 @@ export class MonthWorkspaceComponent implements DoCheck {
   // ---- editing -------------------------------------------------------------------------------
   protected markChanged(): void {
     this.dirty = true;
+    this.clearMessages();
+  }
+
+  /** Back to a clean slate: no save in flight, nothing reported and nothing refused. */
+  private clearMessages(): void {
     this.saveState = 'idle';
     this.saveMessage = '';
     this.blockedMessage = '';
@@ -768,9 +793,35 @@ export class MonthWorkspaceComponent implements DoCheck {
     return toSignedPence(b.base);
   }
 
-  protected beginEdit(b: Balance): void {
-    this.draft = b.base;
-    this.editing = b.key;
+  /** Both figures on a total are typed into the same box, one at a time: which one is open. */
+  protected isEditing(b: Balance, field: EditField): boolean {
+    return this.editing?.key === b.key && this.editing.field === field;
+  }
+
+  protected beginEdit(b: Balance, field: EditField): void {
+    this.draft = field === 'base' ? b.base : b.annualRate;
+    this.editing = { key: b.key, field };
+  }
+
+  /**
+   * What you type is kept as typed. A starting amount is this month's source of truth: the expenses
+   * entered this month then move it (card payments reduce it, Tax and Savings add to theirs). A
+   * rate is held to a sane 0–100% a year.
+   */
+  protected saveEdit(b: Balance): void {
+    if (this.editing?.field === 'rate') {
+      const rate = Number(this.draft);
+      b.annualRate = Number.isFinite(rate) && rate > 0 ? Math.min(rate, 100) : 0;
+    } else {
+      b.base = toSignedPence(this.draft) / 100;
+      b.baseManual = true;
+    }
+    this.editing = null;
+    this.markChanged();
+  }
+
+  protected cancelEdit(): void {
+    this.editing = null;
   }
 
   // ---- interest ------------------------------------------------------------------------------
@@ -795,46 +846,15 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   protected rateHint(b: Balance): string {
-    const monthly = this.pounds(monthlyInterestPence(b)).toLocaleString('en-GB', {
-      style: 'currency',
-      currency: 'GBP',
-    });
+    const monthly = this.money(monthlyInterestPence(b));
     return b.annualRate > 0
       ? `${b.annualRate}% a year on ${this.totalLabel(b)}, which is ${monthly} of interest this month on what it starts at. A payment covers that first, and only the rest comes off the debt. Click to change it.`
       : `Give ${this.totalLabel(b)} the interest rate it charges, and a payment will come off it by what is left once the month's interest is covered — the capital. Leave it at 0 and the whole payment comes off.`;
   }
 
-  protected beginRateEdit(b: Balance): void {
-    this.rateDraft = b.annualRate;
-    this.editingRate = b.key;
-  }
-
-  protected saveRate(b: Balance): void {
-    const rate = Number(this.rateDraft);
-    b.annualRate = Number.isFinite(rate) && rate > 0 ? Math.min(rate, 100) : 0;
-    this.editingRate = null;
-    this.markChanged();
-  }
-
-  protected cancelRateEdit(): void {
-    this.editingRate = null;
-  }
-
-  /**
-   * What you type is the starting amount for this month and the source of truth: it is kept as
-   * typed. The expenses entered this month then move it (card payments reduce it, Tax and Savings
-   * add to theirs).
-   */
-  protected saveEdit(b: Balance): void {
-    b.base = toSignedPence(this.draft) / 100;
-    b.baseManual = true;
-    this.editing = null;
-    this.markChanged();
-  }
-
   /** Drop a typed start and follow last month's total again (when last month is known). */
   protected useCarriedForward(b: Balance): void {
-    const previous = this.snapshots.get(shiftMonth(this.currentKey, -1));
+    const previous = this.previousSnapshot;
     if (previous) b.base = (calculateMonth(previous).balancesFinalPence[b.key] ?? 0) / 100;
     b.baseManual = false;
     this.markChanged();
@@ -843,10 +863,6 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected setCountsToward(entry: Entry, target: BuiltInBalanceKey | null): void {
     entry.countsToward = target;
     this.markChanged();
-  }
-
-  protected cancelEdit(): void {
-    this.editing = null;
   }
 
   // ---- month navigation and saving -----------------------------------------------------------
@@ -860,7 +876,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     const e = event as KeyboardEvent;
     const target = e.target as HTMLElement | null;
     if (this.dialogOpen) return;
-    if (!this.dirty || this.saveState === 'saving' || this.editing !== null || this.editingRate !== null || e.isComposing) return;
+    if (!this.dirty || this.saveState === 'saving' || this.editing !== null || e.isComposing) return;
     if (target?.closest('form, button, select, textarea, a')) return;
     e.preventDefault();
     void this.saveMonth();
@@ -982,15 +998,12 @@ export class MonthWorkspaceComponent implements DoCheck {
       this.blockedMessage = 'Save or discard your changes before copying last month in.';
       return;
     }
-    const previous = this.snapshots.get(shiftMonth(this.currentKey, -1));
+    const previous = this.previousSnapshot;
     if (!previous) return;
     fillFromMonth(this.state, previous);
 
-    this.dirty = true;
+    this.markChanged();
     this.editing = null;
-    this.editingRate = null;
-    this.saveState = 'idle';
-    this.blockedMessage = '';
     this.saveMessage = `Copied the amounts from ${monthLabel(previous.month)}. Review them, then press Save month.`;
   }
 
@@ -1004,10 +1017,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.state = snapshot ? cloneMonth(snapshot) : this.freshMonth(key);
     this.dirty = false;
     this.editing = null;
-    this.editingRate = null;
-    this.saveState = 'idle';
-    this.saveMessage = '';
-    this.blockedMessage = '';
+    this.clearMessages();
   }
 
   /**
@@ -1125,7 +1135,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     }
     try {
       const months = await this.api.loadMonths();
-      // Before the months are chained together: a savings account's total has to exist on each of
+      // Before the months are chained together: an account's own total has to exist on each of
       // them for the chaining below to carry it, and a month saved before accounts had totals of
       // their own comes back without one.
       for (const m of months) syncDepositBalances(m);

@@ -52,7 +52,9 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
     // Only the carried-in base is sent; the server derives each movement from the linked expense.
     balances: state.balances.map((b) => ({
       key: b.key,
-      label: b.label,
+      // A per-account total is labelled after its account, so clearing the account's name would
+      // otherwise send a blank label and the server would refuse the whole month.
+      label: b.label.trim() || 'Total',
       basePence: toSignedPence(b.base),
       baseIsManual: b.baseManual,
       // Basis points: 2.91% a year is 291, so a rate stays an integer like every amount does.

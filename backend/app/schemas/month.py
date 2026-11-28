@@ -22,14 +22,14 @@ class WireModel(BaseModel):
 class AccountIn(WireModel):
     id: UUID
     name: str = Field(min_length=1, max_length=80)
-    kind: Literal["current", "savings", "credit_card", "cash"] = "current"
+    kind: Literal["current", "savings", "credit_card", "cash", "investments"] = "current"
     position: int = Field(default=0, ge=0)
     funded_by_account_id: UUID | None = None
 
 
 class EntryIn(WireModel):
-    # "deposit" is a money-in line on a savings account: it says how money the Savings expense
-    # has already moved was then split up. It changes no total of its own.
+    # "deposit" is a money-in line on an account that holds money put aside: it says where money
+    # an expense has already moved then went. It changes no total of its own.
     kind: Literal["income", "expense", "deposit"]
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
@@ -54,8 +54,8 @@ class EntryIn(WireModel):
 
 
 class BalanceIn(WireModel):
-    # One of the four built-in totals, or `deposits_<account id>`: a savings account's own total,
-    # which its money-in lines build up and which carries forward like any other pot.
+    # One of the four built-in totals, or `deposits_<account id>`: one account's own total, which
+    # its money-in lines build up and which carries forward like any other pot.
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
     # Signed: an overpaid credit card is a legitimate negative balance.
@@ -119,8 +119,9 @@ class MonthSavePayload(WireModel):
         balance_keys = [b.key for b in self.balances]
         if len(set(balance_keys)) != len(balance_keys):
             raise ValueError("duplicate balance keys")
-        # A savings account's own total belongs to one of this month's accounts; a key naming an
-        # account that is not here would carry forward for ever with nothing to feed it.
+        # A per-account total belongs to one of this month's accounts; a key naming an account
+        # that is not here would carry forward for ever with nothing to feed it. The account's kind
+        # is not checked: changing a kind must not strand a total the account already holds.
         pot_of = {deposit_balance_key(a): a for a in account_ids}
         for key in balance_keys:
             if is_deposit_balance(key) and key not in pot_of:

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import enum
 import uuid
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
@@ -286,8 +285,8 @@ def _carry_forward(
     month" in the app is the explicit way to bring last month's figures over. A next month that is
     already saved is never rewritten.
 
-    Every pot in the payload carries, a savings account's own total among them, so money paid into
-    that account goes on building up month after month.
+    Every pot in the payload carries, an account's own total among them, so money paid into that
+    account goes on building up month after month.
     """
     next_date = _next_month(command.month)
     following = db.scalar(select(Month).where(Month.user_id == user_id, Month.month == next_date))
@@ -312,19 +311,23 @@ def _carry_forward(
 
     lines = []
     for entry in command.entries:
-        row = MonthEntry(
-            month_id=following.id,
-            kind=entry.kind,
-            key=entry.key,
-            label=entry.label,
-            is_custom=entry.is_custom,
-            amount_pence=entry.amount_pence if _carries_over(entry) else 0,
-            account_id=entry.account_id,
-            position=entry.position,
-            meta=dict(entry.meta),
+        carried = entry.model_copy(
+            update={"amount_pence": entry.amount_pence if _carries_over(entry) else 0}
         )
-        db.add(row)
-        lines.append(_as_line(row))
+        db.add(
+            MonthEntry(
+                month_id=following.id,
+                kind=carried.kind,
+                key=carried.key,
+                label=carried.label,
+                is_custom=carried.is_custom,
+                amount_pence=carried.amount_pence,
+                account_id=carried.account_id,
+                position=carried.position,
+                meta=dict(carried.meta),
+            )
+        )
+        lines.append(carried)
 
     pots = []
     for balance in command.balances:
@@ -353,33 +356,12 @@ def _carry_forward(
 
 
 @dataclass(frozen=True)
-class _Line:
-    """An entry reduced to what `calculate_month` reads. ORM rows do not satisfy its protocol."""
-
-    kind: str
-    key: str
-    amount_pence: int
-    account_id: uuid.UUID
-    meta: Mapping[str, object]
-
-
-@dataclass(frozen=True)
 class _Pot:
-    """A balance reduced to what `calculate_month` reads."""
+    """A balance reduced to what `calculate_month` reads: the carried base, not the payload's."""
 
     key: str
     base_pence: int
     annual_rate_bp: int = 0
-
-
-def _as_line(row: MonthEntry) -> _Line:
-    return _Line(
-        kind=row.kind,
-        key=row.key,
-        amount_pence=row.amount_pence,
-        account_id=row.account_id,
-        meta=row.meta,
-    )
 
 
 def _sync_user_fields(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:

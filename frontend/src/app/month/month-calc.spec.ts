@@ -375,12 +375,37 @@ describe('syncDepositBalances', () => {
     expect(state.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(2000);
   });
 
-  it('drops a total with no lines and nothing in it, and one whose account has gone', () => {
+  it('gives a savings or investments account its total before anything is paid in', () => {
+    // Holding a balance is what the account is for, so the total is there from the moment the
+    // account is, at zero, and "Edit start" can seed it with what the account already holds.
+    for (const kind of ['savings', 'investments'] as const) {
+      const fresh = withPot();
+      fresh.accounts[1].kind = kind;
+      fresh.entries = [];
+      expect(syncDepositBalances(fresh)).toBe(true);
+      expect(fresh.balances.find((b) => b.key === POT_TOTAL)).toEqual({ key: POT_TOTAL, label: 'Trading 212', base: 0, baseManual: false, annualRate: 0 });
+    }
+  });
+
+  it('drops a total whose account no longer holds money put aside and has nothing in it', () => {
     const empty = withPot();
+    empty.accounts[1].kind = 'current'; // no longer a place money is left
     empty.entries = [];
     syncDepositBalances(empty);
     expect(empty.balances.map((b) => b.key)).toEqual(['savings']);
+  });
 
+  it('keeps the total of an account switched away from savings while it still holds money', () => {
+    const state = withPot();
+    syncDepositBalances(state);
+    state.balances.find((b) => b.key === POT_TOTAL)!.base = 2000;
+    state.accounts[1].kind = 'current';
+    state.entries = [];
+    syncDepositBalances(state);
+    expect(state.balances.find((b) => b.key === POT_TOTAL)?.base).toBe(2000);
+  });
+
+  it('drops a total whose account has gone', () => {
     const removed = withPot();
     syncDepositBalances(removed);
     removed.balances.find((b) => b.key === POT_TOTAL)!.base = 2000;
@@ -388,6 +413,102 @@ describe('syncDepositBalances', () => {
     removed.entries = [];
     expect(syncDepositBalances(removed)).toBe(true);
     expect(removed.balances.map((b) => b.key)).toEqual(['savings']);
+  });
+
+  it('sends a readable label even when the account name has been cleared', () => {
+    const state = withPot();
+    state.accounts[1].name = '   ';
+    syncDepositBalances(state);
+    const sent = buildMonthPayload(state).balances.find((b) => b.key === POT_TOTAL);
+    expect(sent?.label).toBe('Total'); // a blank label would have the server refuse the month
+  });
+});
+
+describe('money in on an investments account', () => {
+  const FUND = 'fund';
+  const FUND_TOTAL = depositBalanceKey(FUND);
+
+  /**
+   * £400 a month goes into investments: a custom expense moves it out of Barclays, and the
+   * money-in lines on the investments account say what it was bought for. The account's own total
+   * carried £6,000 in from the months before.
+   *
+   * An investments account works exactly as a savings one does — nothing downstream of
+   * DEPOSIT_ACCOUNT_KINDS reads the kind — and these specs pin that down so a change to one kind
+   * cannot quietly drop the other.
+   */
+  const investing = (): MonthState => ({
+    month: '2026-11',
+    revision: 1,
+    accounts: [
+      { id: MAIN, name: 'Barclays', kind: 'current', fundedBy: null },
+      { id: FUND, name: 'Vanguard', kind: 'investments', fundedBy: null },
+    ],
+    entries: [
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null },
+      { kind: 'expense', key: 'c_investing', label: 'Investing', amount: 400, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null },
+      { kind: 'deposit', key: 'c_index', label: 'Index fund', amount: 300, accountId: FUND, isCustom: true, countsToward: null, countsTowardDirection: null },
+      { kind: 'deposit', key: 'c_bonds', label: 'Bonds', amount: 100, accountId: FUND, isCustom: true, countsToward: null, countsTowardDirection: null },
+    ],
+    balances: [
+      { key: 'savings', label: 'Savings', base: 5000, baseManual: false, annualRate: 0 },
+      { key: FUND_TOTAL, label: 'Vanguard', base: 6000, baseManual: false, annualRate: 0 },
+    ],
+  });
+
+  it('gives an investments account a total of its own, named after it', () => {
+    const state = investing();
+    state.balances = state.balances.filter((b) => b.key !== FUND_TOTAL);
+    expect(syncDepositBalances(state)).toBe(true);
+    expect(state.balances.find((b) => b.key === FUND_TOTAL)).toEqual({ key: FUND_TOTAL, label: 'Vanguard', base: 0, baseManual: false, annualRate: 0 });
+  });
+
+  it('builds the total up on what it carried in, and leaves Savings alone', () => {
+    const totals = calculateMonth(investing());
+    expect(totals.balancesFinalPence[FUND_TOTAL]).toBe(640000); // £6,000 + £400
+    expect(totals.balancesFinalPence['savings']).toBe(500000); // no Savings expense this month
+  });
+
+  it('takes nothing off the month beyond the expense that paid it out', () => {
+    const totals = calculateMonth(investing());
+    expect(totals.incomePence).toBe(300000);
+    expect(totals.outgoingPence).toBe(40000); // the Investing expense only, not the lines splitting it
+    expect(totals.remainingPence).toBe(260000);
+  });
+
+  it('carries the total into the next month, with no line re-entered', () => {
+    const november = investing();
+    const december = investing();
+    december.month = '2026-12';
+    december.entries = december.entries.filter((e) => e.kind !== 'deposit');
+    december.balances.find((b) => b.key === FUND_TOTAL)!.base = 0;
+
+    rebaseFromPreviousMonths([november, december]);
+    expect(calculateMonth(december).balancesFinalPence[FUND_TOTAL]).toBe(640000);
+  });
+
+  it("moves a later month's total when an earlier month is edited", () => {
+    const december = investing();
+    december.month = '2026-12';
+    const before = investing();
+    const after = investing();
+    after.entries.find((e) => e.key === 'c_index')!.amount = 500; // £200 more invested
+
+    shiftLaterMonths([december], before, after);
+    expect(december.balances.find((b) => b.key === FUND_TOTAL)!.base).toBe(6200);
+  });
+
+  it('sends the investments account and its total to the server', () => {
+    const payload = buildMonthPayload(investing());
+    expect(payload.accounts.find((a) => a.id === FUND)?.kind).toBe('investments');
+    expect(payload.balances.find((b) => b.key === FUND_TOTAL)).toEqual({ key: FUND_TOTAL, label: 'Vanguard', basePence: 600000, baseIsManual: false, annualRateBp: 0 });
+    expect(payload.entries.filter((e) => e.kind === 'deposit').map((e) => e.amountPence)).toEqual([30000, 10000]);
+  });
+
+  it('does not carry a money-in amount into next month, only the total it fed', () => {
+    for (const entry of investing().entries.filter((e) => e.kind === 'deposit')) {
+      expect(carriesToNextMonth(entry)).toBe(false);
+    }
   });
 });
 

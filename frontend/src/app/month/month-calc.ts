@@ -2,9 +2,9 @@ import {
   Account,
   Balance,
   BuiltInBalanceKey,
+  DEPOSIT_ACCOUNT_KINDS,
   Entry,
   MonthState,
-  cloneMonth,
   depositBalanceKey,
   isDepositBalance,
   shiftMonth,
@@ -71,15 +71,20 @@ export function linkedBalance(entry: Linkable): Balance['key'] | null {
 }
 
 /**
- * Give every savings account that holds money-in lines a total of its own, and take away the ones
- * no account needs any more. Answers whether anything changed.
+ * Give every account that should have a total of its own one, and take away the ones no account
+ * needs any more. Answers whether anything changed.
  *
- * The total is an ordinary pot: it starts where last month's finished, the user may type a
- * starting figure instead, and this month's money-in lines add to it — so what is put aside in
- * that account builds up month after month rather than reading as this month's split alone. It is
- * kept while the account has money-in lines or a figure to carry, and dropped once it has neither,
- * which loses nothing: a pot with no lines and nothing in it holds nothing. Its label follows the
- * account's name, since that is what the page calls the total.
+ * An account whose kind is there to hold money put aside — savings or investments — always has
+ * one, from the moment it is added and before anything has been paid in: holding a balance is what
+ * the account is for, so the page shows it at zero and "Edit start" can seed it with whatever the
+ * account already holds. Any other kind gets one only while it has money-in lines or a figure to
+ * carry, so a total never vanishes because a kind was changed under it, and a pot with no lines, no
+ * money and no reason to exist is dropped.
+ *
+ * The total is an ordinary pot: it starts where last month's finished, the user may type a starting
+ * figure instead, and this month's money-in lines add to it — so what is put aside in that account
+ * builds up month after month rather than reading as this month's split alone. Its label follows
+ * the account's name, since that is what the page calls the total.
  */
 export function syncDepositBalances(state: MonthState): boolean {
   const wanted = new Set<string>();
@@ -89,7 +94,7 @@ export function syncDepositBalances(state: MonthState): boolean {
     const existing = state.balances.find((b) => b.key === key);
     const carries = existing !== undefined && (toSignedPence(existing.base) !== 0 || existing.baseManual);
     const hasLines = state.entries.some((e) => e.kind === 'deposit' && e.accountId === account.id);
-    if (!hasLines && !carries) continue;
+    if (!DEPOSIT_ACCOUNT_KINDS.has(account.kind) && !hasLines && !carries) continue;
     wanted.add(key);
     if (existing === undefined) {
       state.balances.push({ key, label: account.name, base: 0, baseManual: false, annualRate: 0 });
@@ -202,18 +207,13 @@ export function monthlyInterestPence(balance: Pick<Balance, 'key' | 'base' | 'an
   return Math.round((Math.max(0, toSignedPence(balance.base)) * rate) / 1200);
 }
 
-/** `deltaPence` is signed, so the total's own direction is already in it. */
-function balanceFinalPence(balance: Pick<Balance, 'key' | 'base'>, deltaPence: number): number {
-  return toSignedPence(balance.base) + deltaPence;
-}
-
 export function calculateMonth(state: MonthState): MonthTotals {
   let income = 0;
   let outgoing = 0;
   // i: income paid in, o: expenses paid out, e: income already spoken for by a total
   const perAccount: Record<string, { i: number; o: number; e: number }> = {};
   const bucket = (id: string) => (perAccount[id] ??= { i: 0, o: 0, e: 0 });
-  // The four built-ins always show a movement, even of zero; a savings account's own total is
+  // The four built-ins always show a movement, even of zero; an account's own total is
   // only here when the month has one.
   const balancesDeltaPence: Record<string, number> = { savings: 0, tax_saved: 0, credit_card: 0, mortgage: 0 };
   for (const balance of state.balances) balancesDeltaPence[balance.key] ??= 0;
@@ -279,14 +279,15 @@ export function calculateMonth(state: MonthState): MonthTotals {
   }
 
   // Interest is added to what is owed, so a payment only comes off the debt by what is left of it
-  // once the month's interest is covered: that remainder is the capital repaid.
+  // once the month's interest is covered: that remainder is the capital repaid. `balancesDeltaPence`
+  // is signed, so each total's own direction is already in it.
   const balancesInterestPence: Record<string, number> = {};
   const balancesFinalPence: Record<string, number> = {};
   for (const balance of state.balances) {
     const interest = paid.has(balance.key) ? monthlyInterestPence(balance) : 0;
     balancesInterestPence[balance.key] = interest;
     balancesDeltaPence[balance.key] = (balancesDeltaPence[balance.key] ?? 0) + interest;
-    balancesFinalPence[balance.key] = balanceFinalPence(balance, balancesDeltaPence[balance.key]);
+    balancesFinalPence[balance.key] = toSignedPence(balance.base) + balancesDeltaPence[balance.key];
   }
 
   return {
@@ -346,8 +347,8 @@ export function shiftLaterMonths(later: MonthState[], before: MonthState, after:
 }
 
 /**
- * Give `month` any savings-account total that `previous` has and it lacks, starting at what
- * `previous` finishes at. Answers which keys were added, since those need no shifting afterwards.
+ * Give `month` any per-account total that `previous` has and it lacks, starting at what `previous`
+ * finishes at. Answers which keys were added, since those need no shifting afterwards.
  */
 function seedDepositTotals(month: MonthState, previous: MonthState): Set<string> {
   const added = new Set<string>();

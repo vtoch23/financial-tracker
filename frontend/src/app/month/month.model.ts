@@ -1,9 +1,9 @@
-export type AccountKind = 'current' | 'savings' | 'credit_card' | 'cash';
+export type AccountKind = 'current' | 'savings' | 'credit_card' | 'cash' | 'investments';
 /**
- * A line on the page. A *deposit* is a money-in line on a savings account: it says how money the
- * month's Savings expense has already moved was then split between named pots, so it takes
- * nothing off the month. What it does feed is the account's own carried total, which builds up
- * month after month (see `depositBalanceKey`).
+ * A line on the page. A *deposit* is a money-in line on an account that holds money put aside — a
+ * savings or an investments account (see `DEPOSIT_ACCOUNT_KINDS`). It says where money an expense
+ * has already moved then went, so it takes nothing off the month. What it does feed is the
+ * account's own carried total, which builds up month after month (see `depositBalanceKey`).
  */
 export type EntryKind = 'income' | 'expense' | 'deposit';
 
@@ -22,9 +22,11 @@ export interface Account {
 export type BalanceDirection = 'add' | 'subtract';
 
 /**
- * A savings account's own carried total, fed by the money-in lines paid into it. The account id is
- * in the key, so the total survives a rename, and there are no dashes because the wire format is
- * `^[a-z0-9_]{1,64}$`. Mirror of DEPOSIT_BALANCE_PREFIX in backend/app/services/summary.py.
+ * The carried total of one account that holds money put aside, fed by the money-in lines paid into
+ * it. The account id is in the key, so the total survives a rename, and there are no dashes
+ * because the wire format is `^[a-z0-9_]{1,64}$`. It is keyed by account rather than by kind, so
+ * every savings and investments account carries its own. Mirror of DEPOSIT_BALANCE_PREFIX in
+ * backend/app/services/summary.py.
  */
 export type DepositBalanceKey = `deposits_${string}`;
 
@@ -57,7 +59,9 @@ export interface Entry {
 }
 
 /** The four totals every month has. A savings account's own total is keyed per account instead. */
-export type BuiltInBalanceKey = 'savings' | 'tax_saved' | 'credit_card' | 'mortgage';
+export const BUILT_IN_BALANCE_KEYS = ['savings', 'tax_saved', 'credit_card', 'mortgage'] as const;
+
+export type BuiltInBalanceKey = (typeof BUILT_IN_BALANCE_KEYS)[number];
 
 /**
  * A pot that carries forward: savings, tax saved, the credit card, the mortgage, or one savings
@@ -90,7 +94,20 @@ export const ACCOUNT_KINDS: { value: AccountKind; label: string }[] = [
   { value: 'savings', label: 'Savings' },
   { value: 'credit_card', label: 'Credit card' },
   { value: 'cash', label: 'Cash' },
+  { value: 'investments', label: 'Investments' },
 ];
+
+/**
+ * The account kinds money-in lines belong on: the ones money is put into and left, rather than
+ * spent from. Each such account carries a total of its own (see `depositBalanceKey`), built up by
+ * the lines paid into it, so what it holds reads as a running figure rather than this month's
+ * split alone. Everything downstream of this — the totals, the payload, carry-forward — works off
+ * the lines and the account id, never the kind, so this set is the only thing that decides.
+ */
+export const DEPOSIT_ACCOUNT_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>([
+  'savings',
+  'investments',
+]);
 
 export function newId(): string {
   return crypto.randomUUID();
@@ -146,19 +163,22 @@ export function cloneMonth(state: MonthState): MonthState {
   return structuredClone(state);
 }
 
-export function shiftMonth(key: string, by: number): string {
+/** The first of a "YYYY-MM" month, `by` months on. Rolls over the year, as Date does. */
+function firstOfMonth(key: string, by = 0): Date {
   const [year, month] = key.split('-').map(Number);
-  const d = new Date(year, month - 1 + by, 1);
+  return new Date(year, month - 1 + by, 1);
+}
+
+export function shiftMonth(key: string, by: number): string {
+  const d = firstOfMonth(key, by);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
 export function monthLabel(key: string): string {
-  const [year, month] = key.split('-').map(Number);
-  return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' }).format(new Date(year, month - 1, 1));
+  return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' }).format(firstOfMonth(key));
 }
 
 /** "Nov 26": the overview puts six of these side by side, where the long label will not fit. */
 export function monthShortLabel(key: string): string {
-  const [year, month] = key.split('-').map(Number);
-  return new Intl.DateTimeFormat('en-GB', { month: 'short', year: '2-digit' }).format(new Date(year, month - 1, 1));
+  return new Intl.DateTimeFormat('en-GB', { month: 'short', year: '2-digit' }).format(firstOfMonth(key));
 }

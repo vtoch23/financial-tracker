@@ -2,7 +2,7 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { Account, AccountKind, Balance, BalanceDirection, BuiltInBalanceKey, DepositBalanceKey, Entry, EntryKind, MonthState, createEmptyMonth, isDepositBalance, newId } from '../../month/month.model';
+import { Account, AccountKind, BUILT_IN_BALANCE_KEYS, Balance, BalanceDirection, BuiltInBalanceKey, Entry, EntryKind, MonthState, createEmptyMonth, isDepositBalance, newId } from '../../month/month.model';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
 
@@ -167,29 +167,33 @@ function toMonthState(server: ServerMonth): MonthState {
 
   const template = createEmptyMonth(server.month);
   const balances: Balance[] = [
+    // The four built-ins always exist: the template supplies any the server has never stored.
     ...template.balances.map((b) => {
       const found = server.balances.find((s) => s.key === b.key);
-      return found
-        ? { key: b.key, label: found.label, base: found.basePence / 100, baseManual: found.baseIsManual ?? false, annualRate: (found.annualRateBp ?? 0) / 100 }
-        : { ...b };
+      return found ? toBalance(found) : { ...b };
     }),
-    // A savings account's own total: one per account, so there is none of it in the template.
+    // An account's own total: one per account, so there is none of it in the template.
     // It is taken as it comes, and `syncDepositBalances` drops any whose account has gone.
-    ...server.balances.filter((b) => isDepositBalance(b.key)).map((b) => ({
-      key: b.key as DepositBalanceKey,
-      label: b.label,
-      base: b.basePence / 100,
-      baseManual: b.baseIsManual ?? false,
-      annualRate: (b.annualRateBp ?? 0) / 100,
-    })),
+    ...server.balances.filter((b) => isDepositBalance(b.key)).map(toBalance),
   ];
 
   return { month: server.month, revision: server.revision, accounts: accounts.length ? accounts : template.accounts, entries, balances };
 }
 
-/** Only a built-in total may be named by a line: a savings account's own total is fed by its own money-in lines. */
+/** Pence and basis points on the wire, pounds and percent in the UI. */
+function toBalance(wire: ServerMonth['balances'][number]): Balance {
+  return {
+    key: wire.key as Balance['key'],
+    label: wire.label,
+    base: wire.basePence / 100,
+    baseManual: wire.baseIsManual ?? false,
+    annualRate: (wire.annualRateBp ?? 0) / 100,
+  };
+}
+
+/** Only a built-in total may be named by a line: an account's own total is fed by its own money-in lines. */
 function asBalanceKey(value: unknown): BuiltInBalanceKey | null {
-  return value === 'savings' || value === 'tax_saved' || value === 'credit_card' || value === 'mortgage' ? value : null;
+  return BUILT_IN_BALANCE_KEYS.find((key) => key === value) ?? null;
 }
 
 function asDirection(value: unknown): BalanceDirection | null {
