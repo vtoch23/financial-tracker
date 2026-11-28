@@ -20,6 +20,7 @@ import {
   moveExpense,
   rebaseFromPreviousMonths,
   shiftLaterMonths,
+  syncCustomPotBalances,
   syncDepositBalances,
   syncTransferEntries,
   toPence,
@@ -39,7 +40,9 @@ import {
   cloneMonth,
   createEmptyMonth,
   customKey,
+  customPotKey,
   depositBalanceKey,
+  isCustomPotBalance,
   isDepositBalance,
   monthLabel,
   monthShortLabel,
@@ -217,7 +220,7 @@ function todayKey(): string {
                   <div class="mb-2">
                     <div class="mb-1 flex items-center justify-between">
                       <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Money out</p>
-                      <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addEntry(account.id, 'expense')" [attr.title]="'Adds an expense line to ' + account.name + ' that you can name yourself. It can also be pointed at one of the totals on the right.'">+ Expense</button>
+                      <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addEntry(account.id, 'expense')" [attr.title]="'Adds an expense line to ' + account.name + ' that you can name yourself. It can also be given its own pot in Monthly total pots with Create a pot.'">+ Expense</button>
                     </div>
                     <div class="space-y-1.5 rounded-xl" [class]="dropList === account.id ? 'outline-dashed outline-2 outline-offset-2 outline-indigo-300' : ''" (dragover)="overAccount($event, account.id)" (drop)="dropOnAccount($event, account.id)">
                       @for (entry of entriesFor(account.id, 'expense'); track entry.key) {
@@ -225,15 +228,14 @@ function todayKey(): string {
                           <button type="button" draggable="true" class="h-7 w-4 shrink-0 cursor-grab text-sm leading-none text-slate-300 hover:text-slate-600 focus:text-slate-600 focus:outline-none" (dragstart)="startDrag($event, entry, box)" (dragend)="endDrag()" (keydown)="onHandleKey($event, entry, account)" [attr.aria-label]="'Move ' + entry.label" [attr.title]="dragHint(entry)">⠿</button>
                           @if (entry.isCustom) {
                             <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Custom field name" />
-                            <select class="h-6 w-[92x] shrink-0 rounded-md border border-slate-200 bg-white px-1 text-[10px] font-semibold text-slate-500" [ngModel]="entry.countsToward" (ngModelChange)="setCountsToward(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="Make this expense count toward one of the totals on the right">
-                              <option [ngValue]="null">Add to total</option>
-                              @for (b of builtInBalances; track b.key) { <option [ngValue]="b.key">{{ shortLabel(b) }}</option> }
-                            </select>
                           } @else {
                             <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider" [class]="expenseLabelClass(entry)">{{ entry.label }}</span>
                           }
                           <span class="text-sm font-bold text-slate-400">£</span>
                           <input class="w-20 border-0 bg-transparent text-right text-base font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
+                          @if (entry.isCustom) {
+                            <button type="button" class="h-6 shrink-0 rounded-md px-1.5 text-[10px] font-bold" [class]="isAccumulating(entry) ? 'bg-indigo-600 text-white' : 'text-indigo-700 hover:bg-indigo-50'" [disabled]="isAccumulating(entry)" (click)="accumulate(entry)" [attr.aria-label]="(isAccumulating(entry) ? entry.label + ' already has a pot' : 'Create a pot for ' + entry.label) + ' in Monthly total pots'" [attr.title]="isAccumulating(entry) ? entry.label + ' already has its own pot in Monthly total pots, carrying forward each month. Remove it there to stop.' : 'Gives ' + entry.label + ' its own pot in Monthly total pots, which this expense adds to every month, carrying forward like Savings does.'">{{ isAccumulating(entry) ? 'In a pot' : 'Create a pot' }}</button>
+                          }
                           <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label" [attr.title]="'Removes the ' + entry.label + ' line from this month'">×</button>
                         </div>
                       } @empty {
@@ -254,17 +256,22 @@ function todayKey(): string {
         </div>
 
         <aside class="lg:sticky lg:top-4">
-          <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="Month totals">
-            <div class="border-b border-slate-200 px-4 py-3"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Month totals</p></div>
+          <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="Monthly total pots">
+            <div class="border-b border-slate-200 px-4 py-3"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Monthly total pots</p></div>
             <dl class="divide-y divide-slate-100 px-4">
               <div class="flex items-center justify-between py-3" title="Every income box, across every account."><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-lg font-black text-slate-950">{{ money(totals.incomePence) }}</dd></div>
               <div class="flex items-center justify-between py-3" title="Every expense line, across every account, plus any income earmarked for a total — that counts once in and once back out. Money moved between your own accounts with Deposit is never in this figure; see In, Out and Remaining on the accounts above."><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-lg font-black text-slate-950">{{ money(totals.outgoingPence) }}</dd></div>
 
               @for (b of state.balances; track b.key) {
-                <div class="py-3">
-                  <div class="flex items-center justify-between">
+                <div class="py-3" [class]="isCustomPot(b) ? 'border-l-2 border-indigo-200 pl-2 -ml-2' : ''">
+                  <div class="flex items-center justify-between gap-1">
                     <dt class="text-xs font-semibold text-slate-500" [attr.title]="totalHint(b)">{{ totalLabel(b) }}</dt>
-                    <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b, 'base')" title="Type the amount this total starts the month at. It stays as you typed it.">Edit start</button>
+                    <div class="flex items-center gap-1">
+                      <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b, 'base')" title="Type the amount this total starts the month at. It stays as you typed it.">Edit start</button>
+                      @if (isCustomPot(b)) {
+                        <button type="button" class="h-5 w-5 shrink-0 rounded-md text-sm leading-none text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeTotal(b)" [attr.aria-label]="'Remove ' + b.label + ' total'" [attr.title]="'Deletes ' + b.label + ' from Monthly total pots for good, and stops the expense feeding it from accumulating. The expense itself stays.'">×</button>
+                      }
+                    </div>
                   </div>
                   <dd class="mt-1 text-right text-lg font-black" [class]="totalColour(b)">
                     @if (!isEditing(b, 'base')) {
@@ -284,8 +291,8 @@ function todayKey(): string {
                     }
                   </p>
 
-                  <!-- What this month's money-in lines added to an account's own total -->
-                  @if (isDepositTotal(b) && addedOf(b) !== 0) {
+                  <!-- What this month's money-in lines, or an accumulating expense, added to the total -->
+                  @if ((isDepositTotal(b) || isCustomPot(b)) && addedOf(b) !== 0) {
                     <p class="mt-0.5 text-right text-[10px] font-semibold text-emerald-700" data-testid="deposit-added">{{ money(addedOf(b)) }} in this month</p>
                   }
 
@@ -398,6 +405,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     // An account's "Deposit" line (a transfer in, not a real expense) is kept in step the same way.
     syncDepositBalances(this.state);
     syncTransferEntries(this.state);
+    syncCustomPotBalances(this.state);
     this.totals = calculateMonth(this.state);
   }
 
@@ -580,23 +588,29 @@ export class MonthWorkspaceComponent implements DoCheck {
   private static readonly TOTALS: Record<BuiltInBalanceKey, { long: string; short: string; colour: string }> = {
     savings: { long: 'Savings total', short: 'Savings', colour: 'text-emerald-700' },
     tax_saved: { long: 'Tax saved total', short: 'Tax saved', colour: 'text-amber-700' },
+    holidays: { long: 'Holidays total', short: 'Holidays', colour: 'text-violet-700' },
     credit_card: { long: 'Credit card remaining', short: 'Credit card', colour: 'text-rose-600' },
     mortgage: { long: 'Mortgage remaining', short: 'Mortgage', colour: 'text-sky-700' },
   };
 
-  /** A total one account's money-in lines build up, rather than one of the four built-ins. */
+  /** A total one account's money-in lines build up, rather than one of the built-ins. */
   protected isDepositTotal(b: Balance): boolean {
     return isDepositBalance(b.key);
   }
 
+  /** A total one expense built for itself with "Create a pot". */
+  protected isCustomPot(b: Balance): boolean {
+    return isCustomPotBalance(b.key);
+  }
+
   /**
-   * How a total is presented. The four built-ins are fixed; an account's own total is named
-   * after the account, so its names follow the name the user gave it.
+   * How a total is presented. The built-ins are fixed; an account's own total, or a pot an
+   * expense made for itself, is named after whatever the user called that account or expense.
    */
   private names(b: Balance): { long: string; short: string; colour: string } {
-    return this.isDepositTotal(b)
-      ? { long: `${b.label} total`, short: b.label, colour: 'text-emerald-700' }
-      : MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey];
+    if (this.isDepositTotal(b)) return { long: `${b.label} total`, short: b.label, colour: 'text-emerald-700' };
+    if (this.isCustomPot(b)) return { long: `${b.label} total`, short: b.label, colour: 'text-indigo-700' };
+    return MonthWorkspaceComponent.TOTALS[b.key as BuiltInBalanceKey];
   }
 
   protected totalLabel(b: Balance): string {
@@ -618,6 +632,9 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   protected totalHint(b: Balance): string {
+    if (this.isCustomPot(b)) {
+      return `Everything ${b.label} has added, this month's on top of what it carried in. Started with "Create a pot" on an expense; remove it with the × above to stop and delete this total.`;
+    }
     if (!this.isDepositTotal(b)) return '';
     const account = this.depositAccount(b);
     const running = `Everything that has gone into ${b.label}, this month's on top of what it carried in.`;
@@ -639,12 +656,48 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /**
-   * The four totals a line may be pointed at. An account's own total is left out: it is fed
+   * The built-in totals a line may be pointed at. An account's own total is left out: it is fed
    * by the money-in lines paid into that account and nothing else, and an expense or income box
-   * pointed at it would be real money moving, not a split of what was already saved.
+   * pointed at it would be real money moving, not a split of what was already saved. A pot an
+   * expense made for itself is left out too: it belongs to that one expense, not to pick from a
+   * dropdown on another line.
    */
   protected get builtInBalances(): Balance[] {
-    return this.state.balances.filter((b) => !this.isDepositTotal(b));
+    return this.state.balances.filter((b) => !this.isDepositTotal(b) && !this.isCustomPot(b));
+  }
+
+  /** Whether this expense already has a pot of its own in Monthly total pots. */
+  protected isAccumulating(entry: Entry): boolean {
+    return entry.countsToward === customPotKey(entry.key);
+  }
+
+  /**
+   * Gives a custom expense its own pot in Monthly total pots, named after it and carrying forward
+   * each month like Savings does. Its key is tied to the expense for good, so if the expense's pot
+   * was deleted from Monthly total pots and the button clicked again, a fresh one starts at zero.
+   */
+  protected accumulate(entry: Entry): void {
+    if (this.isAccumulating(entry)) return;
+    const key = customPotKey(entry.key);
+    if (!this.state.balances.some((b) => b.key === key)) {
+      this.state.balances.push({ key, label: entry.label, base: 0, baseManual: false, annualRate: 0 });
+    }
+    entry.countsToward = key;
+    entry.countsTowardDirection = null;
+    this.markChanged();
+  }
+
+  /** Deletes a pot an expense made for itself, for good. The expense itself is left alone. */
+  protected removeTotal(b: Balance): void {
+    if (!this.isCustomPot(b)) return;
+    for (const entry of this.state.entries) {
+      if (entry.countsToward === b.key) {
+        entry.countsToward = null;
+        entry.countsTowardDirection = null;
+      }
+    }
+    this.state.balances = this.state.balances.filter((x) => x.key !== b.key);
+    this.markChanged();
   }
 
   /**
@@ -1021,11 +1074,6 @@ export class MonthWorkspaceComponent implements DoCheck {
     const previous = this.previousSnapshot;
     if (previous) b.base = (calculateMonth(previous).balancesFinalPence[b.key] ?? 0) / 100;
     b.baseManual = false;
-    this.markChanged();
-  }
-
-  protected setCountsToward(entry: Entry, target: BuiltInBalanceKey | null): void {
-    entry.countsToward = target;
     this.markChanged();
   }
 

@@ -1,6 +1,11 @@
 from dataclasses import dataclass, field
 
-from app.services.summary import calculate_month, deposit_balance_key, linked_balance
+from app.services.summary import (
+    calculate_month,
+    custom_pot_key,
+    deposit_balance_key,
+    linked_balance,
+)
 
 MAIN = "main"
 POT = "pot"
@@ -78,6 +83,30 @@ def test_tax_expense_feeds_tax_saved_total() -> None:
 def test_a_custom_field_named_tax_does_not_move_balances() -> None:
     totals = calculate_month([expense("c_abc123", 500)], [Balance("tax_saved", 1000)])
     assert totals.balances_final["tax_saved"] == 1000
+
+
+def test_a_custom_expense_can_count_toward_holidays() -> None:
+    # Holidays has no built-in expense of its own, unlike Savings or Tax: a custom field reaches
+    # it only through meta.countsToward, same as any other total a user links one to.
+    holiday_fund = expense("c_holiday_fund", 15000, {"countsToward": "holidays"})
+    totals = calculate_month([holiday_fund], [Balance("holidays", 100000)])
+    assert totals.balances_final["holidays"] == 115000
+    assert totals.outgoing_pence == 15000  # an ordinary expense, counted once
+
+
+def test_an_expense_merely_named_or_keyed_holidays_does_not_move_the_total() -> None:
+    totals = calculate_month([expense("holidays", 500)], [Balance("holidays", 1000)])
+    assert totals.balances_final["holidays"] == 1000
+
+
+def test_a_custom_expense_can_accumulate_into_a_pot_of_its_own() -> None:
+    # "Accumulate in Month totals" gives one custom expense a pot named after it, fed only by
+    # that expense's own countsToward, exactly like a built-in total is fed by its own line.
+    pot = custom_pot_key("c_holiday_fund")
+    holiday_fund = expense("c_holiday_fund", 15000, {"countsToward": pot})
+    totals = calculate_month([holiday_fund], [Balance(pot, 100000)])
+    assert totals.balances_final[pot] == 115000
+    assert totals.outgoing_pence == 15000  # an ordinary expense, counted once
 
 
 def test_overpaid_card_goes_negative() -> None:

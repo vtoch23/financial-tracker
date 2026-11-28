@@ -4,8 +4,10 @@ The frontend mirrors this logic in `frontend/src/app/month/month-calc.ts`; both 
 against the same fixture numbers. Per-account figures (and transfers between accounts) are only
 shown in the UI and never change these totals, so they live in the frontend only.
 
-Carried balances (savings, tax saved, credit card, mortgage) are driven by the lines that name
-them: the built-in expenses below, or any line whose `meta.countsToward` names a balance.
+Carried balances (savings, tax saved, holidays, credit card, mortgage) are driven by the lines
+that name them: the built-in expenses below, or any line whose `meta.countsToward` names a
+balance — which is the only way anything feeds Holidays, since it has no built-in expense of its
+own; a custom field pointed at it from the "Counts toward" dropdown does the same job.
 
     expense 'savings'     -> balance 'savings'      (final = base + amount)
     expense 'tax'         -> balance 'tax_saved'    (final = base + amount)
@@ -56,13 +58,18 @@ LINKED_EXPENSES = {
 }
 # Totals whose payments are partly interest: only what a payment leaves over comes off the debt.
 INTEREST_BEARING = frozenset({"mortgage"})
-BALANCE_KEYS = frozenset({"savings", "tax_saved", "credit_card", "mortgage"})
+BALANCE_KEYS = frozenset({"savings", "tax_saved", "holidays", "credit_card", "mortgage"})
 # A balance its lines pay off (a card, a mortgage) instead of growing.
 REDUCING_BALANCES = frozenset({"credit_card", "mortgage"})
 DIRECTIONS = {"add": 1, "subtract": -1}
 # A savings account's own carried total, fed by its money-in lines. The account id is in the key
 # so the total survives a rename, and `^[a-z0-9_]{1,64}$` (the wire format) allows no dashes.
 DEPOSIT_BALANCE_PREFIX = "deposits_"
+# A pot a user built for one particular custom expense, via "Accumulate in Month totals" on that
+# expense. The expense's own key is in the key, so the pot is tied to that expense for good and
+# survives a rename, same reasoning as DEPOSIT_BALANCE_PREFIX. Mirror of `customPotKey` in the
+# frontend's month.model.ts.
+CUSTOM_POT_PREFIX = "pot_"
 # Account kinds that take money in and keep it, rather than spend it — the ones a transfer feeds
 # a deposit total for. Mirror of DEPOSIT_ACCOUNT_KINDS in the frontend's month.model.ts.
 DEPOSIT_ACCOUNT_KINDS = frozenset({"savings", "investments"})
@@ -74,8 +81,18 @@ def deposit_balance_key(account_id: object) -> str:
 
 
 def is_deposit_balance(key: str) -> bool:
-    """A total one account's money-in lines feed, rather than one of the four built-ins."""
+    """A total one account's money-in lines feed, rather than one of the built-ins."""
     return key.startswith(DEPOSIT_BALANCE_PREFIX)
+
+
+def custom_pot_key(entry_key: str) -> str:
+    """The key of the pot belonging to one custom expense that accumulates in Month totals."""
+    return CUSTOM_POT_PREFIX + entry_key
+
+
+def is_custom_pot_balance(key: str) -> bool:
+    """A total one expense built for itself, rather than one of the built-ins."""
+    return key.startswith(CUSTOM_POT_PREFIX)
 
 
 class _Entry(Protocol):
@@ -134,7 +151,9 @@ def linked_balance(
         )
     built_in = LINKED_EXPENSES.get(entry.key) if entry.kind == "expense" else None
     chosen = built_in or entry.meta.get("countsToward")
-    return chosen if isinstance(chosen, str) and chosen in BALANCE_KEYS else None
+    if not isinstance(chosen, str):
+        return None
+    return chosen if chosen in BALANCE_KEYS or is_custom_pot_balance(chosen) else None
 
 
 def balance_direction(entry: _Entry, key: str) -> int:

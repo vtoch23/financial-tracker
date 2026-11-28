@@ -9,7 +9,14 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.services.summary import BALANCE_KEYS, DIRECTIONS, deposit_balance_key, is_deposit_balance
+from app.services.summary import (
+    BALANCE_KEYS,
+    DIRECTIONS,
+    custom_pot_key,
+    deposit_balance_key,
+    is_custom_pot_balance,
+    is_deposit_balance,
+)
 
 MAX_PENCE = 10**12
 KEY_PATTERN = r"^[a-z0-9_]{1,64}$"
@@ -48,8 +55,10 @@ class EntryIn(WireModel):
     @classmethod
     def _check_counts_toward(cls, meta: dict[str, str | int | bool | None]):
         target = meta.get("countsToward")
-        if target is not None and target not in BALANCE_KEYS:
-            raise ValueError(f"countsToward must be one of {sorted(BALANCE_KEYS)}")
+        if target is not None and not (
+            isinstance(target, str) and (target in BALANCE_KEYS or is_custom_pot_balance(target))
+        ):
+            raise ValueError(f"countsToward must be one of {sorted(BALANCE_KEYS)}, or a pot")
         direction = meta.get("countsTowardDirection")
         if direction is not None and direction not in DIRECTIONS:
             raise ValueError("countsTowardDirection must be add or subtract")
@@ -57,7 +66,7 @@ class EntryIn(WireModel):
 
 
 class BalanceIn(WireModel):
-    # One of the four built-in totals, or `deposits_<account id>`: one account's own total, which
+    # One of the built-in totals, or `deposits_<account id>`: one account's own total, which
     # its money-in lines build up and which carries forward like any other pot.
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
@@ -129,4 +138,12 @@ class MonthSavePayload(WireModel):
         for key in balance_keys:
             if is_deposit_balance(key) and key not in pot_of:
                 raise ValueError("balance names an unknown account")
+
+        # A pot made with "Accumulate in Month totals" belongs to one of this month's entries, the
+        # one whose key it names; a key naming no entry here would carry forward for ever with
+        # nothing left that could ever feed it again.
+        entry_pot_keys = {custom_pot_key(e.key) for e in self.entries}
+        for key in balance_keys:
+            if is_custom_pot_balance(key) and key not in entry_pot_keys:
+                raise ValueError("balance names an unknown entry")
         return self

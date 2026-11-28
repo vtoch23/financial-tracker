@@ -2,7 +2,7 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { Account, AccountKind, BUILT_IN_BALANCE_KEYS, Balance, BalanceDirection, BuiltInBalanceKey, Entry, EntryKind, MonthState, createEmptyMonth, isDepositBalance, newId } from '../../month/month.model';
+import { Account, AccountKind, BUILT_IN_BALANCE_KEYS, Balance, BalanceDirection, BuiltInBalanceKey, CustomPotKey, Entry, EntryKind, MonthState, createEmptyMonth, isCustomPotBalance, isDepositBalance, newId } from '../../month/month.model';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
 
@@ -151,7 +151,7 @@ function toMonthState(server: ServerMonth): MonthState {
         // account it was paid into. Months saved before that was settled still carry a name in
         // their meta; dropping it here keeps it out of the payload, so it clears on the next
         // save. The totals ignore it either way (see linkedBalance).
-        countsToward: e.kind === 'deposit' ? null : asBalanceKey(e.meta?.['countsToward']),
+        countsToward: e.kind === 'deposit' ? null : asCountsToward(e.meta?.['countsToward']),
         countsTowardDirection: e.kind === 'deposit' ? null : asDirection(e.meta?.['countsTowardDirection']),
       }))
     : server.fields.map((f) => ({
@@ -167,7 +167,7 @@ function toMonthState(server: ServerMonth): MonthState {
 
   const template = createEmptyMonth(server.month);
   const balances: Balance[] = [
-    // The four built-ins always exist: the template supplies any the server has never stored.
+    // The built-ins always exist: the template supplies any the server has never stored.
     ...template.balances.map((b) => {
       const found = server.balances.find((s) => s.key === b.key);
       return found ? toBalance(found) : { ...b };
@@ -175,6 +175,9 @@ function toMonthState(server: ServerMonth): MonthState {
     // An account's own total: one per account, so there is none of it in the template.
     // It is taken as it comes, and `syncDepositBalances` drops any whose account has gone.
     ...server.balances.filter((b) => isDepositBalance(b.key)).map(toBalance),
+    // A pot a user made with "Accumulate in Month totals": one per expense, same reasoning.
+    // `syncCustomPotBalances` drops any whose expense has gone.
+    ...server.balances.filter((b) => isCustomPotBalance(b.key)).map(toBalance),
   ];
 
   return { month: server.month, revision: server.revision, accounts: accounts.length ? accounts : template.accounts, entries, balances };
@@ -191,8 +194,13 @@ function toBalance(wire: ServerMonth['balances'][number]): Balance {
   };
 }
 
-/** Only a built-in total may be named by a line: an account's own total is fed by its own money-in lines. */
-function asBalanceKey(value: unknown): BuiltInBalanceKey | null {
+/**
+ * What a line's `countsToward` may name: a built-in total, or a pot it made for itself with
+ * "Accumulate in Month totals". An account's own total is never one of these — it is fed by its
+ * own money-in lines, not chosen by a line elsewhere.
+ */
+function asCountsToward(value: unknown): BuiltInBalanceKey | CustomPotKey | null {
+  if (typeof value === 'string' && isCustomPotBalance(value)) return value;
   return BUILT_IN_BALANCE_KEYS.find((key) => key === value) ?? null;
 }
 

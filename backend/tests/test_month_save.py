@@ -17,7 +17,7 @@ from app.services.month_save import (
     apply_month_save,
     submit_month_save,
 )
-from app.services.summary import deposit_balance_key
+from app.services.summary import custom_pot_key, deposit_balance_key
 from tests.conftest import CARD, MAIN, month_payload
 
 
@@ -669,6 +669,45 @@ def test_custom_expense_counting_toward_the_card_reduces_it_and_is_saved(db) -> 
     assert (card.base_pence, card.delta_pence, card.final_pence) == (52700, -5000, 47700)
     custom = db.scalar(select(MonthEntry).where(MonthEntry.key == "c_massage"))
     assert custom.meta == {"countsToward": "credit_card"}
+
+
+def test_counts_toward_accepts_a_pot_made_for_the_entry_itself() -> None:
+    payload = month_payload()
+    pot = custom_pot_key("c_massage")  # entries[3]: "Massage", the one custom expense here
+    payload["entries"][3]["meta"] = {"countsToward": pot}
+    payload["balances"].append({"key": pot, "label": "Massage", "basePence": 0})
+    MonthSavePayload.model_validate(payload)  # does not raise
+
+
+def test_a_pot_naming_no_entry_here_is_rejected() -> None:
+    payload = month_payload()
+    payload["balances"].append(
+        {"key": custom_pot_key("c_unknown"), "label": "Ghost pot", "basePence": 0}
+    )
+    with pytest.raises(ValidationError):
+        MonthSavePayload.model_validate(payload)
+
+
+def test_accumulating_expense_builds_its_own_pot_and_it_carries_forward(db) -> None:
+    user_id = make_user(db)
+    payload = month_payload()
+    pot = custom_pot_key("c_massage")
+    payload["entries"][3]["meta"] = {"countsToward": pot}  # the 5,000 Massage line
+    payload["balances"].append({"key": pot, "label": "Massage", "basePence": 10000})
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
+    massage_pot = db.get(MonthBalance, (nov.id, pot))
+    assert (massage_pot.base_pence, massage_pot.delta_pence, massage_pot.final_pence) == (
+        10000,
+        5000,
+        15000,
+    )
+    dec = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    draft_pot = db.get(MonthBalance, (dec.id, pot))
+    assert draft_pot.base_pence == 15000  # carries forward like any other pot
 
 
 def _save_card(db, user_id, month, revision, *, base, manual=False, card=0):

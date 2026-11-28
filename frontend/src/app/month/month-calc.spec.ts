@@ -1,6 +1,6 @@
-import { accountTotals, applyLayout, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, fundingSources, fundingWouldLoop, monthlyInterestPence, linkedBalance, moveAccount, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths, syncDepositBalances, syncTransferEntries } from './month-calc';
+import { accountTotals, applyLayout, balanceDirection, calculateMonth, carriesToNextMonth, clearAmounts, fillFromMonth, fundingSources, fundingWouldLoop, monthlyInterestPence, linkedBalance, moveAccount, moveExpense, rebaseFromPreviousMonths, shiftLaterMonths, syncCustomPotBalances, syncDepositBalances, syncTransferEntries } from './month-calc';
 import { buildMonthPayload } from './month-payload';
-import { Entry, MonthState, createEmptyMonth, depositBalanceKey, transferEntryKey } from './month.model';
+import { Entry, MonthState, createEmptyMonth, customPotKey, depositBalanceKey, transferEntryKey } from './month.model';
 
 // Same anonymised numbers as backend/tests/test_summary.py: keep both in step.
 const MAIN = 'main';
@@ -38,7 +38,7 @@ describe('calculateMonth', () => {
     expect(totals.remainingPence).toBe(117000);
     expect(totals.balancesFinalPence).toEqual({ savings: 70000, tax_saved: 18000, credit_card: 60000, mortgage: 200000 });
     // Movements are signed: paying the card down is -30,000, and nothing touched the mortgage.
-    expect(totals.balancesDeltaPence).toEqual({ savings: 20000, tax_saved: 8000, credit_card: -30000, mortgage: 0 });
+    expect(totals.balancesDeltaPence).toEqual({ savings: 20000, tax_saved: 8000, holidays: 0, credit_card: -30000, mortgage: 0 });
   });
 
   it('splits money in and out per account', () => {
@@ -993,7 +993,78 @@ describe('the mortgage total', () => {
   });
 
   it('a brand new month starts with the total in place', () => {
-    expect(createEmptyMonth('2026-11').balances.map((b) => b.key)).toEqual(['savings', 'tax_saved', 'credit_card', 'mortgage']);
+    expect(createEmptyMonth('2026-11').balances.map((b) => b.key)).toEqual(['savings', 'tax_saved', 'holidays', 'credit_card', 'mortgage']);
+  });
+});
+
+describe('the holidays total', () => {
+  // Unlike Savings or Tax, Holidays has no built-in expense of its own: it exists purely so a
+  // custom field can be pointed at it from "Counts toward", same as any total a user adds a line
+  // for themselves. A fresh month seeds the total but no box that feeds it.
+  it("is one of the totals a new month starts with, but has no expense box of its own", () => {
+    const fresh = createEmptyMonth('2026-11');
+    expect(fresh.balances.find((b) => b.key === 'holidays')).toEqual({ key: 'holidays', label: 'Holidays total', base: 0, baseManual: false, annualRate: 0 });
+    expect(fresh.entries.some((e) => e.key === 'holidays')).toBe(false);
+  });
+
+  it('grows by a custom expense counting toward it, exactly like any other total', () => {
+    const holidaysMonth: MonthState = {
+      ...month,
+      entries: [{ kind: 'expense', key: 'c_holiday_fund', label: 'Holiday fund', amount: 150, accountId: MAIN, isCustom: true, countsToward: 'holidays', countsTowardDirection: null }],
+      balances: [{ key: 'holidays', label: 'Holidays total', base: 1000, baseManual: false, annualRate: 0 }],
+    };
+    const totals = calculateMonth(holidaysMonth);
+    expect(totals.balancesDeltaPence['holidays']).toBe(15000);
+    expect(totals.balancesFinalPence['holidays']).toBe(100000 + 15000);
+    expect(totals.outgoingPence).toBe(15000); // an ordinary expense, counted once
+  });
+
+  it('is not fed by an expense merely named or keyed "holidays" — only "Counts toward" does that', () => {
+    const notLinked: MonthState = {
+      ...month,
+      entries: [{ kind: 'expense', key: 'holidays', label: 'Holidays', amount: 150, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null }],
+      balances: [{ key: 'holidays', label: 'Holidays total', base: 1000, baseManual: false, annualRate: 0 }],
+    };
+    expect(calculateMonth(notLinked).balancesDeltaPence['holidays']).toBe(0);
+  });
+});
+
+describe('a custom pot made with "Accumulate in Month totals"', () => {
+  const potKey = customPotKey('c_holiday_fund');
+
+  it('grows exactly like any other total once an expense counts toward it', () => {
+    const withPot: MonthState = {
+      ...month,
+      entries: [{ kind: 'expense', key: 'c_holiday_fund', label: 'Holiday fund', amount: 150, accountId: MAIN, isCustom: true, countsToward: potKey, countsTowardDirection: null }],
+      balances: [{ key: potKey, label: 'Holiday fund', base: 1000, baseManual: false, annualRate: 0 }],
+    };
+    const totals = calculateMonth(withPot);
+    expect(totals.balancesDeltaPence[potKey]).toBe(15000);
+    expect(totals.balancesFinalPence[potKey]).toBe(100000 + 15000);
+    expect(totals.outgoingPence).toBe(15000); // an ordinary expense, counted once
+  });
+});
+
+describe('syncCustomPotBalances', () => {
+  const potKey = customPotKey('c_holiday_fund');
+
+  it('leaves a pot alone while the expense that made it still exists', () => {
+    const state: MonthState = {
+      ...structuredClone(month),
+      entries: [...structuredClone(month.entries), { kind: 'expense', key: 'c_holiday_fund', label: 'Holiday fund', amount: 0, accountId: MAIN, isCustom: true, countsToward: potKey, countsTowardDirection: null }],
+      balances: [...structuredClone(month.balances), { key: potKey, label: 'Holiday fund', base: 500, baseManual: false, annualRate: 0 }],
+    };
+    expect(syncCustomPotBalances(state)).toBe(false);
+    expect(state.balances.some((b) => b.key === potKey)).toBe(true);
+  });
+
+  it('drops a pot once the expense that made it is removed, even if it no longer counts toward it', () => {
+    const state: MonthState = {
+      ...structuredClone(month),
+      balances: [...structuredClone(month.balances), { key: potKey, label: 'Holiday fund', base: 500, baseManual: false, annualRate: 0 }],
+    };
+    expect(syncCustomPotBalances(state)).toBe(true);
+    expect(state.balances.some((b) => b.key === potKey)).toBe(false);
   });
 });
 
@@ -1014,7 +1085,7 @@ describe('clear all', () => {
     const totals = calculateMonth(cleared);
     // The month had added 200 to savings and paid 300 off the card: both come back off, and the
     // starting figures carried in from last month stay.
-    expect(totals.balancesDeltaPence).toEqual({ savings: 0, tax_saved: 0, credit_card: 0, mortgage: 0 });
+    expect(totals.balancesDeltaPence).toEqual({ savings: 0, tax_saved: 0, holidays: 0, credit_card: 0, mortgage: 0 });
     expect(totals.balancesFinalPence).toEqual({ savings: 50000, tax_saved: 10000, credit_card: 90000, mortgage: 200000 });
   });
 
@@ -1351,7 +1422,7 @@ describe('the built-in Mortgage box', () => {
     expect(box?.isCustom).toBe(false);
     expect(month.balances.find((b) => b.key === 'mortgage')?.annualRate).toBe(2.91);
     // The rest charge nothing: money put into savings is all savings.
-    expect(month.balances.filter((b) => b.key !== 'mortgage').map((b) => b.annualRate)).toEqual([0, 0, 0]);
+    expect(month.balances.filter((b) => b.key !== 'mortgage').map((b) => b.annualRate)).toEqual([0, 0, 0, 0]);
   });
 
   it('takes only the capital off a £205,733 mortgage when £900 goes in the box', () => {

@@ -55,6 +55,28 @@ export function transferEntryKey(accountId: string): string {
   return `transfer_${accountId.replace(/-/g, '')}`;
 }
 
+/**
+ * A total a user builds for one particular custom expense, via "Accumulate in Month totals" on
+ * that expense. Keyed by the expense's own key, so the pot survives a rename and is tied for good
+ * to the expense that started it — removing the expense line removes the pot with it, the way a
+ * `deposits_<account>` total goes with its account. No dashes, for the same wire-format reason.
+ * Mirror of CUSTOM_POT_PREFIX in backend/app/services/summary.py.
+ */
+export type CustomPotKey = `pot_${string}`;
+
+export function customPotKey(entryKey: string): CustomPotKey {
+  return `pot_${entryKey}`;
+}
+
+export function isCustomPotBalance(key: string): key is CustomPotKey {
+  return key.startsWith('pot_');
+}
+
+/** The expense key a pot belongs to — the inverse of `customPotKey`. */
+export function customPotOwner(key: CustomPotKey): string {
+  return key.slice('pot_'.length);
+}
+
 /** An income or expense line. Amounts are pounds in the UI and converted to pence at the edge. */
 export interface Entry {
   kind: EntryKind;
@@ -64,10 +86,11 @@ export interface Entry {
   accountId: string;
   isCustom: boolean;
   /**
-   * A custom line can feed one of the totals (e.g. a card payment). Built-in lines are fixed, and
-   * a money-in line names none: it always feeds the total of the account it was paid into.
+   * A custom line can feed one of the totals (e.g. a card payment), or a pot of its own made with
+   * "Accumulate in Month totals" (see `customPotKey`). Built-in lines are fixed, and a money-in
+   * line names none: it always feeds the total of the account it was paid into.
    */
-  countsToward: BuiltInBalanceKey | null;
+  countsToward: BuiltInBalanceKey | CustomPotKey | null;
   /**
    * Which way it moves that total. Null follows the total's own direction (a card or a mortgage is
    * paid off, the rest grow); an income box sets it, so a refund can pay the card down.
@@ -75,8 +98,8 @@ export interface Entry {
   countsTowardDirection: BalanceDirection | null;
 }
 
-/** The four totals every month has. A savings account's own total is keyed per account instead. */
-export const BUILT_IN_BALANCE_KEYS = ['savings', 'tax_saved', 'credit_card', 'mortgage'] as const;
+/** The totals every month has. A savings account's own total is keyed per account instead. */
+export const BUILT_IN_BALANCE_KEYS = ['savings', 'tax_saved', 'credit_card', 'mortgage', 'holidays'] as const;
 
 export type BuiltInBalanceKey = (typeof BUILT_IN_BALANCE_KEYS)[number];
 
@@ -86,7 +109,7 @@ export type BuiltInBalanceKey = (typeof BUILT_IN_BALANCE_KEYS)[number];
  * lines that feed it — the linked expenses (see LINKED_EXPENSES), or an account's money-in lines.
  */
 export interface Balance {
-  key: BuiltInBalanceKey | DepositBalanceKey;
+  key: BuiltInBalanceKey | DepositBalanceKey | CustomPotKey;
   label: string;
   base: number; // starting amount: carried in from the previous month, or typed by the user
   baseManual: boolean; // true when typed: the source of truth, never overwritten by carry-forward
@@ -169,6 +192,7 @@ export function createEmptyMonth(month: string): MonthState {
     balances: [
       { key: 'savings', label: 'Savings', base: 0, baseManual: false, annualRate: 0 },
       { key: 'tax_saved', label: 'Tax saved', base: 0, baseManual: false, annualRate: 0 },
+      { key: 'holidays', label: 'Holidays total', base: 0, baseManual: false, annualRate: 0 },
       { key: 'credit_card', label: 'Credit card remaining', base: 0, baseManual: false, annualRate: 0 },
       // The one total a payment does not come off in full: see MORTGAGE_DEFAULT_RATE.
       { key: 'mortgage', label: 'Mortgage remaining', base: 0, baseManual: false, annualRate: MORTGAGE_DEFAULT_RATE },

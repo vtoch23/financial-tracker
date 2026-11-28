@@ -5,7 +5,9 @@ import {
   DEPOSIT_ACCOUNT_KINDS,
   Entry,
   MonthState,
+  customPotOwner,
   depositBalanceKey,
+  isCustomPotBalance,
   isDepositBalance,
   shiftMonth,
   transferEntryKey,
@@ -169,6 +171,21 @@ export function syncTransferEntries(state: MonthState): boolean {
 }
 
 /**
+ * Take away a pot made with "Accumulate in Month totals" once the expense that started it is gone
+ * — its key names that expense for good, so nothing else can ever feed it again. Answers whether
+ * anything changed, mirroring `syncDepositBalances`. A pot a user still has the expense for is left
+ * untouched even if that expense currently counts toward something else instead: switching away
+ * and back should find the figure it had already built up still there.
+ */
+export function syncCustomPotBalances(state: MonthState): boolean {
+  const entryKeys = new Set(state.entries.map((e) => e.key));
+  const kept = state.balances.filter((b) => !isCustomPotBalance(b.key) || entryKeys.has(customPotOwner(b.key)));
+  if (kept.length === state.balances.length) return false;
+  state.balances = kept;
+  return true;
+}
+
+/**
  * Walking up the funding chain from `sourceId`, do we arrive back at `accountId`?
  *
  * Funding may be chained — the current account tops the card up, the card tops the savings pot up
@@ -271,9 +288,9 @@ export function calculateMonth(state: MonthState): MonthTotals {
   // t: moved in by this account's own "Deposit" line
   const perAccount: Record<string, { i: number; o: number; e: number; t: number }> = {};
   const bucket = (id: string) => (perAccount[id] ??= { i: 0, o: 0, e: 0, t: 0 });
-  // The four built-ins always show a movement, even of zero; an account's own total is
+  // The built-ins always show a movement, even of zero; an account's own total is
   // only here when the month has one.
-  const balancesDeltaPence: Record<string, number> = { savings: 0, tax_saved: 0, credit_card: 0, mortgage: 0 };
+  const balancesDeltaPence: Record<string, number> = { savings: 0, tax_saved: 0, holidays: 0, credit_card: 0, mortgage: 0 };
   for (const balance of state.balances) balancesDeltaPence[balance.key] ??= 0;
   // Every account has a row, so one with no lines of its own still shows what it was sent.
   for (const account of state.accounts) bucket(account.id);
