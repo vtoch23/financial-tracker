@@ -124,20 +124,7 @@ def apply_month_save(
     month.saved_at = datetime.now(UTC)
 
     for entry in command.entries:
-        db.add(
-            MonthEntry(
-                month_id=month.id,
-                kind=entry.kind,
-                key=entry.key,
-                label=entry.label,
-                is_custom=entry.is_custom,
-                amount_pence=entry.amount_pence,
-                account_id=entry.account_id,
-                position=entry.position,
-                meta=dict(entry.meta),
-                source_account_id=entry.source_account_id,
-            )
-        )
+        db.add(_month_entry(month.id, entry))
     for balance in command.balances:
         db.add(
             MonthBalance(
@@ -200,6 +187,30 @@ def finish_command(
     command.status = status
     command.error = error[:500] if error else None
     command.completed_at = datetime.now(UTC)
+
+
+def _month_entry(
+    month_id: uuid.UUID,
+    entry: EntryIn,
+    *,
+    amount_pence: int | None = None,
+    position: int | None = None,
+) -> MonthEntry:
+    """Build a `MonthEntry` row from a payload entry, letting the caller override the two fields
+    that differ between a straight copy and a carried-forward or seeded line.
+    """
+    return MonthEntry(
+        month_id=month_id,
+        kind=entry.kind,
+        key=entry.key,
+        label=entry.label,
+        is_custom=entry.is_custom,
+        amount_pence=entry.amount_pence if amount_pence is None else amount_pence,
+        account_id=entry.account_id,
+        position=entry.position if position is None else position,
+        meta=dict(entry.meta),
+        source_account_id=entry.source_account_id,
+    )
 
 
 def _placeholder_name(account_id: uuid.UUID) -> str:
@@ -396,18 +407,8 @@ def _seed_new_pots_into_later_months(
                 # already has it at, and now counts toward the pot like it would anywhere else.
                 existing_line.meta = dict(entry.meta)
             else:
-                existing_line = MonthEntry(
-                    month_id=month.id,
-                    kind=entry.kind,
-                    key=entry.key,
-                    label=entry.label,
-                    is_custom=entry.is_custom,
-                    amount_pence=0,
-                    account_id=entry.account_id,
-                    position=10_000,  # cosmetic ordering only: appended after the month's own lines
-                    meta=dict(entry.meta),
-                    source_account_id=entry.source_account_id,
-                )
+                # position 10_000 is cosmetic ordering only: appended after the month's own lines
+                existing_line = _month_entry(month.id, entry, amount_pence=0, position=10_000)
                 db.add(existing_line)
                 month_entries.append(existing_line)
             new_balance = MonthBalance(
@@ -499,20 +500,7 @@ def _carry_forward(
         carried = entry.model_copy(
             update={"amount_pence": entry.amount_pence if _carries_over(entry) else 0}
         )
-        db.add(
-            MonthEntry(
-                month_id=following.id,
-                kind=carried.kind,
-                key=carried.key,
-                label=carried.label,
-                is_custom=carried.is_custom,
-                amount_pence=carried.amount_pence,
-                account_id=carried.account_id,
-                position=carried.position,
-                meta=dict(carried.meta),
-                source_account_id=carried.source_account_id,
-            )
-        )
+        db.add(_month_entry(following.id, carried))
         lines.append(carried)
 
     pots = []
