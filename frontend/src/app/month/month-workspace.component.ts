@@ -70,6 +70,69 @@ function todayKey(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+/**
+ * One dragged item's state, shared by the three near-identical reorderings below it (accounts,
+ * expenses, Deposit lines): which id is being dragged, which id it would land before, and — where
+ * the draggable items are split into several lists, one per account — which list it would land
+ * last in. `TId` is whatever identifies an item: an account id, or an entry's own key.
+ */
+class DragReorder<TId> {
+  draggingId: TId | null = null;
+  dropBeforeId: TId | null = null;
+  dropListId: TId | null = null;
+
+  /** The dragged item dims; the one it would land before gets a ring. */
+  boxClass(id: TId): string {
+    const dragging = this.draggingId === id ? ' opacity-40' : '';
+    const landing = this.dropBeforeId === id ? ' ring-2 ring-indigo-400' : '';
+    return dragging + landing;
+  }
+
+  start(event: DragEvent, id: TId, label: string, box: HTMLElement): void {
+    this.draggingId = id;
+    const data = event.dataTransfer;
+    if (!data) return;
+    data.effectAllowed = 'move';
+    data.setData('text/plain', label);
+    data.setDragImage(box, 16, box.offsetHeight / 2);
+  }
+
+  end(): void {
+    this.draggingId = null;
+    this.dropBeforeId = null;
+    this.dropListId = null;
+  }
+
+  /** Over a specific item: the dragged one would take its place, pushing it along.
+   * `stopPropagation` keeps a wrapping "land last in this list" zone from also claiming the drop. */
+  overItem(event: DragEvent, id: TId): void {
+    if (!this.draggingId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.dropBeforeId = id;
+    this.dropListId = null;
+  }
+
+  /** Over the wider drop zone (a whole list, or the grid): the dragged item would land last there. */
+  overZone(event: DragEvent, zoneId?: TId): void {
+    if (!this.draggingId) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.dropListId = zoneId ?? null;
+    this.dropBeforeId = null;
+  }
+
+  /** Guards a drop handler: true, having already called `preventDefault` (and `stopPropagation`
+   * when asked), only when something of this reorder is actually being dragged. */
+  drop(event: DragEvent, stopPropagation: boolean): boolean {
+    if (!this.draggingId) return false;
+    event.preventDefault();
+    if (stopPropagation) event.stopPropagation();
+    return true;
+  }
+}
+
 @Component({
   selector: 'app-month-workspace',
   standalone: true,
@@ -478,19 +541,19 @@ export class MonthWorkspaceComponent implements DoCheck {
   /** First of the six months on show in the overview. */
   private overviewStart = '';
 
-  /** The expense being dragged, and where it would land: before a line, or last in an account. */
-  private draggingKey: string | null = null;
-  private dropBefore: string | null = null;
-  protected dropList: string | null = null;
+  /** Backs the three drag-and-drop reorderings below: expenses, Deposit lines, accounts. */
+  private readonly expenseDrag = new DragReorder<string>();
+  private readonly depositDrag = new DragReorder<string>();
+  private readonly accountDrag = new DragReorder<string>();
 
-  /** Same as the three above, for a "Deposit" line instead of an expense. */
-  private draggingDepositKey: string | null = null;
-  private depositDropBefore: string | null = null;
-  protected depositDropList: string | null = null;
-
-  /** The account being dragged, and which other account it would land before (null: last). */
-  private draggingAccountId: string | null = null;
-  protected accountDropBefore: string | null = null;
+  /** The two below are bound directly in the template, so they keep their own property names
+   * rather than being folded into a method like `accountBoxClass`/`expenseClass`. */
+  protected get dropList(): string | null {
+    return this.expenseDrag.dropListId;
+  }
+  protected get depositDropList(): string | null {
+    return this.depositDrag.dropListId;
+  }
 
   constructor() {
     // Load saved months whenever the signed-in user changes (also on first render).
@@ -820,18 +883,17 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /** Which column an account's card lands in, by kind: spending, savings, or credit/debt. */
-  private static readonly SPENDING_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>(['current', 'cash']);
   private static readonly SAVINGS_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>(['savings', 'investments']);
   private static readonly CREDIT_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>(['credit', 'mortgage']);
 
   protected get spendingAccounts(): Account[] {
-    return this.state.accounts.filter((a) => MonthWorkspaceComponent.SPENDING_KINDS.has(a.kind));
+    return this.state.accounts.filter((a) => SPENDING_POT_KINDS.has(a.kind));
   }
 
   /** Spending accounts still show In/Out/Remaining per month; savings/credit pots make those stats
    * always inaccurate, since those accounts' totals accumulate in their pot, not per month. */
   protected isSpendingAccount(account: Account): boolean {
-    return MonthWorkspaceComponent.SPENDING_KINDS.has(account.kind);
+    return SPENDING_POT_KINDS.has(account.kind);
   }
 
   protected get savingsAccounts(): Account[] {
@@ -864,7 +926,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected isCollapsed(account: Account): boolean {
     const chosen = this.manualCollapse.get(account.id);
     if (chosen !== undefined) return chosen;
-    return this.narrowViewport && MonthWorkspaceComponent.SPENDING_KINDS.has(account.kind);
+    return this.narrowViewport && SPENDING_POT_KINDS.has(account.kind);
   }
 
   protected toggleCollapsed(account: Account): void {
@@ -903,7 +965,7 @@ export class MonthWorkspaceComponent implements DoCheck {
       const suffix =
         account?.kind === 'investments'
           ? 'invested'
-          : account && (MonthWorkspaceComponent.CREDIT_KINDS.has(account.kind) || MonthWorkspaceComponent.SPENDING_KINDS.has(account.kind))
+          : account && (MonthWorkspaceComponent.CREDIT_KINDS.has(account.kind) || SPENDING_POT_KINDS.has(account.kind))
             ? 'remaining'
             : 'total';
       return { long: `${b.label} ${suffix}`, short: b.label, colour: 'text-emerald-700' };
@@ -942,7 +1004,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected isSpendingPot(b: Balance): boolean {
     if (!this.isDepositTotal(b)) return false;
     const account = this.potOwnerAccount(b);
-    return !!account && MonthWorkspaceComponent.SPENDING_KINDS.has(account.kind);
+    return !!account && SPENDING_POT_KINDS.has(account.kind);
   }
 
   /**
@@ -955,7 +1017,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     const account = this.potOwnerAccount(b);
     if (this.isSpendingPot(b)) return 'bg-emerald-200/80';
     if (!account) return 'bg-slate-50';
-    if (MonthWorkspaceComponent.SPENDING_KINDS.has(account.kind)) return 'bg-sky-50/70';
+    if (SPENDING_POT_KINDS.has(account.kind)) return 'bg-sky-50/70';
     if (MonthWorkspaceComponent.SAVINGS_KINDS.has(account.kind)) return 'bg-emerald-50/70';
     if (MonthWorkspaceComponent.CREDIT_KINDS.has(account.kind)) return 'bg-rose-50/70';
     return 'bg-slate-50';
@@ -1133,7 +1195,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     // Spending account, if there is one, so it shows Money in straight away instead of needing
     // + Deposit clicked by hand first. A new Spending account starts from its own income, as Main
     // account itself does.
-    const source = MonthWorkspaceComponent.SPENDING_KINDS.has(kind) ? null : (this.spendingAccounts[0]?.id ?? null);
+    const source = SPENDING_POT_KINDS.has(kind) ? null : (this.spendingAccounts[0]?.id ?? null);
     if (source) {
       this.state.entries.push({
         kind: 'transfer',
@@ -1176,9 +1238,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   // ---- accounts: reordering by drag -----------------------------------------------------------
   /** The dragged account dims; the one it would land before gets a ring, as the expense drag does. */
   protected accountBoxClass(account: Account): string {
-    const dragging = this.draggingAccountId === account.id ? ' opacity-40' : '';
-    const landing = this.accountDropBefore === account.id ? ' ring-2 ring-indigo-400' : '';
-    return dragging + landing;
+    return this.accountDrag.boxClass(account.id);
   }
 
   protected accountDragHint(account: Account): string {
@@ -1187,47 +1247,31 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   /** Only the handle is draggable, so the name box still selects text as usual. */
   protected startAccountDrag(event: DragEvent, account: Account, box: HTMLElement): void {
-    this.draggingAccountId = account.id;
-    const data = event.dataTransfer;
-    if (!data) return;
-    data.effectAllowed = 'move';
-    data.setData('text/plain', account.name);
-    data.setDragImage(box, 16, box.offsetHeight / 2);
+    this.accountDrag.start(event, account.id, account.name, box);
   }
 
   protected endAccountDrag(): void {
-    this.draggingAccountId = null;
-    this.accountDropBefore = null;
+    this.accountDrag.end();
   }
 
   /** Over an account box: the dragged one would take its place, pushing it along. */
   protected overAccountBox(event: DragEvent, account: Account): void {
-    if (!this.draggingAccountId) return;
-    event.preventDefault();
-    event.stopPropagation(); // the grid below would otherwise claim the drop as "last"
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    this.accountDropBefore = account.id;
+    this.accountDrag.overItem(event, account.id); // the grid below would otherwise claim the drop as "last"
   }
 
   protected dropOnAccountBox(event: DragEvent, account: Account): void {
-    if (!this.draggingAccountId) return;
-    event.preventDefault();
-    event.stopPropagation();
-    this.moveAccountTo(this.draggingAccountId, account.id);
+    if (!this.accountDrag.drop(event, true)) return;
+    this.moveAccountTo(this.accountDrag.draggingId!, account.id);
   }
 
   /** Anywhere else in the accounts grid: the dragged account goes last. */
   protected overAccountsGrid(event: DragEvent): void {
-    if (!this.draggingAccountId) return;
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    this.accountDropBefore = null;
+    this.accountDrag.overZone(event);
   }
 
   protected dropOnAccountsGrid(event: DragEvent): void {
-    if (!this.draggingAccountId) return;
-    event.preventDefault();
-    this.moveAccountTo(this.draggingAccountId, null);
+    if (!this.accountDrag.drop(event, false)) return;
+    this.moveAccountTo(this.accountDrag.draggingId!, null);
   }
 
   /** Alt and the left/right arrow keys do the same move without a mouse, from the handle. */
@@ -1295,9 +1339,7 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   // ---- expense boxes: colours and dragging ---------------------------------------------------
   protected expenseClass(entry: Entry): string {
-    const dragging = this.draggingKey === entry.key ? ' opacity-40' : '';
-    const landing = this.dropBefore === entry.key ? ' ring-2 ring-indigo-400' : '';
-    return 'border-dashed border-indigo-300 bg-indigo-50/30' + dragging + landing;
+    return 'border-dashed border-indigo-300 bg-indigo-50/30' + this.expenseDrag.boxClass(entry.key);
   }
 
   protected dragHint(entry: Entry): string {
@@ -1309,50 +1351,31 @@ export class MonthWorkspaceComponent implements DoCheck {
    * image is the whole line rather than the handle alone.
    */
   protected startDrag(event: DragEvent, entry: Entry, box: HTMLElement): void {
-    this.draggingKey = entry.key;
-    const data = event.dataTransfer;
-    if (!data) return;
-    data.effectAllowed = 'move';
-    data.setData('text/plain', entry.label);
-    data.setDragImage(box, 16, box.offsetHeight / 2);
+    this.expenseDrag.start(event, entry.key, entry.label, box);
   }
 
   protected endDrag(): void {
-    this.draggingKey = null;
-    this.dropBefore = null;
-    this.dropList = null;
+    this.expenseDrag.end();
   }
 
   /** Over a line: the dragged one would take its place, pushing it down. */
   protected overEntry(event: DragEvent, entry: Entry): void {
-    if (!this.draggingKey) return;
-    event.preventDefault();
-    event.stopPropagation(); // the account below would otherwise claim the drop as "last"
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    this.dropBefore = entry.key;
-    this.dropList = null;
+    this.expenseDrag.overItem(event, entry.key); // the account below would otherwise claim the drop as "last"
   }
 
   protected dropOnEntry(event: DragEvent, accountId: string, entry: Entry): void {
-    if (!this.draggingKey) return;
-    event.preventDefault();
-    event.stopPropagation();
-    this.moveTo(this.draggingKey, accountId, entry.key);
+    if (!this.expenseDrag.drop(event, true)) return;
+    this.moveTo(this.expenseDrag.draggingId!, accountId, entry.key);
   }
 
   /** Anywhere else in an account's "Money out" list: the dragged line goes last. */
   protected overAccount(event: DragEvent, accountId: string): void {
-    if (!this.draggingKey) return;
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    this.dropList = accountId;
-    this.dropBefore = null;
+    this.expenseDrag.overZone(event, accountId);
   }
 
   protected dropOnAccount(event: DragEvent, accountId: string): void {
-    if (!this.draggingKey) return;
-    event.preventDefault();
-    this.moveTo(this.draggingKey, accountId, null);
+    if (!this.expenseDrag.drop(event, false)) return;
+    this.moveTo(this.expenseDrag.draggingId!, accountId, null);
   }
 
   /** Alt and the arrow keys do the same move without a mouse, from the handle. */
@@ -1391,9 +1414,7 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   // ---- Deposit lines: colours and dragging ---------------------------------------------------
   protected depositClass(entry: Entry): string {
-    const dragging = this.draggingDepositKey === entry.key ? ' opacity-40' : '';
-    const landing = this.depositDropBefore === entry.key ? ' ring-2 ring-indigo-400' : '';
-    return dragging + landing;
+    return this.depositDrag.boxClass(entry.key);
   }
 
   protected depositDragHint(): string {
@@ -1402,50 +1423,31 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   /** Mirrors `startDrag`, for a Deposit line. */
   protected startDepositDrag(event: DragEvent, entry: Entry, box: HTMLElement): void {
-    this.draggingDepositKey = entry.key;
-    const data = event.dataTransfer;
-    if (!data) return;
-    data.effectAllowed = 'move';
-    data.setData('text/plain', entry.label);
-    data.setDragImage(box, 16, box.offsetHeight / 2);
+    this.depositDrag.start(event, entry.key, entry.label, box);
   }
 
   protected endDepositDrag(): void {
-    this.draggingDepositKey = null;
-    this.depositDropBefore = null;
-    this.depositDropList = null;
+    this.depositDrag.end();
   }
 
   /** Over a Deposit line: the dragged one would take its place, pushing it down. */
   protected overDepositEntry(event: DragEvent, entry: Entry): void {
-    if (!this.draggingDepositKey) return;
-    event.preventDefault();
-    event.stopPropagation(); // the list below would otherwise claim the drop as "last"
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    this.depositDropBefore = entry.key;
-    this.depositDropList = null;
+    this.depositDrag.overItem(event, entry.key); // the list below would otherwise claim the drop as "last"
   }
 
   protected dropOnDepositEntry(event: DragEvent, accountId: string, entry: Entry): void {
-    if (!this.draggingDepositKey) return;
-    event.preventDefault();
-    event.stopPropagation();
-    this.moveDepositTo(this.draggingDepositKey, accountId, entry.key);
+    if (!this.depositDrag.drop(event, true)) return;
+    this.moveDepositTo(this.depositDrag.draggingId!, accountId, entry.key);
   }
 
   /** Anywhere else in an account's Deposit list: the dragged line goes last. */
   protected overDepositList(event: DragEvent, accountId: string): void {
-    if (!this.draggingDepositKey) return;
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    this.depositDropList = accountId;
-    this.depositDropBefore = null;
+    this.depositDrag.overZone(event, accountId);
   }
 
   protected dropOnDepositList(event: DragEvent, accountId: string): void {
-    if (!this.draggingDepositKey) return;
-    event.preventDefault();
-    this.moveDepositTo(this.draggingDepositKey, accountId, null);
+    if (!this.depositDrag.drop(event, false)) return;
+    this.moveDepositTo(this.depositDrag.draggingId!, accountId, null);
   }
 
   /**

@@ -681,6 +681,39 @@ export function clearAmounts(state: MonthState): void {
 }
 
 /**
+ * Shared splice/reinsert behind `moveExpense` and `moveDeposit`: move the `kind`-matching line
+ * keyed `key` into `accountId` and place it in that account's list, before `beforeKey` or last
+ * when that is null. `onAccountChanged` runs only on a genuine cross-account move, before the
+ * entry's `accountId` is overwritten, so it can still see where the line came from. Answers
+ * whether anything actually moved.
+ */
+function moveEntryOfKind(
+  state: MonthState,
+  kind: Entry['kind'],
+  key: string,
+  accountId: string,
+  beforeKey: string | null,
+  onAccountChanged?: (entry: Entry) => void,
+): boolean {
+  if (key === beforeKey || !state.accounts.some((a) => a.id === accountId)) return false;
+  const matches = (k: string) => (e: Entry) => e.kind === kind && e.key === k;
+  const from = state.entries.findIndex(matches(key));
+  if (from === -1) return false;
+
+  const [entry] = state.entries.splice(from, 1);
+  const found = beforeKey === null ? -1 : state.entries.findIndex(matches(beforeKey));
+  const to = found === -1 ? state.entries.length : found; // an unknown line, or null: go last
+  if (entry.accountId === accountId && to === from) {
+    state.entries.splice(from, 0, entry); // dropped where it already was
+    return false;
+  }
+  if (entry.accountId !== accountId) onAccountChanged?.(entry);
+  entry.accountId = accountId;
+  state.entries.splice(to, 0, entry);
+  return true;
+}
+
+/**
  * Move an expense line into an account (the one it is already in, or another) and place it in that
  * account's list: before `beforeKey`, or last when that is null. Only where the line sits changes;
  * its label, amount and links come with it. Order is what the payload sends as `position`, so a
@@ -692,21 +725,7 @@ export function moveExpense(
   accountId: string,
   beforeKey: string | null,
 ): boolean {
-  if (key === beforeKey || !state.accounts.some((a) => a.id === accountId)) return false;
-  const isExpense = (k: string) => (e: Entry) => e.kind === 'expense' && e.key === k;
-  const from = state.entries.findIndex(isExpense(key));
-  if (from === -1) return false;
-
-  const [entry] = state.entries.splice(from, 1);
-  const found = beforeKey === null ? -1 : state.entries.findIndex(isExpense(beforeKey));
-  const to = found === -1 ? state.entries.length : found; // an unknown line, or null: go last
-  if (entry.accountId === accountId && to === from) {
-    state.entries.splice(from, 0, entry); // dropped where it already was
-    return false;
-  }
-  entry.accountId = accountId;
-  state.entries.splice(to, 0, entry);
-  return true;
+  return moveEntryOfKind(state, 'expense', key, accountId, beforeKey);
 }
 
 /**
@@ -722,24 +741,11 @@ export function moveDeposit(
   accountId: string,
   beforeKey: string | null,
 ): boolean {
-  if (key === beforeKey || !state.accounts.some((a) => a.id === accountId)) return false;
-  const isDeposit = (k: string) => (e: Entry) => e.kind === 'transfer' && e.key === k;
-  const from = state.entries.findIndex(isDeposit(key));
-  if (from === -1) return false;
-
-  const [entry] = state.entries.splice(from, 1);
-  const found = beforeKey === null ? -1 : state.entries.findIndex(isDeposit(beforeKey));
-  const to = found === -1 ? state.entries.length : found; // an unknown line, or null: go last
-  if (entry.accountId === accountId && to === from) {
-    state.entries.splice(from, 0, entry); // dropped where it already was
-    return false;
-  }
-  if (entry.accountId !== accountId && entry.countsToward === depositBalanceKey(entry.accountId)) {
-    entry.countsToward = depositBalanceKey(accountId);
-  }
-  entry.accountId = accountId;
-  state.entries.splice(to, 0, entry);
-  return true;
+  return moveEntryOfKind(state, 'transfer', key, accountId, beforeKey, (entry) => {
+    if (entry.countsToward === depositBalanceKey(entry.accountId)) {
+      entry.countsToward = depositBalanceKey(accountId);
+    }
+  });
 }
 
 /**
