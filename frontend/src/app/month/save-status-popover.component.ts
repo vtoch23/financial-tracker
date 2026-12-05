@@ -1,24 +1,20 @@
 import { Component, ElementRef, EventEmitter, HostListener, Input, Output, inject } from '@angular/core';
 
 /**
- * Save status used to live in a banner pushed into the page's normal flow, which shifted
- * everything below it every time it appeared or disappeared. This is the same information —
- * `status`/`blockedMessage`/`saveMessage`, Discard/Save — but fixed to the top-right corner, so it
- * never moves anything else on the page. A small pill is always there while there is something to
- * say; clicking it opens a panel with the detail and the buttons. Escape or a click outside closes
- * the panel without discarding or saving anything.
+ * Save status is fixed to the top-center of the viewport, staggered down at narrower widths
+ * (`top-36` → `sm:top-24` → `md:top-16`) to clear the nav bar, which wraps onto more lines the
+ * narrower it gets. It only renders while `dirty` is true, so it never lingers showing a "Saved"
+ * confirmation — it simply vanishes the instant a save succeeds. A small pill is shown while
+ * there are unsaved changes (including while saving, and on a failed save, since both keep
+ * `dirty` true); clicking it opens a panel with the detail and the buttons. Escape or a click
+ * outside closes the panel without discarding or saving anything.
  */
 @Component({
   selector: 'app-save-status-popover',
   standalone: true,
   template: `
-    @if (dirty || status || blockedMessage || saveMessage) {
-      <!-- Fixed, not in the page's normal flow, so it never shifts anything else when it appears
-           or disappears — but the top offset still has to clear app-root's nav bar above this
-           component's own view, which wraps onto two lines (and grows) below its own sm/md
-           breakpoints, so the offset is staggered to match rather than picking one value that
-           only clears the nav at a single width. -->
-      <div class="fixed right-3 top-36 z-40 sm:right-6 sm:top-24 md:top-16">
+    @if (dirty) {
+      <div class="fixed left-1/2 top-36 z-40 -translate-x-1/2 sm:top-24 md:top-16">
         <button
           type="button"
           class="flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-bold shadow-md"

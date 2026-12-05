@@ -23,6 +23,7 @@ import {
   fillFromMonth,
   monthlyInterestPence,
   moveAccount,
+  moveDeposit,
   moveExpense,
   rebaseFromPreviousMonths,
   shiftLaterMonths,
@@ -185,7 +186,7 @@ function todayKey(): string {
             <div class="grid min-w-0 flex-1 grid-cols-1 items-start gap-4 sm:grid-cols-2 xl:grid-cols-3">
               <div class="rounded-2xl bg-sky-50/70 p-2.5" aria-labelledby="spending-heading">
                 <div class="mb-2 flex items-center justify-between">
-                  <h3 id="spending-heading" class="text-[11px] font-black uppercase tracking-wider text-sky-800">Spending accounts</h3>
+                  <h3 id="spending-heading" class="text-sm font-black uppercase tracking-wide text-sky-700">Spending accounts</h3>
                   <button type="button" class="flex h-7 items-center gap-1 rounded-lg border border-sky-200 bg-white px-2 text-[11px] font-bold text-sky-700 shadow-sm hover:bg-sky-100" (click)="addAccount('current')" title="Adds another spending account — a current or cash account, with its own starting balance.">
                     <span class="text-sm leading-none">+</span> Account
                   </button>
@@ -201,7 +202,7 @@ function todayKey(): string {
 
               <div class="rounded-2xl bg-emerald-50/70 p-2.5" aria-labelledby="savings-heading">
                 <div class="mb-2 flex items-center justify-between">
-                  <h3 id="savings-heading" class="text-[11px] font-black uppercase tracking-wider text-emerald-800">Savings and Investments</h3>
+                  <h3 id="savings-heading" class="text-sm font-black uppercase tracking-wide text-emerald-700">Savings and Investments</h3>
                   <button type="button" class="flex h-7 items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2 text-[11px] font-bold text-emerald-700 shadow-sm hover:bg-emerald-100" (click)="addAccount('savings')" title="Adds another savings account — a savings or investments account, with its own pot in Monthly total pots.">
                     <span class="text-sm leading-none">+</span> Account
                   </button>
@@ -217,7 +218,7 @@ function todayKey(): string {
 
               <div class="rounded-2xl bg-rose-50/70 p-2.5" aria-labelledby="credit-heading">
                 <div class="mb-2 flex items-center justify-between">
-                  <h3 id="credit-heading" class="text-[11px] font-black uppercase tracking-wider text-rose-800">Credit accounts</h3>
+                  <h3 id="credit-heading" class="text-sm font-black uppercase tracking-wide text-rose-700">Credit accounts</h3>
                   <button type="button" class="flex h-7 items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 text-[11px] font-bold text-rose-700 shadow-sm hover:bg-rose-100" (click)="addAccount('credit')" title="Adds another credit account — a credit card, loan or mortgage, with its own pot in Monthly total pots.">
                     <span class="text-sm leading-none">+</span> Account
                   </button>
@@ -234,8 +235,8 @@ function todayKey(): string {
             </div>
 
               <aside class="w-full sm:sticky sm:top-4 sm:w-72 sm:shrink-0">
-                <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="Monthly total pots">
-                  <div class="border-b border-slate-200 px-3 py-2"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Monthly total pots</p></div>
+                <section class="overflow-hidden rounded-2xl border border-indigo-200 bg-indigo-50/60 shadow-md" aria-label="Monthly total pots">
+                  <div class="border-b border-indigo-200 px-3 py-2"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-indigo-500">Monthly total pots</p></div>
                   <dl class="px-3 pb-2.5">
                     <div class="divide-y divide-slate-100">
                       <div class="flex items-center justify-between py-2" title="Every income box, across every account."><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-base font-black text-slate-950">{{ money(totals.incomePence) }}</dd></div>
@@ -344,10 +345,13 @@ function todayKey(): string {
                         <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addDepositLine(account)" [attr.title]="'Adds a Deposit line to ' + account.name + ', naming which account its money comes from.'">+ Deposit</button>
                       }
                     </div>
-                    <div class="space-y-1">
+                    <div class="space-y-1" [class]="depositDropList === account.id ? 'outline-dashed outline-2 outline-offset-2 outline-indigo-300 rounded-xl' : ''" (dragover)="overDepositList($event, account.id)" (drop)="dropOnDepositList($event, account.id)">
                       @for (transfer of depositLinesFor(account); track transfer.key) {
                         <div class="flex h-8 items-stretch gap-1">
-                          <div class="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 focus-within:ring-2 focus-within:ring-indigo-100" [attr.title]="moveToHereHint(account, transfer)">
+                          <div #depositBox class="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 focus-within:ring-2 focus-within:ring-indigo-100" [class]="depositClass(transfer)" [attr.title]="moveToHereHint(account, transfer)" (dragover)="overDepositEntry($event, transfer)" (drop)="dropOnDepositEntry($event, account.id, transfer)">
+                            @if (depositLinesFor(account).length > 1) {
+                              <button type="button" draggable="true" class="h-6 w-4 shrink-0 cursor-grab text-sm leading-none text-indigo-300 hover:text-indigo-600 focus:text-indigo-600 focus:outline-none" (dragstart)="startDepositDrag($event, transfer, depositBox)" (dragend)="endDepositDrag()" (keydown)="onDepositHandleKey($event, transfer, account)" [attr.aria-label]="'Move this Deposit line'" [attr.title]="depositDragHint()">⠿</button>
+                            }
                             <span class="shrink-0 text-[11px] font-bold uppercase tracking-wider text-indigo-700">Deposit</span>
                             <select class="min-w-0 flex-1 rounded-md border-0 bg-indigo-100/60 px-1 py-0 text-[11px] font-semibold normal-case tracking-normal text-indigo-800 outline-none" [ngModel]="transfer.sourceAccountId" (ngModelChange)="setDepositSource(transfer, $event)" [attr.aria-label]="'From account for the Deposit into ' + account.name" title="Which account this Deposit's money comes from. The only choice missing is one that would make a loop.">
                               <option [ngValue]="null">From account…</option>
@@ -405,7 +409,7 @@ function todayKey(): string {
                   @if (isSpendingAccount(account)) {
                   <dl class="mt-1.5 grid grid-cols-4 gap-2 border-t border-slate-100 pt-1.5 text-center">
                     <div [attr.title]="inOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id)) }}</dd></div>
-                    <div title="This account's own expense lines this month — not including anything moved on to an account it funds via Deposit."><dt class="text-[10px] font-bold uppercase text-slate-400">Expenses</dt><dd class="text-sm font-black text-slate-900" data-testid="account-expenses">{{ money(expensesOf(account.id)) }}</dd></div>
+                    <div title="This account's own expense lines this month, plus anything moved on via Deposit to a savings, investments, credit or mortgage account — not including a Deposit to another current or cash account, which is just money moved."><dt class="text-[10px] font-bold uppercase text-slate-400">Expenses</dt><dd class="text-sm font-black text-slate-900" data-testid="account-expenses">{{ money(expensesOf(account.id)) }}</dd></div>
                     <div [attr.title]="outOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Total out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ money(accountTotals(account.id).outgoingPence) }}</dd></div>
                     <div [attr.title]="remainingOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Remaining</dt><dd class="text-sm font-black" [class]="remainingOf(account.id) < 0 ? 'text-rose-600' : 'text-slate-900'" data-testid="account-remaining">{{ money(remainingOf(account.id)) }}</dd></div>
                   </dl>
@@ -478,6 +482,11 @@ export class MonthWorkspaceComponent implements DoCheck {
   private draggingKey: string | null = null;
   private dropBefore: string | null = null;
   protected dropList: string | null = null;
+
+  /** Same as the three above, for a "Deposit" line instead of an expense. */
+  private draggingDepositKey: string | null = null;
+  private depositDropBefore: string | null = null;
+  protected depositDropList: string | null = null;
 
   /** The account being dragged, and which other account it would land before (null: last). */
   private draggingAccountId: string | null = null;
@@ -571,14 +580,25 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /**
-   * This account's own expense lines this month, only — not the Deposit figure it also moves on
-   * to whatever it funds, which "Total out" (`accountTotals(id).outgoingPence`) already folds in.
-   * Display-only: there is nothing here `month-calc.ts` needs to carry, since it is a sum already
-   * sitting in `state.entries`, not a chaining or saved-total concern.
+   * This account's own expense lines this month, plus any Deposit it sends on to a savings,
+   * investments, credit or mortgage account (`POT_ACCOUNT_KINDS`) — that money has left for good,
+   * same as a real expense. A Deposit to another spending account (current or cash) is excluded:
+   * that money is still sitting somewhere spendable, just moved. "Total out"
+   * (`accountTotals(id).outgoingPence`) folds in both kinds of transfer regardless of destination,
+   * so it is unaffected by this split. Display-only: there is nothing here `month-calc.ts` needs
+   * to carry, since it is a sum already sitting in `state.entries`, not a chaining or saved-total
+   * concern.
    */
   protected expensesOf(accountId: string): number {
     return this.state.entries
-      .filter((e) => e.kind === 'expense' && e.accountId === accountId)
+      .filter((e) => {
+        if (e.kind === 'expense') return e.accountId === accountId;
+        if (e.kind === 'transfer' && e.sourceAccountId === accountId) {
+          const destination = this.state.accounts.find((a) => a.id === e.accountId);
+          return !!destination && POT_ACCOUNT_KINDS.has(destination.kind);
+        }
+        return false;
+      })
       .reduce((sum, e) => sum + toPence(e.amount), 0);
   }
 
@@ -1367,6 +1387,95 @@ export class MonthWorkspaceComponent implements DoCheck {
   private moveTo(key: string, accountId: string, beforeKey: string | null): void {
     this.endDrag();
     if (moveExpense(this.state, key, accountId, beforeKey)) this.markChanged();
+  }
+
+  // ---- Deposit lines: colours and dragging ---------------------------------------------------
+  protected depositClass(entry: Entry): string {
+    const dragging = this.draggingDepositKey === entry.key ? ' opacity-40' : '';
+    const landing = this.depositDropBefore === entry.key ? ' ring-2 ring-indigo-400' : '';
+    return dragging + landing;
+  }
+
+  protected depositDragHint(): string {
+    return 'Drag by this handle to reorder this Deposit line among the others on this account. With the keyboard: Alt + ↑ or ↓ reorders it.';
+  }
+
+  /** Mirrors `startDrag`, for a Deposit line. */
+  protected startDepositDrag(event: DragEvent, entry: Entry, box: HTMLElement): void {
+    this.draggingDepositKey = entry.key;
+    const data = event.dataTransfer;
+    if (!data) return;
+    data.effectAllowed = 'move';
+    data.setData('text/plain', entry.label);
+    data.setDragImage(box, 16, box.offsetHeight / 2);
+  }
+
+  protected endDepositDrag(): void {
+    this.draggingDepositKey = null;
+    this.depositDropBefore = null;
+    this.depositDropList = null;
+  }
+
+  /** Over a Deposit line: the dragged one would take its place, pushing it down. */
+  protected overDepositEntry(event: DragEvent, entry: Entry): void {
+    if (!this.draggingDepositKey) return;
+    event.preventDefault();
+    event.stopPropagation(); // the list below would otherwise claim the drop as "last"
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.depositDropBefore = entry.key;
+    this.depositDropList = null;
+  }
+
+  protected dropOnDepositEntry(event: DragEvent, accountId: string, entry: Entry): void {
+    if (!this.draggingDepositKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.moveDepositTo(this.draggingDepositKey, accountId, entry.key);
+  }
+
+  /** Anywhere else in an account's Deposit list: the dragged line goes last. */
+  protected overDepositList(event: DragEvent, accountId: string): void {
+    if (!this.draggingDepositKey) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.depositDropList = accountId;
+    this.depositDropBefore = null;
+  }
+
+  protected dropOnDepositList(event: DragEvent, accountId: string): void {
+    if (!this.draggingDepositKey) return;
+    event.preventDefault();
+    this.moveDepositTo(this.draggingDepositKey, accountId, null);
+  }
+
+  /**
+   * Alt + ↑/↓ reorders a Deposit line the same way `onHandleKey` does for an expense. There is no
+   * Alt + ←/→: a Deposit line is scoped to the account it funds, not freely movable to another one
+   * the way an expense is, so only reordering within the account applies here.
+   */
+  protected onDepositHandleKey(event: KeyboardEvent, entry: Entry, account: Account): void {
+    if (!event.altKey) return;
+    const siblings = this.depositLinesFor(account);
+    const here = siblings.findIndex((e) => e.key === entry.key);
+
+    switch (event.key) {
+      case 'ArrowUp':
+        if (here > 0) this.moveDepositTo(entry.key, account.id, siblings[here - 1].key);
+        break;
+      case 'ArrowDown':
+        // Past the line below, which means before the one after it, or last.
+        if (here < siblings.length - 1) this.moveDepositTo(entry.key, account.id, siblings[here + 2]?.key ?? null);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  private moveDepositTo(key: string, accountId: string, beforeKey: string | null): void {
+    this.endDepositDrag();
+    if (moveDeposit(this.state, key, accountId, beforeKey)) this.markChanged();
   }
 
   /**

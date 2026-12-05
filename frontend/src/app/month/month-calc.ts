@@ -710,6 +710,39 @@ export function moveExpense(
 }
 
 /**
+ * Move a "Deposit" (`transfer`-kind) line into an account and place it in that account's list:
+ * before `beforeKey`, or last when that is null. Mirrors `moveExpense`, with one difference: a
+ * transfer's `countsToward` names the pot of the account it sits *on* (see `addDepositLine`), so a
+ * cross-account move re-points it at the new account's pot rather than carrying the old one's key
+ * along — unlike an expense, which never names a pot by default. Answers whether anything moved.
+ */
+export function moveDeposit(
+  state: MonthState,
+  key: string,
+  accountId: string,
+  beforeKey: string | null,
+): boolean {
+  if (key === beforeKey || !state.accounts.some((a) => a.id === accountId)) return false;
+  const isDeposit = (k: string) => (e: Entry) => e.kind === 'transfer' && e.key === k;
+  const from = state.entries.findIndex(isDeposit(key));
+  if (from === -1) return false;
+
+  const [entry] = state.entries.splice(from, 1);
+  const found = beforeKey === null ? -1 : state.entries.findIndex(isDeposit(beforeKey));
+  const to = found === -1 ? state.entries.length : found; // an unknown line, or null: go last
+  if (entry.accountId === accountId && to === from) {
+    state.entries.splice(from, 0, entry); // dropped where it already was
+    return false;
+  }
+  if (entry.accountId !== accountId && entry.countsToward === depositBalanceKey(entry.accountId)) {
+    entry.countsToward = depositBalanceKey(accountId);
+  }
+  entry.accountId = accountId;
+  state.entries.splice(to, 0, entry);
+  return true;
+}
+
+/**
  * Move an account to a new place in the list: before `beforeId`, or last when that is null.
  * Nothing about the account changes, only where it sits — its name, lines and totals, and any
  * Deposit line elsewhere naming it as a source, all travel with it. Order is what the payload

@@ -15,6 +15,7 @@ import {
   linkedBalance,
   monthlyInterestPence,
   moveAccount,
+  moveDeposit,
   moveExpense,
   rebaseFromPreviousMonths,
   shiftLaterMonths,
@@ -1349,6 +1350,65 @@ describe('moving an expense between accounts', () => {
     moveExpense(state, 'rent', CREDIT, null);
     expect(state.entries.find((e) => e.key === 'rent')?.accountId).toBe(CREDIT);
     expect(december).toEqual(before);
+  });
+});
+
+describe('moving a Deposit line between accounts', () => {
+  const SAVINGS = 'savings-account';
+  const SAVINGS_TOTAL = depositBalanceKey(SAVINGS);
+  const CREDIT_TOTAL = depositBalanceKey(CREDIT);
+  const withDeposits: MonthState = {
+    ...month,
+    accounts: [...month.accounts, { id: SAVINGS, name: 'Trading 212', kind: 'savings' }],
+    entries: [
+      ...month.entries,
+      transfer(CREDIT, 50, MAIN, CREDIT_TOTAL),
+      { ...transfer(SAVINGS, 30, MAIN, SAVINGS_TOTAL), key: 'transfer_second' },
+      { ...transfer(SAVINGS, 70, MAIN, SAVINGS_TOTAL), key: 'transfer_third' },
+    ],
+  };
+  const keys = (state: MonthState, accountId: string) =>
+    state.entries.filter((e) => e.kind === 'transfer' && e.accountId === accountId).map((e) => e.key);
+
+  it('reorders within the same account, in front of the line dropped on', () => {
+    const state = structuredClone(withDeposits);
+    expect(moveDeposit(state, 'transfer_third', SAVINGS, 'transfer_second')).toBe(true);
+    expect(keys(state, SAVINGS)).toEqual(['transfer_third', 'transfer_second']);
+  });
+
+  it('drops a line into another account, re-pointing its pot link at the new account', () => {
+    const state = structuredClone(withDeposits);
+    expect(moveDeposit(state, 'transfer_second', CREDIT, null)).toBe(true);
+    expect(keys(state, SAVINGS)).toEqual(['transfer_third']);
+    expect(keys(state, CREDIT)).toEqual([transferEntryKey(CREDIT), 'transfer_second']);
+    const moved = state.entries.find((e) => e.key === 'transfer_second');
+    expect(moved?.accountId).toBe(CREDIT);
+    expect(moved?.countsToward).toBe(CREDIT_TOTAL);
+    expect(moved?.amount).toBe(30); // only where it sits, and what it counts toward, changes
+  });
+
+  it('leaves a line pointed elsewhere alone when moved, since the user chose that link themselves', () => {
+    const state = structuredClone(withDeposits);
+    const custom = state.entries.find((e) => e.key === 'transfer_second')!;
+    custom.countsToward = customPotKey('rent'); // a pot the user picked, not the default account link
+    expect(moveDeposit(state, 'transfer_second', CREDIT, null)).toBe(true);
+    expect(state.entries.find((e) => e.key === 'transfer_second')?.countsToward).toBe(customPotKey('rent'));
+  });
+
+  it('answers false, and changes nothing, when the line is dropped where it already is', () => {
+    const state = structuredClone(withDeposits);
+    expect(moveDeposit(state, 'transfer_second', SAVINGS, 'transfer_third')).toBe(false);
+    expect(moveDeposit(state, 'transfer_second', SAVINGS, 'transfer_second')).toBe(false);
+    expect(moveDeposit(state, 'transfer_third', SAVINGS, null)).toBe(false);
+    expect(state).toEqual(withDeposits);
+  });
+
+  it('leaves the month alone for an unknown line or account', () => {
+    const state = structuredClone(withDeposits);
+    expect(moveDeposit(state, 'rent', SAVINGS, null)).toBe(false); // an expense is not a Deposit line
+    expect(moveDeposit(state, 'nope', SAVINGS, null)).toBe(false);
+    expect(moveDeposit(state, 'transfer_second', 'gone', null)).toBe(false);
+    expect(state).toEqual(withDeposits);
   });
 });
 
