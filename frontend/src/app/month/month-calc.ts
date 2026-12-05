@@ -151,17 +151,26 @@ export function syncDepositBalances(state: MonthState): boolean {
  * can carry several (each naming its own source), and all of them need to count toward the pot
  * being created, e.g. a month saved before this function linked every line, or a kind change made
  * on an account that already had more than one.
+ *
+ * `force` skips the "wait until funded" rule below. It exists for the handful of call sites where
+ * the user has just done something that is deliberately and solely about the pot itself — typing a
+ * starting balance or rate straight into the account card, or clicking "Create a pot" — so there is
+ * no sense in which the pot should fail to appear just because no Deposit line happens to exist yet
+ * (the user may have removed it, or the account may predate any account it could be funded from).
+ * The implicit callers above (funding, a kind change, the account's own creation) keep the
+ * unforced, lazy behaviour: they should not litter an empty pot in anticipation of one.
  */
-export function ensureAccountPot(state: MonthState, account: Account): void {
+export function ensureAccountPot(state: MonthState, account: Account, force = false): void {
   const selfFunded = SPENDING_POT_KINDS.has(account.kind);
   if (!POT_ACCOUNT_KINDS.has(account.kind) && !selfFunded) return;
   const key = depositBalanceKey(account.id);
   if (state.balances.some((b) => b.key === key)) return; // already exists: leave it exactly as it is
   // Nothing to link to yet — wait until the account is actually funded. Being a money-holding
   // kind with no Deposit row creates no pot in anticipation of one; the two are created together,
-  // whichever of "funded" and "the right kind" happens second. A self-funded kind skips this wait.
+  // whichever of "funded" and "the right kind" happens second. A self-funded kind, or a forced
+  // call, skips this wait.
   const transfers = state.entries.filter((e) => e.kind === 'transfer' && e.accountId === account.id);
-  if (transfers.length === 0 && !selfFunded) return;
+  if (transfers.length === 0 && !selfFunded && !force) return;
   const annualRate = account.kind === 'mortgage' ? MORTGAGE_DEFAULT_RATE : 0;
   state.balances.push({ key, label: account.name, base: 0, baseManual: true, annualRate });
   for (const transfer of transfers) transfer.countsToward = key;
@@ -555,6 +564,13 @@ function seedNewPots(later: MonthState[], before: MonthState, after: MonthState)
       // it the same zero start rather than backfilling what the account "would have" carried.
       const owningAccount = isDepositBalance(key) ? after.accounts.find((a) => depositBalanceKey(a.id) === key) : undefined;
       const selfFunded = !!owningAccount && SPENDING_POT_KINDS.has(owningAccount.kind);
+      // The account itself travels with its pot: each month's own `accounts` is what the account
+      // cards render from, so a brand new account seeded into an already-saved later month is
+      // invisible there — its entry and balance exist, but nothing on screen shows them — unless
+      // the account row comes along too.
+      if (owningAccount && !month.accounts.some((a) => a.id === owningAccount.id)) {
+        month.accounts.push({ ...owningAccount });
+      }
       month.balances.push({
         key,
         label: pot.label,
@@ -614,10 +630,11 @@ export function applyLayout(target: MonthState, source: MonthState): void {
 }
 
 /**
- * Fill `target` in from `source`: every line of `source` with the amount it holds there, so the
- * extra income and custom expense boxes come across too and not only the built-in lines, whose
- * keys every month shares. A line only `target` has is left as it is, and so are its balances:
- * those carried in from the month before it and have nothing to do with `source`.
+ * Fill `target` in from `source`: every line of `source`, with the amount it holds there, replaces
+ * whatever `target` had — "Copy previous month" is a full resync onto the previous month's current
+ * lines, not a merge, so a box deleted and saved out of `source` does not go on reappearing here
+ * just because an earlier carry-forward had already planted a copy of it in `target`. Only the
+ * balances are untouched: those are carried in from the month before `target`, not from `source`.
  */
 export function fillFromMonth(target: MonthState, source: MonthState): void {
   // Any account `source` uses that `target` lacks, so every copied line has somewhere to sit.
@@ -625,11 +642,7 @@ export function fillFromMonth(target: MonthState, source: MonthState): void {
   for (const account of source.accounts) {
     if (!accounts.has(account.id)) target.accounts.push({ ...account });
   }
-  const copied = new Set(source.entries.map((e) => e.key));
-  target.entries = [
-    ...source.entries.map((e) => ({ ...e })),
-    ...target.entries.filter((e) => !copied.has(e.key)),
-  ];
+  target.entries = source.entries.map((e) => ({ ...e }));
 }
 
 /**

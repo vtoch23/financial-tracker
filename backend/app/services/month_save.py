@@ -7,7 +7,7 @@ carry balances into next month's draft, refresh the user's custom-field definiti
 
 A month that already exists is never rewritten by saving another one: its own lines stay, and only
 its carried-in balances move (see `_shift_later_months`). The next month's draft is built from this
-month when there is not one yet, and "Copy from previous month" in the app is the explicit way to
+month when there is not one yet, and "Copy previous month" in the app is the explicit way to
 bring last month's figures across.
 """
 
@@ -241,6 +241,14 @@ def _delete_unreferenced_accounts(
             or db.scalar(
                 select(MonthBalance.month_id)
                 .where(MonthBalance.account_id == account.id)
+                .limit(1)
+            )
+            # A custom field remembers which account it last defaulted to even after that
+            # account drops out of every month's layout (see `_sync_user_fields`) — deleting the
+            # account out from under it would violate its own foreign key, not just lose history.
+            or db.scalar(
+                select(UserField.id)
+                .where(UserField.default_account_id == account.id)
                 .limit(1)
             )
         )

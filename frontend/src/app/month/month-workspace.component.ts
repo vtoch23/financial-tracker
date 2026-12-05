@@ -147,15 +147,32 @@ class DragReorder<TId> {
   ],
   template: `
     <main class="mx-auto max-w-[1920px] px-4 py-4 sm:px-6 lg:px-8">
-      <header class="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <header class="mb-4 flex flex-wrap items-center gap-3">
         <div>
           <p class="text-[10px] font-bold uppercase tracking-[0.2em] text-indigo-600">Monthly budget</p>
           <h1 class="text-2xl font-black tracking-tight text-slate-950">My finances</h1>
         </div>
+      </header>
 
-        <div class="flex flex-wrap items-center gap-2">
+      <!-- Pinned below app-root's own <nav> (the "Finance" logo + sign-in/sign-out panel), right
+           edge matching main's own mx-auto/max-w/px, so it stays reachable while the page under it
+           scrolls. Plain "sticky" can't do this: sticky is bounded by its containing block, and
+           that block here would be the header above, which (unlike the accounts-grid aside further
+           down, whose sibling column spans the full page) is only ever one row tall — the row
+           would scroll away with it after a few pixels, so this uses "fixed" instead.
+           The top offset isn't a round Tailwind step: <nav> is itself in normal flow (not fixed),
+           so at scroll position 0 it sits above everything, and its own flex-wrap row (logo +
+           auth-panel's email/password form) wraps onto more lines the narrower the screen gets,
+           signed out most of all — a logged-out form is wider than the signed-in "email + Sign
+           out" line, so it wraps first. Measured nav height, signed out, with a headless browser:
+           173px below 640px wide, 93px from 640–767px, 57px from 768px up (signed in is shorter at
+           every width, so it never needs more clearance than this). Each offset below is that
+           height plus the app's usual 16px gap. It sits below the save-status popover's z-40: the
+           popover's own offsets are tuned to clear this row in turn — see that component. -->
+      <div class="pointer-events-none fixed inset-x-0 top-[189px] z-30 mx-auto flex max-w-[1920px] justify-end px-4 sm:top-[109px] sm:px-6 md:top-[73px] lg:px-8">
+        <div class="pointer-events-auto flex flex-wrap items-center justify-end gap-2 rounded-2xl border border-slate-200 bg-white/95 p-1.5 shadow-md backdrop-blur-sm">
         <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50" [disabled]="!canGoBack" (click)="copyFromPreviousMonth()" title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.">
-          <span aria-hidden="true">←</span> Copy from previous month
+          <span aria-hidden="true">←</span> Copy previous month
         </button>
         <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-white" [disabled]="!hasAmounts" (click)="clearAll()" title="Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month's figure. Nothing is saved until you press Save month.">
           Clear all
@@ -175,7 +192,7 @@ class DragReorder<TId> {
           <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoForward" (click)="nextMonth()" title="Go to the month after this one (right arrow key). Save or discard your changes first." aria-label="Next month">→</button>
         </div>
         </div>
-      </header>
+      </div>
 
       <app-save-status-popover
         [dirty]="dirty"
@@ -846,7 +863,9 @@ export class MonthWorkspaceComponent implements DoCheck {
    * by editing an earlier month.
    */
   protected setPotStart(account: Account, pounds: number): void {
-    ensureAccountPot(this.state, account);
+    // Forced: typing a starting balance is a deliberate request for a pot to exist, even on an
+    // account with no Deposit line yet to link it to (see `ensureAccountPot`).
+    ensureAccountPot(this.state, account, true);
     const pot = this.accountPot(account);
     if (pot) {
       pot.base = pounds;
@@ -861,7 +880,8 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   protected setPotRate(account: Account, percent: number): void {
-    ensureAccountPot(this.state, account);
+    // Forced: same reasoning as `setPotStart` — typing a rate is a deliberate request for the pot.
+    ensureAccountPot(this.state, account, true);
     const pot = this.accountPot(account);
     if (pot) {
       const rate = Number(percent);
@@ -1127,7 +1147,9 @@ export class MonthWorkspaceComponent implements DoCheck {
    * once, since the pot belongs to the whole account rather than to any single line.
    */
   protected createPot(account: Account): void {
-    ensureAccountPot(this.state, account);
+    // Forced: this button is only enabled when `hasPot(account)` is false, so it must always
+    // succeed — including on an account with no Deposit line yet (see `ensureAccountPot`).
+    ensureAccountPot(this.state, account, true);
     const key = depositBalanceKey(account.id);
     for (const transfer of this.depositLinesFor(account)) transfer.countsToward = key;
     this.markChanged();
@@ -1840,7 +1862,7 @@ export class MonthWorkspaceComponent implements DoCheck {
       // Balances carry forward, and so does plain income, but no amount that moved a total does:
       // an expense, or an income box pointed at a pot, is this month's own. Its movement is
       // already inside the balance carried across, so bringing the amount over would apply it
-      // twice. "Copy from previous month" is the explicit way to carry figures over.
+      // twice. "Copy previous month" is the explicit way to carry figures over.
       this.carryBalances(next, totals, this.snapshots.get(nextKey));
       for (const e of next.entries) if (!carriesToNextMonth(e)) e.amount = 0;
       this.snapshots.set(nextKey, next);
@@ -1848,7 +1870,7 @@ export class MonthWorkspaceComponent implements DoCheck {
 
     // Nothing else is touched. A month that already exists is its own: the lines it holds, and the
     // ones the user has added to it, are not replaced by the month being saved here. Only a month
-    // that does not exist yet is built from this one, just above, and "Copy from previous month"
+    // that does not exist yet is built from this one, just above, and "Copy previous month"
     // is how figures are brought across on purpose.
   }
 

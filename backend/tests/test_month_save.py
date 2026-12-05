@@ -411,6 +411,51 @@ def test_removing_an_account_still_used_by_an_earlier_month_keeps_its_row(db) ->
     assert db.get(Account, monzo_id) is not None  # November's history still needs it
 
 
+def test_removing_an_account_a_custom_field_still_defaults_to_does_not_crash_a_later_save(
+    db,
+) -> None:
+    """The reported bug: once every month's own entry for an account is gone, a later, unrelated
+    month's save deleted that account outright — even though its archived custom field still
+    named it as `default_account_id`, a real foreign key. That raised an IntegrityError that
+    permanently jammed the outbox (see `_delete_unreferenced_accounts`), not just this one save."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+    first = month_payload()
+    first["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    first["entries"].append(
+        {
+            "kind": "expense",
+            "key": "c_monzo_spend",
+            "label": "Monzo spend",
+            "amountPence": 500,
+            "accountId": str(monzo_id),
+            "isCustom": True,
+        }
+    )
+    key = submit_and_apply(db, user_id, first)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=first)
+    db.commit()
+
+    # November itself drops Monzo and its entry. The field survives, archived, still naming
+    # Monzo as its default account — Monzo's row survives too, since this same save's own
+    # about-to-be-replaced November entry still counts as "used" at the point it is checked.
+    without_monzo = month_payload(revision=2)
+    key = submit_and_apply(db, user_id, without_monzo)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=without_monzo)
+    db.commit()
+
+    # December is a different, unrelated month: nothing left anywhere references Monzo except
+    # the archived field's default_account_id. Saving it must not crash.
+    dec = month_payload(month="2026-12-01", revision=1)
+    key = submit_and_apply(db, user_id, dec)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
+    db.commit()
+
+    assert db.get(Account, monzo_id) is not None
+    field = db.scalar(select(UserField).where(UserField.key == "c_monzo_spend"))
+    assert field is not None and field.archived and field.default_account_id == monzo_id
+
+
 def _deposit(key: str, account: uuid.UUID, source: uuid.UUID, pence: int = 0) -> dict:
     return {
         "kind": "transfer",

@@ -279,6 +279,25 @@ describe('ensureAccountPot', () => {
     expect(state.balances.some((b) => b.key === depositBalanceKey(CREDIT))).toBe(false);
   });
 
+  it('forced, creates the pot even with no Deposit line to wait for — "Create a pot" and typing a starting balance must always succeed', () => {
+    const state: MonthState = { ...structuredClone(month), accounts: [month.accounts[0], account()], balances: [] };
+    ensureAccountPot(state, account(), true);
+    const pot = depositBalanceKey(CREDIT);
+    expect(state.balances.find((b) => b.key === pot)).toEqual({ key: pot, label: 'Trading 212', base: 0, baseManual: true, annualRate: 0 });
+  });
+
+  it('forced, still links every Deposit line already on the account, same as the unforced path', () => {
+    const state: MonthState = {
+      ...structuredClone(month),
+      accounts: [month.accounts[0], account()],
+      entries: [...structuredClone(month.entries), transfer(CREDIT, 0, MAIN)],
+      balances: [],
+    };
+    ensureAccountPot(state, account(), true);
+    const pot = depositBalanceKey(CREDIT);
+    expect(state.entries.find((e) => e.kind === 'transfer')?.countsToward).toBe(pot);
+  });
+
   it('gives a spending account its pot straight away, with no funder to wait for', () => {
     const state: MonthState = { ...structuredClone(month), accounts: [month.accounts[0], { ...account(), kind: 'current' }], balances: [] };
     ensureAccountPot(state, { ...account(), kind: 'current' });
@@ -836,6 +855,34 @@ describe('shiftLaterMonths', () => {
     expect(calculateMonth(december).balancesFinalPence[potKey]).toBe(10000); // 50 carried + its own 50, in pence
   });
 
+  it("reaches an already-saved later month with a brand new account's own pot, bringing the account along so it actually shows", () => {
+    const NEW_ACCOUNT = 'nest';
+    const NEW_POT = depositBalanceKey(NEW_ACCOUNT);
+    const before = { ...month, month: '2026-11' }; // `nest` does not exist yet
+    const after: MonthState = {
+      ...before,
+      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Nest egg', kind: 'savings' }],
+      entries: [...before.entries, transfer(NEW_ACCOUNT, 0, MAIN, NEW_POT)],
+      balances: [...before.balances, { key: NEW_POT, label: 'Nest egg', base: 250, baseManual: true, annualRate: 0 }],
+    };
+    // December already exists (already saved) and has no idea this account exists yet.
+    const december = { ...structuredClone(month), month: '2026-12' };
+    expect(december.accounts.some((a) => a.id === NEW_ACCOUNT)).toBe(false);
+
+    shiftLaterMonths([december], before, after);
+
+    // The account itself has to travel with its pot: `accounts` is what the account cards render
+    // from, so a pot with no account behind it in this month's own state is invisible on screen,
+    // even though its entry and balance are right there underneath.
+    expect(december.accounts.some((a) => a.id === NEW_ACCOUNT)).toBe(true);
+    const decPot = december.balances.find((b) => b.key === NEW_POT);
+    expect(decPot).toBeDefined();
+    expect(decPot!.base).toBe(250); // what November finished the pot at
+    const decEntry = december.entries.find((e) => e.key === transferEntryKey(NEW_ACCOUNT));
+    expect(decEntry).toBeDefined();
+    expect(decEntry!.amount).toBe(0);
+  });
+
   it("shifts a reducing pot (a credit-kind account) the opposite way to the payment", () => {
     const before = { ...month, month: '2026-12' };
     const after: MonthState = {
@@ -1056,7 +1103,7 @@ describe('a month that already exists keeps its own lines', () => {
   });
 });
 
-describe('copy from previous month', () => {
+describe('copy previous month', () => {
   /** Last month, with a second income box and a custom expense the user added by hand. */
   const previous = (): MonthState => {
     const last = structuredClone({ ...month, month: '2026-10' });
@@ -1111,15 +1158,27 @@ describe('copy from previous month', () => {
     expect(current.entries.find((e) => e.key === 'savings')!.accountId).toBe('savings-account');
   });
 
-  it('keeps a line only this month has, and leaves the carried balances alone', () => {
+  it('is a full resync, not a merge: drops a line only this month has, but leaves the carried balances alone', () => {
     const current = emptied();
     current.entries.push({ kind: 'income', key: 'c_bonus1', label: 'Bonus', amount: 250, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null });
     current.balances = current.balances.map((b) => ({ ...b, base: 1234 }));
 
     fillFromMonth(current, previous());
 
-    expect(current.entries.find((e) => e.key === 'c_bonus1')!.amount).toBe(250);
+    expect(current.entries.find((e) => e.key === 'c_bonus1')).toBeUndefined();
     expect(current.balances.map((b) => b.base)).toEqual([1234, 1234, 1234]);
+  });
+
+  it('drops a box that this month only has because an earlier carry-forward planted it, once the previous month deletes and saves without it — the reported bug', () => {
+    // This month already carries a stale "Netflix" box from before it was ever removed upstream.
+    const current = emptied();
+    current.entries.push({ kind: 'expense', key: 'c_netflix1', label: 'Netflix', amount: 0, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null });
+    // The previous month no longer has it: the user deleted it there and saved.
+    const last = previous();
+
+    fillFromMonth(current, last);
+
+    expect(current.entries.find((e) => e.key === 'c_netflix1')).toBeUndefined();
   });
 });
 
