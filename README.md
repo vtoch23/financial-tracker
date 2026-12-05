@@ -17,9 +17,11 @@ job      subscription --> inbox claim, stale-revision guard, replace entries/bal
 Angular  polls GET /api/commands/{id}  (pending -> succeeded)
 ```
 
-- **Custom fields are rows, not columns**: `month_entries` has `key`, `label`, `is_custom`, `account_id`, `amount_pence`. Adding a field never needs a migration.
+- **Custom fields are rows, not columns**: `month_entries` has `kind`, `key`, `label`, `is_custom`, `account_id`, `amount_pence`. Adding a field never needs a migration.
 - Money is integer pence. A saved month is never rewritten by carry-forward.
-- An account can be **funded from** another: it shows a read-only "Move to here" equal to its own expenses, and the funding account shows "Move to <name>". Transfers never change month totals.
+- An account can be **funded from** any other: it shows a read-only "Move to here" equal to everything it has to cover, and the funding account shows what is left to move. Chains are allowed (current -> card -> savings pot) and each link's transfer grows by what it passes on; only a loop is refused. Transfers never change month totals.
+- A **savings account takes money-in lines** (`kind = 'deposit'`): named pots that say how the month's saving was split up inside the account holding it. The Savings expense is the saving and the only thing that feeds the Savings total, so a deposit takes nothing off the month — counting it would take the same money off twice. What it feeds instead is that account's own carried total, `month_balances.key = 'deposits_<account id>'`, shown in Month totals as "&lt;account name&gt; total": it starts at what last month finished at (or a figure typed with **Edit start**), this month's lines add to it, and it carries on month after month like any other pot. No migration was needed for it — the key is free-form.
+- Expenses are **dragged by their handle** between accounts and into any order (Alt + arrow keys without a mouse); the order is the `position` the payload sends. **Clear all** zeroes every amount and leaves each total at the figure the month started from. A **6 months overview** reads six months of totals side by side, and the **i** button explains the whole page.
 - Register/login are synchronous (JWT returned immediately) and publish `user.registered` / `user.logged_in` as side-effect events.
 
 ## Run locally

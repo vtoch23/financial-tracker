@@ -1,4 +1,9 @@
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# backend/app/config.py -> the repository root, where .env lives.
+_ROOT_ENV = Path(__file__).resolve().parents[2] / ".env"
 
 
 class Settings(BaseSettings):
@@ -29,7 +34,12 @@ class Settings(BaseSettings):
     feature_user_registered_enabled: bool = True
     feature_user_logged_in_enabled: bool = True
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # The root .env is found wherever a command is run from, so `make migrate` (which starts in
+    # backend/) reads the same settings as the API and does not quietly fall back to the defaults
+    # above and migrate some other database. A .env beside the command still wins over it.
+    model_config = SettingsConfigDict(
+        env_file=(_ROOT_ENV, ".env"), env_file_encoding="utf-8", extra="ignore"
+    )
 
 
 settings = Settings()

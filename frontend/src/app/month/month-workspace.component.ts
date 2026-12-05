@@ -1,24 +1,67 @@
-import { CurrencyPipe } from '@angular/common';
 import { Component, DoCheck, HostListener, effect, inject, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 
 import { ActionService } from '../core/services/action.service';
-import { LINKED_EXPENSES, MonthTotals, accountTotals, calculateMonth, shiftLaterMonths, toSignedPence } from './month-calc';
+import { ConfirmDialogComponent } from './confirm-dialog.component';
+import { InfoDialogComponent } from './info-dialog.component';
+import { MonthOption, MonthPickerDropdownComponent } from './month-picker-dropdown.component';
+import { SaveStatusPopoverComponent } from './save-status-popover.component';
+import {
+  MonthTotals,
+  accountTotals,
+  applyLayout,
+  balanceDirection,
+  calculateMonth,
+  carriesToNextMonth,
+  defaultExpenseLink,
+  ensureAccountPot,
+  formatMoney,
+  fundingSources,
+  fundingWouldLoop,
+  isInterestBearing,
+  clearAmounts,
+  fillFromMonth,
+  monthlyInterestPence,
+  moveAccount,
+  moveDeposit,
+  moveExpense,
+  rebaseFromPreviousMonths,
+  shiftLaterMonths,
+  syncCustomPotBalances,
+  syncDepositBalances,
+  syncExpensePotLinks,
+  toPence,
+  toSignedPence,
+} from './month-calc';
 import { buildMonthPayload } from './month-payload';
+import { NgTemplateOutlet } from '@angular/common';
 import {
   ACCOUNT_KINDS,
   Account,
+  AccountKind,
   Balance,
+  BalanceDirection,
+  DEPOSIT_ACCOUNT_KINDS,
   Entry,
   EntryKind,
   MonthState,
+  POT_ACCOUNT_KINDS,
+  SPENDING_POT_KINDS,
   cloneMonth,
   createEmptyMonth,
   customKey,
+  customPotKey,
+  customPotOwner,
+  depositBalanceKey,
+  isCustomPotBalance,
+  isDepositBalance,
   monthLabel,
+  monthShortLabel,
   newId,
   shiftMonth,
+  transferEntryKey,
 } from './month.model';
+import { OverviewColumn, OverviewDialogComponent, OverviewRow } from './overview-dialog.component';
 
 type SaveState = 'idle' | 'saving' | 'done' | 'error';
 
@@ -27,62 +70,175 @@ function todayKey(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+/**
+ * One dragged item's state, shared by the three near-identical reorderings below it (accounts,
+ * expenses, Deposit lines): which id is being dragged, which id it would land before, and — where
+ * the draggable items are split into several lists, one per account — which list it would land
+ * last in. `TId` is whatever identifies an item: an account id, or an entry's own key.
+ */
+class DragReorder<TId> {
+  draggingId: TId | null = null;
+  dropBeforeId: TId | null = null;
+  dropListId: TId | null = null;
+
+  /** The dragged item dims; the one it would land before gets a ring. */
+  boxClass(id: TId): string {
+    const dragging = this.draggingId === id ? ' opacity-40' : '';
+    const landing = this.dropBeforeId === id ? ' ring-2 ring-indigo-400' : '';
+    return dragging + landing;
+  }
+
+  start(event: DragEvent, id: TId, label: string, box: HTMLElement): void {
+    this.draggingId = id;
+    const data = event.dataTransfer;
+    if (!data) return;
+    data.effectAllowed = 'move';
+    data.setData('text/plain', label);
+    data.setDragImage(box, 16, box.offsetHeight / 2);
+  }
+
+  end(): void {
+    this.draggingId = null;
+    this.dropBeforeId = null;
+    this.dropListId = null;
+  }
+
+  /** Over a specific item: the dragged one would take its place, pushing it along.
+   * `stopPropagation` keeps a wrapping "land last in this list" zone from also claiming the drop. */
+  overItem(event: DragEvent, id: TId): void {
+    if (!this.draggingId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.dropBeforeId = id;
+    this.dropListId = null;
+  }
+
+  /** Over the wider drop zone (a whole list, or the grid): the dragged item would land last there. */
+  overZone(event: DragEvent, zoneId?: TId): void {
+    if (!this.draggingId) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    this.dropListId = zoneId ?? null;
+    this.dropBeforeId = null;
+  }
+
+  /** Guards a drop handler: true, having already called `preventDefault` (and `stopPropagation`
+   * when asked), only when something of this reorder is actually being dragged. */
+  drop(event: DragEvent, stopPropagation: boolean): boolean {
+    if (!this.draggingId) return false;
+    event.preventDefault();
+    if (stopPropagation) event.stopPropagation();
+    return true;
+  }
+}
+
 @Component({
   selector: 'app-month-workspace',
   standalone: true,
-  imports: [FormsModule, CurrencyPipe],
+  imports: [
+    FormsModule,
+    NgTemplateOutlet,
+    ConfirmDialogComponent,
+    InfoDialogComponent,
+    OverviewDialogComponent,
+    SaveStatusPopoverComponent,
+    MonthPickerDropdownComponent,
+  ],
   template: `
     <main class="mx-auto max-w-[1920px] px-4 py-4 sm:px-6 lg:px-8">
-      <header class="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <header class="mb-4 flex flex-wrap items-center gap-3">
         <div>
           <p class="text-[10px] font-bold uppercase tracking-[0.2em] text-indigo-600">Monthly budget</p>
           <h1 class="text-2xl font-black tracking-tight text-slate-950">My finances</h1>
         </div>
-
-        <div class="flex items-center gap-2">
-        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100" (click)="copyToNextMonth()" title="Copies every amount in this month into next month, replacing what is there. Nothing is saved until you press Save month.">
-          Copy to next month <span aria-hidden="true">→</span>
-        </button>
-        <div class="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
-          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoBack" (click)="previousMonth()" aria-label="Previous month">←</button>
-          <div class="min-w-[138px] text-center">
-            <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Viewing</p>
-            <p class="text-sm font-black text-slate-800">{{ label }}</p>
-          </div>
-          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoForward" (click)="nextMonth()" aria-label="Next month">→</button>
-        </div>
-        </div>
       </header>
 
-      <div class="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
-        <div class="space-y-4">
+      <!-- Pinned below app-root's own <nav> (the "Finance" logo + sign-in/sign-out panel), right
+           edge matching main's own mx-auto/max-w/px, so it stays reachable while the page under it
+           scrolls. Plain "sticky" can't do this: sticky is bounded by its containing block, and
+           that block here would be the header above, which (unlike the accounts-grid aside further
+           down, whose sibling column spans the full page) is only ever one row tall — the row
+           would scroll away with it after a few pixels, so this uses "fixed" instead.
+           The top offset isn't a round Tailwind step: <nav> is itself in normal flow (not fixed),
+           so at scroll position 0 it sits above everything, and its own flex-wrap row (logo +
+           auth-panel's email/password form) wraps onto more lines the narrower the screen gets,
+           signed out most of all — a logged-out form is wider than the signed-in "email + Sign
+           out" line, so it wraps first. Measured nav height, signed out, with a headless browser:
+           173px below 640px wide, 93px from 640–767px, 57px from 768px up (signed in is shorter at
+           every width, so it never needs more clearance than this). Each offset below is that
+           height plus the app's usual 16px gap. It sits below the save-status popover's z-40: the
+           popover's own offsets are tuned to clear this row in turn — see that component. -->
+      <div class="pointer-events-none fixed inset-x-0 top-[189px] z-30 mx-auto flex max-w-[1920px] justify-end px-4 sm:top-[109px] sm:px-6 md:top-[73px] lg:px-8">
+        <div class="pointer-events-auto flex flex-wrap items-center justify-end gap-2 rounded-2xl border border-slate-200 bg-white/95 p-1.5 shadow-md backdrop-blur-sm">
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50" [disabled]="!canGoBack" (click)="copyFromPreviousMonth()" title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.">
+          <span aria-hidden="true">←</span> Copy previous month
+        </button>
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-white" [disabled]="!hasAmounts" (click)="clearAll()" title="Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month's figure. Nothing is saved until you press Save month.">
+          Clear all
+        </button>
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 text-xs font-bold text-rose-700 shadow-sm hover:bg-rose-50" (click)="requestReset()" title="Wipes this month back to a brand-new one — every account, income and expense box gone, replaced with the defaults a new month starts with — and saves that straight away, deleting what this month held in the database. This cannot be undone with Discard.">
+          Reset month
+        </button>
+        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100" (click)="openOverview()" title="Opens six months of totals side by side, with arrows to scroll a month at a time.">
+          6 months overview
+        </button>
+        <button type="button" class="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white text-base font-black italic text-indigo-700 shadow-sm hover:bg-slate-100" (click)="infoOpen = true" title="How this works: saving, months, accounts, expenses and totals" aria-label="How this works">
+          i
+        </button>
+        <div class="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoBack" (click)="previousMonth()" title="Go to the month before this one (left arrow key). Save or discard your changes first." aria-label="Previous month">←</button>
+          <app-month-picker-dropdown [label]="label" [currentKey]="currentKeyView" [months]="savedMonthOptions" (pick)="pickMonth($event)" />
+          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoForward" (click)="nextMonth()" title="Go to the month after this one (right arrow key). Save or discard your changes first." aria-label="Next month">→</button>
+        </div>
+        </div>
+      </div>
+
+      <app-save-status-popover
+        [dirty]="dirty"
+        [status]="status"
+        [blockedMessage]="blockedMessage"
+        [saveMessage]="saveMessage"
+        [saveState]="saveState"
+        (discard)="discardChanges()"
+        (save)="saveMonth()"
+      />
+
+      <div class="space-y-4">
           <!-- Income: its own section, not part of any account -->
-          <section class="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm" aria-labelledby="income-heading">
-            <div class="mb-2 flex items-center justify-between">
+          <section class="rounded-2xl border border-slate-200 bg-white p-2.5 shadow-sm" aria-labelledby="income-heading">
+            <div class="mb-1.5 flex items-center justify-between">
               <h2 id="income-heading" class="text-sm font-black text-slate-900">Income</h2>
-              <button type="button" class="flex h-8 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addIncome()">
+              <button type="button" class="flex h-7 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addIncome()" title="Adds an income box you can name yourself — a bonus, a refund, a second job. It counts toward Total income, and can be pointed at one of the totals on the right.">
                 <span class="text-base leading-none">+</span> Income
               </button>
             </div>
-            <div class="grid gap-2 [grid-template-columns:repeat(auto-fill,minmax(300px,1fr))]">
+            <div class="grid gap-1.5 [grid-template-columns:repeat(auto-fill,minmax(280px,1fr))]">
               @for (entry of incomeEntries; track entry.key) {
-                <div class="rounded-xl border px-2.5 py-1.5 focus-within:ring-2 focus-within:ring-indigo-100" [class]="entry.isCustom ? 'border-dashed border-indigo-300 bg-indigo-50/30' : 'border-emerald-200 bg-emerald-50/50'">
-                  <div class="flex h-8 items-center gap-2">
+                <div class="rounded-xl border px-2 py-1.5 focus-within:ring-2 focus-within:ring-indigo-100" [class]="entry.isCustom ? 'border-dashed border-indigo-300 bg-indigo-50/30' : 'border-emerald-200 bg-emerald-50/50'">
+                  <div class="mb-1 flex items-center gap-2">
                     @if (entry.isCustom) {
                       <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Custom field name" />
                     } @else {
                       <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-emerald-800">{{ entry.label }}</span>
                     }
+                    <button type="button" class="h-5 w-5 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label" [attr.title]="'Removes the ' + entry.label + ' income box from this month'">×</button>
+                  </div>
+                  <div class="flex h-7 items-center gap-2">
                     <span class="text-sm font-bold text-slate-400">£</span>
-                    <input class="w-24 border-0 bg-transparent text-right text-lg font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
-                    @if (entry.isCustom) {
-                      <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label">×</button>
-                    }
+                    <input class="w-20 border-0 bg-transparent text-right text-base font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
                   </div>
                   @if (state.accounts.length > 1) {
                     <label class="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Paid into
                       <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600" [(ngModel)]="entry.accountId" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' paid into account'">
                         @for (a of state.accounts; track a.id) { <option [ngValue]="a.id">{{ a.name }}</option> }
+                      </select>
+                    </label>
+                  }
+                  @if (entry.isCustom) {
+                    <label class="mt-0.5 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Counts toward
+                      <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600" [ngModel]="incomeTotalValue(entry)" (ngModelChange)="setIncomeTotal(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="This income always counts toward Total income. Pick a total here to also have it add to, or take off, one of the totals on the right — a refund can pay the credit card down.">
+                        @for (o of incomeTotalOptions; track o.value) { <option [value]="o.value">{{ o.label }}</option> }
                       </select>
                     </label>
                   }
@@ -93,149 +249,285 @@ function todayKey(): string {
 
           <!-- Accounts: what goes in and what comes out of each -->
           <section aria-labelledby="accounts-heading">
-            <div class="mb-2 flex items-center justify-between">
-              <h2 id="accounts-heading" class="text-sm font-black text-slate-900">Accounts</h2>
-              <button type="button" class="flex h-8 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700" (click)="addAccount()">
-                <span class="text-base leading-none">+</span> Account
-              </button>
+            <h2 id="accounts-heading" class="mb-2 text-sm font-black text-slate-900">Accounts</h2>
+
+            <!-- An explicit single-column base matters, not just cosmetically: Tailwind's
+                 grid-cols-N utilities use a minmax(0, 1fr) track, but the bare "grid" utility with
+                 no column count leaves the single implicit column sized to its content's
+                 min-content width (no minmax(0, …) safety) — wide enough to overflow the
+                 viewport on a narrow phone, since an account card's rows do not shrink that far. -->
+            <!-- The pots aside is a flex sibling of the accounts grid, not a fourth grid column:
+                 inside one grid, "sticky" only has room to move within its own grid row, which at
+                 sm:grid-cols-2 pairs it with just the Credit column — a row no taller than the
+                 shorter of the two, so it has nowhere to stick while Spending/Savings scroll past
+                 in the row above. As a sibling of the whole accounts grid, its containing block is
+                 the full-height flex row, so it stays pinned for as long as that is taller than it. -->
+            <div class="flex flex-col items-start gap-4 sm:flex-row">
+            <div class="grid min-w-0 flex-1 grid-cols-1 items-start gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              <div class="rounded-2xl bg-sky-50/70 p-2.5" aria-labelledby="spending-heading">
+                <div class="mb-2 flex items-center justify-between">
+                  <h3 id="spending-heading" class="text-sm font-black uppercase tracking-wide text-sky-700">Spending accounts</h3>
+                  <button type="button" class="flex h-7 items-center gap-1 rounded-lg border border-sky-200 bg-white px-2 text-[11px] font-bold text-sky-700 shadow-sm hover:bg-sky-100" (click)="addAccount('current')" title="Adds another spending account — a current or cash account, with its own starting balance.">
+                    <span class="text-sm leading-none">+</span> Account
+                  </button>
+                </div>
+                <div class="flex flex-col gap-2" (dragover)="overAccountsGrid($event)" (drop)="dropOnAccountsGrid($event)">
+                  @for (account of spendingAccounts; track account.id) {
+                    <ng-container *ngTemplateOutlet="accountCard; context: { $implicit: account }" />
+                  } @empty {
+                    <p class="text-[11px] text-sky-700/60">No spending accounts yet</p>
+                  }
+                </div>
+              </div>
+
+              <div class="rounded-2xl bg-emerald-50/70 p-2.5" aria-labelledby="savings-heading">
+                <div class="mb-2 flex items-center justify-between">
+                  <h3 id="savings-heading" class="text-sm font-black uppercase tracking-wide text-emerald-700">Savings and Investments</h3>
+                  <button type="button" class="flex h-7 items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2 text-[11px] font-bold text-emerald-700 shadow-sm hover:bg-emerald-100" (click)="addAccount('savings')" title="Adds another savings account — a savings or investments account, with its own pot in Monthly total pots.">
+                    <span class="text-sm leading-none">+</span> Account
+                  </button>
+                </div>
+                <div class="flex flex-col gap-2" (dragover)="overAccountsGrid($event)" (drop)="dropOnAccountsGrid($event)">
+                  @for (account of savingsAccounts; track account.id) {
+                    <ng-container *ngTemplateOutlet="accountCard; context: { $implicit: account }" />
+                  } @empty {
+                    <p class="text-[11px] text-emerald-700/60">No savings accounts yet</p>
+                  }
+                </div>
+              </div>
+
+              <div class="rounded-2xl bg-rose-50/70 p-2.5" aria-labelledby="credit-heading">
+                <div class="mb-2 flex items-center justify-between">
+                  <h3 id="credit-heading" class="text-sm font-black uppercase tracking-wide text-rose-700">Credit accounts</h3>
+                  <button type="button" class="flex h-7 items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 text-[11px] font-bold text-rose-700 shadow-sm hover:bg-rose-100" (click)="addAccount('credit')" title="Adds another credit account — a credit card, loan or mortgage, with its own pot in Monthly total pots.">
+                    <span class="text-sm leading-none">+</span> Account
+                  </button>
+                </div>
+                <div class="flex flex-col gap-2" (dragover)="overAccountsGrid($event)" (drop)="dropOnAccountsGrid($event)">
+                  @for (account of creditAccounts; track account.id) {
+                    <ng-container *ngTemplateOutlet="accountCard; context: { $implicit: account, compact: true }" />
+                  } @empty {
+                    <p class="text-[11px] text-rose-700/60">No credit accounts yet</p>
+                  }
+                </div>
+              </div>
+
             </div>
 
-            <div class="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(300px,1fr))]">
-              @for (account of state.accounts; track account.id) {
-                <article class="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm" [attr.aria-label]="account.name + ' account'">
-                  <div class="mb-2 flex items-center gap-2">
+              <aside class="w-full sm:sticky sm:top-4 sm:w-72 sm:shrink-0">
+                <section class="overflow-hidden rounded-2xl border border-indigo-200 bg-indigo-50/60 shadow-md" aria-label="Monthly total pots">
+                  <div class="border-b border-indigo-200 px-3 py-2"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-indigo-500">Monthly total pots</p></div>
+                  <dl class="px-3 pb-2.5">
+                    <div class="divide-y divide-slate-100">
+                      <div class="flex items-center justify-between py-2" title="Every income box, across every account."><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-base font-black text-slate-950">{{ money(totals.incomePence) }}</dd></div>
+                      <div class="flex items-center justify-between py-2" title="Every expense line, across every account, plus any income earmarked for a total — that counts once in and once back out. Money moved between your own accounts with Deposit is never in this figure; see In, Out and Remaining on the accounts above."><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-base font-black text-slate-950">{{ money(totals.outgoingPence) }}</dd></div>
+                    </div>
+
+                    <div class="mt-2 space-y-1.5">
+                    @for (b of orderedBalances; track b.key) {
+                      <div class="rounded-xl p-2.5" [class]="potCategoryClass(b)">
+                        <div class="flex items-center justify-between gap-1">
+                          <dt class="text-xs font-semibold text-slate-500" [attr.title]="totalHint(b)">{{ totalLabel(b) }}</dt>
+                          <div class="flex items-center gap-1">
+                            @if (!isDepositTotal(b)) {
+                              <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b)" title="Type the amount this total starts the month at. It stays as you typed it.">Edit starting balance</button>
+                            }
+                            <button type="button" class="h-5 w-5 shrink-0 rounded-md text-sm leading-none text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeTotal(b)" [attr.aria-label]="'Remove ' + b.label + ' total'" [attr.title]="removeTotalHint(b)">×</button>
+                          </div>
+                        </div>
+                        <dd class="mt-1 text-right text-base font-black" [class]="totalColour(b)">
+                          @if (isDepositTotal(b) || !isEditing(b)) {
+                            {{ money(finalOf(b)) }}
+                          } @else {
+                            <span class="mr-1 text-sm">£</span>
+                            <input class="w-24 border-b border-slate-300 bg-transparent text-right text-base font-black outline-none" type="number" step="0.01" [(ngModel)]="draft" (keyup.enter)="saveEdit(b)" (keyup.escape)="cancelEdit()" [attr.aria-label]="'New starting ' + totalLabel(b)" />
+                            <button type="button" class="ml-2 rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white" (click)="saveEdit(b)" title="Uses this as the amount the total starts the month at. Pressing Enter in the box does the same.">Save</button>
+                            <button type="button" class="ml-1 h-6 w-6 rounded-md text-sm text-slate-400 hover:bg-slate-100" (click)="cancelEdit()" aria-label="Cancel edit" title="Leaves the starting amount as it was (Esc)">×</button>
+                          }
+                        </dd>
+                        <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400" data-testid="starts-at">
+                          Previous month {{ money(startOf(b)) }}
+                          @if (!isDepositTotal(b) && b.baseManual) {
+                            · set by you
+                            <button type="button" class="font-bold text-indigo-600 hover:underline" (click)="useCarriedForward(b)" title="Go back to starting from last month's total">use last month's total</button>
+                          }
+                        </p>
+
+                        <!-- What this month's Deposit, or an accumulating expense, added to the total -->
+                        @if (addedDisplayOf(b) !== 0) {
+                          <p class="mt-0.5 text-right text-[10px] font-semibold text-emerald-700" data-testid="deposit-added">{{ money(addedDisplayOf(b)) }} in this month</p>
+                        }
+
+                        <!-- What a payment actually took off, once the month's interest is covered -->
+                        @if (interestOf(b) > 0) {
+                          <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-500" data-testid="interest-split">
+                            <span class="text-amber-700">interest {{ money(interestOf(b)) }}</span>
+                            ·
+                            <span [class]="capitalOf(b) > 0 ? 'text-emerald-700' : 'text-rose-600'">{{ money(capitalOf(b)) }} off</span>
+                            of {{ money(paidOf(b)) }} paid
+                          </p>
+                        }
+
+                        @if (chargesInterest(b)) {
+                          <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400" [attr.title]="rateHint(b)">
+                            @if (b.annualRate > 0) { {{ b.annualRate }}% a year } @else { no interest rate set }
+                          </p>
+                        }
+                      </div>
+                    }
+                    </div>
+                  </dl>
+                </section>
+              </aside>
+            </div>
+          </section>
+
+        <ng-template #accountCard let-account let-compact="compact">
+          <article #accountBox class="rounded-2xl border border-slate-200 bg-white p-2.5 shadow-sm" [class]="accountBoxClass(account) + (compact && !isCollapsed(account) ? ' min-h-[152px]' : '')" [attr.aria-label]="account.name + ' account'" (dragover)="overAccountBox($event, account)" (drop)="dropOnAccountBox($event, account)">
+                  <div class="mb-1.5 flex items-center gap-1.5">
+                    @if (state.accounts.length > 1) {
+                      <button type="button" draggable="true" class="h-6 w-4 shrink-0 cursor-grab text-sm leading-none text-slate-300 hover:text-slate-600 focus:text-slate-600 focus:outline-none" (dragstart)="startAccountDrag($event, account, accountBox)" (dragend)="endAccountDrag()" (keydown)="onAccountHandleKey($event, account)" [attr.aria-label]="'Move ' + account.name" [attr.title]="accountDragHint(account)">⠿</button>
+                    }
+                    <button type="button" class="flex h-7 w-7 shrink-0 items-center justify-center text-slate-500 hover:text-indigo-700" (click)="toggleCollapsed(account)" [attr.aria-expanded]="!isCollapsed(account)" [attr.aria-label]="(isCollapsed(account) ? 'Expand ' : 'Collapse ') + account.name" [attr.title]="(isCollapsed(account) ? 'Show' : 'Hide') + ' ' + account.name + '’s funding, money in and money out — In, Out and Remaining stay visible either way.'">
+                      <span class="inline-block text-xl font-black transition-transform" [class.-rotate-90]="isCollapsed(account)">▾</span>
+                    </button>
                     <input class="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1 text-sm font-black text-slate-900 outline-none hover:border-slate-200 focus:border-indigo-400" [(ngModel)]="account.name" (ngModelChange)="markChanged()" [attr.aria-label]="'Account name'" />
-                    <select class="h-7 rounded-lg border border-slate-200 bg-white px-1 text-[11px] font-semibold text-slate-600" [(ngModel)]="account.kind" (ngModelChange)="markChanged()" aria-label="Account type">
+                    <select class="h-6 rounded-lg border border-slate-200 bg-white px-1 text-[11px] font-semibold text-slate-600" [(ngModel)]="account.kind" (ngModelChange)="onAccountKindChange(account)" aria-label="Account type">
                       @for (k of kinds; track k.value) { <option [ngValue]="k.value">{{ k.label }}</option> }
                     </select>
                     @if (state.accounts.length > 1) {
-                      <button type="button" class="h-7 w-7 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeAccount(account.id)" [attr.aria-label]="'Remove ' + account.name">×</button>
+                      <button type="button" class="h-6 w-6 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeAccount(account.id)" [attr.aria-label]="'Remove ' + account.name" [attr.title]="removeAccountHint(account)">×</button>
                     }
                   </div>
 
-                  @if (state.accounts.length > 1) {
-                    <label class="mb-2 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Funded from
-                      <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600 disabled:opacity-50" [ngModel]="account.fundedBy" (ngModelChange)="setFunding(account, $event)" [disabled]="fundsOthers(account.id)" [attr.title]="fundsOthers(account.id) ? 'This account funds another one' : null" aria-label="Funded from">
-                        <option [ngValue]="null">Its own income</option>
-                        @for (o of fundingOptions(account); track o.id) { <option [ngValue]="o.id">{{ o.name }}</option> }
-                      </select>
-                    </label>
-                  }
-
-                  @if (account.fundedBy) {
-                    <div class="mb-2">
-                      <p class="mb-1 text-[10px] font-bold uppercase tracking-wider text-emerald-700">Money in</p>
-                      <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" [attr.title]="'Covers the expenses below, moved from ' + accountName(account.fundedBy)">
-                        <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Move to here</span>
-                        <span class="text-base font-black text-indigo-900" data-testid="transfer-in">{{ pounds(accountTotals(account.id).transferInPence) | currency:'GBP':'symbol':'1.0-2' }}</span>
-                      </div>
+                  @if (!isCollapsed(account)) {
+                  @if (takesPot(account)) {
+                    <div class="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <label class="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Starting balance
+                        <span class="text-xs font-bold text-slate-400">£</span>
+                        <input class="w-20 rounded-md border border-slate-200 bg-white px-1 py-0 text-right text-[11px] font-semibold normal-case tracking-normal text-slate-700 outline-none" type="number" step="0.01" [ngModel]="potStartOf(account)" (ngModelChange)="setPotStart(account, $event)" [attr.aria-label]="account.name + ' starting balance'" title="What this account already holds, before anything this month moves. Builds up its pot in Monthly total pots from here — always what you last typed, never silently moved by editing an earlier month." />
+                      </label>
+                      @if (account.kind === 'mortgage') {
+                        <label class="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Rate
+                          <input class="w-14 rounded-md border border-slate-200 bg-white px-1 py-0 text-right text-[11px] font-semibold normal-case tracking-normal text-slate-700 outline-none" type="number" min="0" max="100" step="0.01" [ngModel]="potRateOf(account)" (ngModelChange)="setPotRate(account, $event)" [attr.aria-label]="account.name + ' interest rate, percent a year'" title="The interest this mortgage charges a year. Each month's interest is the opening balance times a twelfth of it, and only what a Deposit leaves over comes off the debt." />%
+                        </label>
+                      }
+                      @if (!isSpendingAccount(account)) {
+                        <button type="button" class="rounded-md px-1.5 py-0.5 text-[10px] font-bold" [class]="hasPot(account) ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'" [disabled]="hasPot(account)" (click)="createPot(account)" [attr.aria-label]="(hasPot(account) ? account.name + ' already has a pot' : 'Create a pot for ' + account.name) + ' in Monthly total pots'" [attr.title]="hasPot(account) ? account.name + ' already has its own pot in Monthly total pots, fed by every Deposit line into it.' : 'Gives ' + account.name + ' its own pot in Monthly total pots, and links every Deposit line into it to feed it.'">{{ hasPot(account) ? 'In a pot' : 'Create a pot' }}</button>
+                      }
                     </div>
                   }
 
-                  <div class="mb-2">
+                  <div class="mb-1.5">
+                    <div class="mb-1 flex items-center justify-between">
+                      <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Money in</p>
+                      @if (state.accounts.length > 1) {
+                        <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addDepositLine(account)" [attr.title]="'Adds a Deposit line to ' + account.name + ', naming which account its money comes from.'">+ Deposit</button>
+                      }
+                    </div>
+                    <div class="space-y-1" [class]="depositDropList === account.id ? 'outline-dashed outline-2 outline-offset-2 outline-indigo-300 rounded-xl' : ''" (dragover)="overDepositList($event, account.id)" (drop)="dropOnDepositList($event, account.id)">
+                      @for (transfer of depositLinesFor(account); track transfer.key) {
+                        <div class="flex h-8 items-stretch gap-1">
+                          <div #depositBox class="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 focus-within:ring-2 focus-within:ring-indigo-100" [class]="depositClass(transfer)" [attr.title]="moveToHereHint(account, transfer)" (dragover)="overDepositEntry($event, transfer)" (drop)="dropOnDepositEntry($event, account.id, transfer)">
+                            @if (depositLinesFor(account).length > 1) {
+                              <button type="button" draggable="true" class="h-6 w-4 shrink-0 cursor-grab text-sm leading-none text-indigo-300 hover:text-indigo-600 focus:text-indigo-600 focus:outline-none" (dragstart)="startDepositDrag($event, transfer, depositBox)" (dragend)="endDepositDrag()" (keydown)="onDepositHandleKey($event, transfer, account)" [attr.aria-label]="'Move this Deposit line'" [attr.title]="depositDragHint()">⠿</button>
+                            }
+                            <span class="shrink-0 text-[11px] font-bold uppercase tracking-wider text-indigo-700">Deposit</span>
+                            <select class="min-w-0 flex-1 rounded-md border-0 bg-indigo-100/60 px-1 py-0 text-[11px] font-semibold normal-case tracking-normal text-indigo-800 outline-none" [ngModel]="transfer.sourceAccountId" (ngModelChange)="setDepositSource(transfer, $event)" [attr.aria-label]="'From account for the Deposit into ' + account.name" title="Which account this Deposit's money comes from. The only choice missing is one that would make a loop.">
+                              <option [ngValue]="null">From account…</option>
+                              @for (o of fundingOptions(account); track o.id) { <option [ngValue]="o.id">{{ o.name }}</option> }
+                            </select>
+                            <span class="text-sm font-bold text-indigo-400">£</span>
+                            <input class="w-16 border-0 bg-transparent text-right text-sm font-black text-indigo-900 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="transfer.amount" (ngModelChange)="markChanged()" [attr.aria-label]="'Deposit into ' + account.name" data-testid="transfer-in" />
+                            <button type="button" class="h-5 w-5 shrink-0 rounded-md text-indigo-400 hover:bg-white hover:text-rose-600" (click)="removeDepositLine(transfer.key)" aria-label="Remove this Deposit line" title="Removes this Deposit line from this month.">×</button>
+                          </div>
+                          @if (takesPot(account) && isSpendingAccount(account)) {
+                            <button type="button" class="w-20 shrink-0 rounded-lg px-1 text-[9px] leading-tight font-bold" [class]="isAccumulating(transfer) ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'" [disabled]="isAccumulating(transfer)" (click)="accumulate(transfer)" [attr.aria-label]="(isAccumulating(transfer) ? account.name + ' already has a pot' : 'Create a pot for ' + account.name) + ' in Monthly total pots'" [attr.title]="isAccumulating(transfer) ? account.name + ' already has its own pot in Monthly total pots, fed by this Deposit.' : 'Gives ' + account.name + ' its own pot in Monthly total pots, fed by this Deposit every month.'">{{ isAccumulating(transfer) ? 'In a pot' : 'Create a pot' }}</button>
+                          }
+                        </div>
+                      }
+                      <!-- No new line can be added any more (see takesDeposits), but one already
+                           here stays fully visible and editable — including its × — so real,
+                           already-typed money is never hidden or stranded. -->
+                      @for (entry of entriesFor(account.id, 'deposit'); track entry.key) {
+                        <div class="flex h-8 items-center gap-1 rounded-lg border border-dashed border-emerald-300 bg-emerald-50/50 px-1.5 focus-within:ring-2 focus-within:ring-emerald-100" [attr.title]="legacyDepositHint(account)">
+                          <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-emerald-800 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Money in field name" />
+                          <span class="text-sm font-bold text-slate-400">£</span>
+                          <input class="w-20 border-0 bg-transparent text-right text-sm font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
+                          <button type="button" class="h-5 w-5 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label" [attr.title]="'Removes the ' + entry.label + ' money-in line from this month'">×</button>
+                        </div>
+                      }
+                    </div>
+                  </div>
+
+                  <div class="mb-1.5">
                     <div class="mb-1 flex items-center justify-between">
                       <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Money out</p>
-                      <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addEntry(account.id, 'expense')">+ Expense</button>
+                      <button type="button" class="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="addEntry(account.id, 'expense')" [attr.title]="'Adds an expense line to ' + account.name + ' that you can name yourself. It can also be given its own pot in Monthly total pots with Create a pot.'">+ Expense</button>
                     </div>
-                    <div class="space-y-1.5">
-                      @if (showsRemainingToMove(account)) {
-                        <div class="flex h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5" title="Income paid into this account minus its own expenses: what is left to move to the other accounts">
-                          <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider text-indigo-700">Remaining to move</span>
-                          <span class="text-base font-black" [class]="availableOf(account.id) < 0 ? 'text-rose-600' : 'text-indigo-900'" data-testid="remaining-to-move">{{ pounds(availableOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</span>
-                        </div>
-                      }
+                    <div class="space-y-1 rounded-xl" [class]="dropList === account.id ? 'outline-dashed outline-2 outline-offset-2 outline-indigo-300' : ''" (dragover)="overAccount($event, account.id)" (drop)="dropOnAccount($event, account.id)">
                       @for (entry of entriesFor(account.id, 'expense'); track entry.key) {
-                        <div class="flex h-10 items-center gap-2 rounded-xl border px-2.5 focus-within:ring-2 focus-within:ring-indigo-100" [class]="entry.isCustom ? 'border-dashed border-indigo-300 bg-indigo-50/30' : entry.key === 'savings' ? 'border-emerald-200 bg-emerald-50' : 'border-slate-200'">
-                          @if (entry.isCustom) {
+                        <div class="flex h-8 items-stretch gap-1">
+                          <div #box class="flex min-w-0 flex-1 items-center gap-1 rounded-lg border px-1.5 focus-within:ring-2 focus-within:ring-indigo-100" [class]="expenseClass(entry)" (dragover)="overEntry($event, entry)" (drop)="dropOnEntry($event, account.id, entry)">
+                            <button type="button" draggable="true" class="h-6 w-4 shrink-0 cursor-grab text-sm leading-none text-slate-300 hover:text-slate-600 focus:text-slate-600 focus:outline-none" (dragstart)="startDrag($event, entry, box)" (dragend)="endDrag()" (keydown)="onHandleKey($event, entry, account)" [attr.aria-label]="'Move ' + entry.label" [attr.title]="dragHint(entry)">⠿</button>
                             <input class="min-w-0 flex-1 border-0 bg-transparent text-[11px] font-bold uppercase tracking-wider text-indigo-700 outline-none" [(ngModel)]="entry.label" (ngModelChange)="markChanged()" aria-label="Custom field name" />
-                            <select class="h-6 w-[86px] shrink-0 rounded-md border border-slate-200 bg-white px-1 text-[10px] font-semibold text-slate-500" [ngModel]="entry.countsToward" (ngModelChange)="setCountsToward(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="Make this expense count toward one of the totals on the right">
-                              <option [ngValue]="null">No total</option>
-                              <option value="savings">Savings</option>
-                              <option value="tax_saved">Tax saved</option>
-                              <option value="credit_card">Credit card</option>
-                            </select>
-                          } @else {
-                            <span class="min-w-0 flex-1 truncate text-[11px] font-bold uppercase tracking-wider" [class]="entry.key === 'savings' ? 'text-emerald-700' : 'text-slate-500'">{{ entry.label }}</span>
+                            <span class="text-sm font-bold text-slate-400">£</span>
+                            <input class="w-16 border-0 bg-transparent text-right text-sm font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
+                            <button type="button" class="h-5 w-5 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label" [attr.title]="'Removes the ' + entry.label + ' line from this month'">×</button>
+                          </div>
+                          @if (isSpendingAccount(account)) {
+                          <button type="button" class="w-20 shrink-0 rounded-lg px-1 text-[9px] leading-tight font-bold" [class]="isAccumulating(entry) ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'" [disabled]="isAccumulating(entry)" (click)="accumulate(entry)" [attr.aria-label]="(isAccumulating(entry) ? entry.label + ' already has a pot' : 'Create a pot for ' + entry.label) + ' in Monthly total pots'" [attr.title]="isAccumulating(entry) ? entry.label + ' already has its own pot in Monthly total pots, carrying forward each month. Remove it there to stop.' : 'Gives ' + entry.label + ' its own pot in Monthly total pots, which this expense adds to every month, carrying forward like Savings does.'">{{ isAccumulating(entry) ? 'In a pot' : 'Create a pot' }}</button>
                           }
-                          <span class="text-sm font-bold text-slate-400">£</span>
-                          <input class="w-20 border-0 bg-transparent text-right text-base font-black text-slate-950 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="entry.amount" (ngModelChange)="markChanged()" [attr.aria-label]="entry.label + ' amount'" />
-                          <button type="button" class="h-6 w-6 shrink-0 rounded-md text-slate-400 hover:bg-white hover:text-rose-600" (click)="removeEntry(entry.key, entry.kind)" [attr.aria-label]="'Remove ' + entry.label">×</button>
                         </div>
                       } @empty {
-                        @if (!showsRemainingToMove(account)) {
-                          <p class="px-1 text-[11px] text-slate-400">Nothing yet</p>
-                        }
+                        <p class="px-1 text-[11px] text-slate-400">Nothing yet</p>
                       }
                     </div>
                   </div>
+                  }
 
-                  <dl class="mt-2 grid grid-cols-2 gap-2 border-t border-slate-100 pt-2 text-center">
-                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700" data-testid="account-in">{{ pounds(inOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
-                    <div><dt class="text-[10px] font-bold uppercase text-slate-400">Out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ pounds(outOf(account.id)) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
+                  @if (isSpendingAccount(account)) {
+                  <dl class="mt-1.5 grid grid-cols-4 gap-2 border-t border-slate-100 pt-1.5 text-center">
+                    <div [attr.title]="inOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id)) }}</dd></div>
+                    <div title="This account's own expense lines this month, plus anything moved on via Deposit to a savings, investments, credit or mortgage account — not including a Deposit to another current or cash account, which is just money moved."><dt class="text-[10px] font-bold uppercase text-slate-400">Expenses</dt><dd class="text-sm font-black text-slate-900" data-testid="account-expenses">{{ money(expensesOf(account.id)) }}</dd></div>
+                    <div [attr.title]="outOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Total out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ money(accountTotals(account.id).outgoingPence) }}</dd></div>
+                    <div [attr.title]="remainingOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Remaining</dt><dd class="text-sm font-black" [class]="remainingOf(account.id) < 0 ? 'text-rose-600' : 'text-slate-900'" data-testid="account-remaining">{{ money(remainingOf(account.id)) }}</dd></div>
                   </dl>
-                </article>
-              }
-            </div>
-          </section>
-        </div>
+                  }
 
-        <aside class="lg:sticky lg:top-4">
-          <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="Month totals">
-            <div class="border-b border-slate-200 px-4 py-3"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Month totals</p></div>
-            <dl class="divide-y divide-slate-100 px-4">
-              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-lg font-black text-slate-950">{{ pounds(totals.incomePence) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
-              <div class="flex items-center justify-between py-3"><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-lg font-black text-slate-950">{{ pounds(totals.outgoingPence) | currency:'GBP':'symbol':'1.0-2' }}</dd></div>
-
-              @for (b of state.balances; track b.key) {
-                <div class="py-3">
-                  <div class="flex items-center justify-between">
-                    <dt class="text-xs font-semibold text-slate-500">{{ totalLabel(b) }}</dt>
-                    <button type="button" class="rounded-md px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50" (click)="beginEdit(b)" title="Type the amount this total starts the month at. It stays as you typed it.">Edit start</button>
+                  @if (!isSpendingAccount(account)) {
+                  <div class="mt-1.5 flex items-center justify-between border-t border-slate-100 pt-1.5" [attr.title]="'How much this month’s Deposit lines moved into ' + account.name + ' — its starting balance isn’t counted here.'">
+                    <dt class="text-[10px] font-bold uppercase text-slate-400">Total in this month</dt>
+                    <dd class="text-sm font-black text-emerald-700" data-testid="account-deposit-total">{{ money(accountTotals(account.id).transferInPence) }}</dd>
                   </div>
-                  <dd class="mt-1 text-right text-lg font-black" [class]="b.key === 'credit_card' ? 'text-indigo-700' : b.key === 'tax_saved' ? 'text-amber-700' : 'text-emerald-700'">
-                    @if (editing !== b.key) {
-                      {{ pounds(finalOf(b)) | currency:'GBP':'symbol':'1.0-2' }}
-                    } @else {
-                      <span class="mr-1 text-sm">£</span>
-                      <input class="w-24 border-b border-slate-300 bg-transparent text-right text-lg font-black outline-none" type="number" step="0.01" [(ngModel)]="draft" (keyup.enter)="saveEdit(b)" (keyup.escape)="cancelEdit()" [attr.aria-label]="'New starting ' + totalLabel(b)" />
-                      <button type="button" class="ml-2 rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white" (click)="saveEdit(b)">Save</button>
-                      <button type="button" class="ml-1 h-6 w-6 rounded-md text-sm text-slate-400 hover:bg-slate-100" (click)="cancelEdit()" aria-label="Cancel edit">×</button>
-                    }
-                  </dd>
-                  <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400" data-testid="starts-at">
-                    Starts at {{ pounds(startOf(b)) | currency:'GBP':'symbol':'1.0-2' }}
-                    @if (b.baseManual) {
-                      · set by you
-                      <button type="button" class="font-bold text-indigo-600 hover:underline" (click)="useCarriedForward(b)" title="Go back to starting from last month's total">use last month's total</button>
-                    }
-                  </p>
-                </div>
-              }
-            </dl>
-
-            <div class="px-4 py-4 text-white" [class]="totals.remainingPence < 0 ? 'bg-rose-700' : 'bg-emerald-600'" aria-label="Pocket money remaining">
-              <p class="text-[10px] font-bold uppercase tracking-[0.18em] text-white/70">Pocket money remaining</p>
-              <p class="mt-1 text-3xl font-black tracking-tight">{{ pounds(totals.remainingPence) | currency:'GBP':'symbol':'1.0-2' }}</p>
-              <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-black/20"><div class="h-full rounded-full bg-white" [style.width.%]="remainingPercentage"></div></div>
-            </div>
-          </section>
-        </aside>
+                  }
+          </article>
+        </ng-template>
       </div>
 
-      @if (dirty || status || blockedMessage || saveMessage) {
-      <footer class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
-        <div aria-live="polite">
-          @if (status) { <p class="text-xs font-bold text-slate-700">{{ status }}</p> }
-          @if (blockedMessage) { <p class="text-[11px] text-amber-700">{{ blockedMessage }}</p> }
-          @if (saveMessage) { <p class="text-[11px]" [class]="saveState === 'error' ? 'text-rose-600' : 'text-slate-500'">{{ saveMessage }}</p> }
-        </div>
-        <div class="flex items-center gap-2">
-          @if (dirty) {
-            <button type="button" class="rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100" (click)="discardChanges()">Discard</button>
-            <button type="button" class="rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50" [disabled]="saveState === 'saving'" (click)="saveMonth()" title="Press Enter to save">Save month</button>
-          }
-        </div>
-      </footer>
+      @if (overviewOpen) {
+        <app-overview-dialog
+          [columns]="overviewColumns"
+          [rows]="overviewRows"
+          [canGoBack]="canOverviewBack"
+          [canGoForward]="canOverviewForward"
+          (shift)="shiftOverview($event)"
+          (close)="overviewOpen = false"
+        />
+      }
+
+      @if (infoOpen) {
+        <app-info-dialog (close)="infoOpen = false" />
+      }
+
+      @if (resetOpen) {
+        <app-confirm-dialog
+          heading="Reset month"
+          [message]="'Wipes ' + label + ' back to a brand-new month — every account, income and expense box gone — and saves that straight away. This deletes what this month holds in the database and cannot be undone.'"
+          confirmLabel="Reset month"
+          (confirm)="confirmReset()"
+          (cancel)="resetOpen = false"
+        />
       }
     </main>
   `,
@@ -254,8 +546,31 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected saveState: SaveState = 'idle';
   protected saveMessage = '';
   protected blockedMessage = '';
-  protected editing: Balance['key'] | null = null;
+  /** The total being typed into, and whether it is its starting amount or its interest rate. */
+  protected editingKey: Balance['key'] | null = null;
   protected draft = 0;
+
+  protected infoOpen = false;
+  protected overviewOpen = false;
+  protected resetOpen = false;
+  protected overviewColumns: OverviewColumn[] = [];
+  protected overviewRows: OverviewRow[] = [];
+  /** First of the six months on show in the overview. */
+  private overviewStart = '';
+
+  /** Backs the three drag-and-drop reorderings below: expenses, Deposit lines, accounts. */
+  private readonly expenseDrag = new DragReorder<string>();
+  private readonly depositDrag = new DragReorder<string>();
+  private readonly accountDrag = new DragReorder<string>();
+
+  /** The two below are bound directly in the template, so they keep their own property names
+   * rather than being folded into a method like `accountBoxClass`/`expenseClass`. */
+  protected get dropList(): string | null {
+    return this.expenseDrag.dropListId;
+  }
+  protected get depositDropList(): string | null {
+    return this.depositDrag.dropListId;
+  }
 
   constructor() {
     // Load saved months whenever the signed-in user changes (also on first render).
@@ -273,6 +588,12 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected totals: MonthTotals = calculateMonth(this.state);
 
   ngDoCheck(): void {
+    // An account's own total appears and goes with its money-in lines, and is named after
+    // the account, so it is brought into step here: every path that can add a line, remove an
+    // account or rename one passes through a change-detection pass before the page is read again.
+    syncDepositBalances(this.state);
+    syncCustomPotBalances(this.state);
+    syncExpensePotLinks(this.state);
     this.totals = calculateMonth(this.state);
   }
 
@@ -280,9 +601,19 @@ export class MonthWorkspaceComponent implements DoCheck {
     return monthLabel(this.currentKey);
   }
 
-  protected get remainingPercentage(): number {
-    const { incomePence, remainingPence } = this.totals;
-    return incomePence > 0 ? Math.max(0, Math.min(100, (remainingPence / incomePence) * 100)) : 0;
+  /** Exposed read-only for the month picker, which only needs to know which option to highlight. */
+  protected get currentKeyView(): string {
+    return this.currentKey;
+  }
+
+  /** Every month there is something saved for, earliest first — what the month picker lists. */
+  protected get savedMonthOptions(): MonthOption[] {
+    return [...this.savedMonths].sort().map((key) => ({ key, label: monthLabel(key) }));
+  }
+
+  /** The month picker's own way into `goTo`: it only ever lists months that exist, so always allowed. */
+  protected pickMonth(key: string): void {
+    this.goTo(key, true);
   }
 
   protected get status(): string {
@@ -290,52 +621,272 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.savedMonths.has(this.currentKey) ? 'This month is saved' : '';
   }
 
+  /** What we hold for the month before this one — what "back" and "copy from previous" need. */
+  private get previousSnapshot(): MonthState | undefined {
+    return this.snapshots.get(shiftMonth(this.currentKey, -1));
+  }
+
   protected get canGoBack(): boolean {
-    return this.savedMonths.has(shiftMonth(this.currentKey, -1));
+    return this.previousSnapshot !== undefined;
   }
 
   protected get canGoForward(): boolean {
     return this.snapshots.has(shiftMonth(this.currentKey, 1));
   }
 
-  protected pounds(pence: number): number {
-    return pence / 100;
+  /** There is something for "Clear all" to clear. */
+  protected get hasAmounts(): boolean {
+    return this.state.entries.some((e) => toPence(e.amount) > 0);
   }
 
+  /** Every amount on the page goes through here, so they all read the same way. */
+  protected money(pence: number): string {
+    return formatMoney(pence);
+  }
+
+  /** What reached the account: what was paid into it, plus any top-up it was sent. */
   protected inOf(id: string): number {
     const t = this.accountTotals(id);
     return t.incomePence + t.transferInPence;
   }
 
-  /** Out is only what was entered as expenses in this account; transfers to a funded account are not counted. */
-  protected outOf(id: string): number {
-    return this.accountTotals(id).outgoingPence;
-  }
-
-  /** Shown on accounts running on their own income, once there are other accounts to move money to. */
-  protected showsRemainingToMove(account: Account): boolean {
-    return this.state.accounts.length > 1 && !account.fundedBy;
-  }
-
-  protected availableOf(id: string): number {
+  /**
+   * What is left in the account once its own expenses are out: In minus Out, minus any income
+   * paid into it that is already earmarked for a pot (a refund that counts toward paying a card
+   * down was never free to spend here, even though it arrived as real money paid in).
+   */
+  protected remainingOf(id: string): number {
     return this.accountTotals(id).availablePence;
+  }
+
+  /**
+   * This account's own expense lines this month, plus any Deposit it sends on to a savings,
+   * investments, credit or mortgage account (`POT_ACCOUNT_KINDS`) — that money has left for good,
+   * same as a real expense. A Deposit to another spending account (current or cash) is excluded:
+   * that money is still sitting somewhere spendable, just moved. "Total out"
+   * (`accountTotals(id).outgoingPence`) folds in both kinds of transfer regardless of destination,
+   * so it is unaffected by this split. Display-only: there is nothing here `month-calc.ts` needs
+   * to carry, since it is a sum already sitting in `state.entries`, not a chaining or saved-total
+   * concern.
+   */
+  protected expensesOf(accountId: string): number {
+    return this.state.entries
+      .filter((e) => {
+        if (e.kind === 'expense') return e.accountId === accountId;
+        if (e.kind === 'transfer' && e.sourceAccountId === accountId) {
+          const destination = this.state.accounts.find((a) => a.id === e.accountId);
+          return !!destination && POT_ACCOUNT_KINDS.has(destination.kind);
+        }
+        return false;
+      })
+      .reduce((sum, e) => sum + toPence(e.amount), 0);
+  }
+
+  /** The accounts this one feeds a Deposit line into: who its Out is shared with. */
+  private fundedAccounts(account: Account): Account[] {
+    const fundedIds = new Set(
+      this.state.entries
+        .filter((e) => e.kind === 'transfer' && e.sourceAccountId === account.id)
+        .map((e) => e.accountId),
+    );
+    return this.state.accounts.filter((a) => fundedIds.has(a.id));
+  }
+
+  /** "A", "A and B", or "A, B and C" — for naming more than one account in a sentence. */
+  private static listNames(names: string[]): string {
+    return names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  }
+
+  /**
+   * What In is made of: real income paid straight into the account, the Deposit figure, or
+   * both at once — spelled out with the actual amounts, since the two easily get taken for the
+   * same thing when an account is funded and also has income of its own.
+   */
+  protected inOfHint(account: Account): string {
+    const t = this.accountTotals(account.id);
+    if (!this.depositLinesFor(account).length) return `Every income box paid into ${account.name} this month.`;
+    const moved = `the ${this.money(t.transferInPence)} typed into Deposit`;
+    return t.incomePence === 0
+      ? `In is just ${moved}.`
+      : `${this.money(t.incomePence)} paid straight into ${account.name}, plus ${moved}.`;
+  }
+
+  /**
+   * What Out is made of: the account's own expense lines, and — when it funds another account that
+   * is not itself savings or investments — whatever was typed into that account's Deposit box,
+   * which counts as this one's outgoing even though it never shows up as an expense line here. A
+   * savings or investments account's Deposit is left out of this: it is a split of money this
+   * account has already spent once, as a real expense line, not a further amount leaving it.
+   */
+  protected outOfHint(account: Account): string {
+    const t = this.accountTotals(account.id);
+    const sentLines = this.state.entries.filter((e) => e.kind === 'transfer' && e.sourceAccountId === account.id);
+    const sentOut = sentLines.reduce((sum, e) => sum + toPence(e.amount), 0);
+    if (sentOut === 0) return `Every expense line on ${account.name} this month.`;
+    const names = MonthWorkspaceComponent.listNames(this.fundedAccounts(account).map((c) => c.name));
+    return `${this.money(t.outgoingPence - sentOut)} of ${account.name}'s own expenses, plus the ${this.money(sentOut)} moved to ${names} via Deposit.`;
+  }
+
+  /**
+   * In minus Out — and, when some of what reached the account was income already earmarked for
+   * a pot (a refund that counts toward paying a card down), that too, since it was never free to
+   * spend here even though it arrived as real money paid in.
+   */
+  protected remainingOfHint(account: Account): string {
+    const t = this.accountTotals(account.id);
+    const earmarked = t.incomePence + t.transferInPence - t.outgoingPence - t.availablePence;
+    if (earmarked === 0) return 'In minus Out.';
+    return `In minus Out, minus the ${this.money(earmarked)} paid in here that already counts toward a total elsewhere.`;
+  }
+
+  /**
+   * A savings or investments account's own total is fed by its Deposit line instead — no new
+   * money-in line can be added to one any more, which is the only thing this still decides; an
+   * older line it already held keeps working regardless.
+   */
+  protected takesDeposits(account: Account): boolean {
+    return DEPOSIT_ACCOUNT_KINDS.has(account.kind);
+  }
+
+  /** Whether this account gets a pot of its own in Monthly total pots — see `ensureAccountPot`. */
+  protected takesPot(account: Account): boolean {
+    return POT_ACCOUNT_KINDS.has(account.kind) || SPENDING_POT_KINDS.has(account.kind);
+  }
+
+  /** Lines already here are shown whatever the account's type now is, so none can go missing. */
+  protected hasDeposits(account: Account): boolean {
+    return this.state.entries.some((e) => e.kind === 'deposit' && e.accountId === account.id);
+  }
+
+  /**
+   * An older money-in line, from before this account could no longer add one. It still feeds the
+   * account's total exactly as it always did — but if the account also has a Deposit line now,
+   * both add to the very same total, so leaving both non-zero adds the two together.
+   */
+  protected legacyDepositHint(account: Account): string {
+    const base = `An older money-in line; it still adds to ${account.name} total on the right.`;
+    return this.depositLinesFor(account).length
+      ? `${base} ${account.name} also has a Deposit line now — if both carry an amount this month, both are added in, so clear whichever one you do not mean to use.`
+      : base;
+  }
+
+  /** Every "Deposit" line this account has — there may be several, each naming its own source. */
+  protected depositLinesFor(account: Account): Entry[] {
+    return this.state.entries.filter((e) => e.kind === 'transfer' && e.accountId === account.id);
   }
 
   protected accountName(id: string): string {
     return this.state.accounts.find((a) => a.id === id)?.name ?? '';
   }
 
-  protected fundsOthers(id: string): boolean {
-    return this.state.accounts.some((a) => a.fundedBy === id);
+  protected moveToHereHint(account: Account, transfer: Entry): string {
+    if (!transfer.sourceAccountId) {
+      return `How much moves into ${account.name} this month — typed here, not worked out for you. Pick which account it comes from on the left.`;
+    }
+    const funder = this.accountName(transfer.sourceAccountId);
+    return `How much moves into ${account.name} from ${funder} this month — typed here, not worked out for you. It arrives here as In, and counts as an expense of ${funder} too, so the two stay in step with whatever figure you choose.`;
   }
 
-  /** Only accounts that are not themselves funded can fund another (no chains). */
+  /**
+   * Every other account may fund this one, chains included — the transfer each line needs is its
+   * own outgoings plus whatever it passes on. Only a choice that would make a loop is left out,
+   * because then no account's transfer could be worked out at all.
+   */
   protected fundingOptions(account: Account): Account[] {
-    return this.state.accounts.filter((a) => a.id !== account.id && !a.fundedBy);
+    return fundingSources(this.state.accounts, this.state.entries, account.id);
   }
 
-  protected setFunding(account: Account, sourceId: string | null): void {
-    account.fundedBy = sourceId;
+  protected setDepositSource(transfer: Entry, sourceId: string | null): void {
+    transfer.sourceAccountId = sourceId;
+    this.markChanged();
+  }
+
+  /**
+   * Adds a new, independent Deposit line to this account, defaulting to the first valid source.
+   * Links it to the account's own pot straight away — an account may carry several Deposit lines
+   * at once, and every one of them has to count toward the same pot, not just the first ever added
+   * (see `ensureAccountPot`, which only ever links the first).
+   */
+  protected addDepositLine(account: Account): void {
+    const source = this.fundingOptions(account)[0]?.id ?? null;
+    this.state.entries.push({
+      kind: 'transfer',
+      key: customKey(),
+      label: 'Deposit',
+      amount: 0,
+      accountId: account.id,
+      isCustom: false,
+      countsToward: depositBalanceKey(account.id),
+      countsTowardDirection: null,
+      sourceAccountId: source,
+    });
+    ensureAccountPot(this.state, account);
+    this.markChanged();
+  }
+
+  protected removeDepositLine(key: string): void {
+    this.state.entries = this.state.entries.filter((e) => !(e.kind === 'transfer' && e.key === key));
+    this.markChanged();
+  }
+
+  /**
+   * Changing an account's kind to a money-holding one gives it a pot of its own from that moment
+   * on, the same default `ensureAccountPot` applies when it is first funded — not a standing rule,
+   * so it does nothing if the account already has one (or had one and the user deleted it, only to
+   * change the kind again afterwards — that re-triggers the default, which is the one way back in).
+   */
+  protected onAccountKindChange(account: Account): void {
+    ensureAccountPot(this.state, account);
+    this.markChanged();
+  }
+
+  /** An account's own pot, found by its id — undefined while it has none. */
+  private accountPot(account: Account): Balance | undefined {
+    const key = depositBalanceKey(account.id);
+    return this.state.balances.find((b) => b.key === key);
+  }
+
+  /** Whether this account already has its own pot in Monthly total pots — see `ensureAccountPot`. */
+  protected hasPot(account: Account): boolean {
+    return this.accountPot(account) !== undefined;
+  }
+
+  /** What the account's pot starts the month at — always the source of truth, typed here. */
+  protected potStartOf(account: Account): number {
+    return this.accountPot(account)?.base ?? 0;
+  }
+
+  /**
+   * Sets the account's pot starting balance, creating the pot if it does not yet exist (the
+   * account's kind changed into a money-holding one, or its pot was deleted and this is the first
+   * figure typed back in). Always manual: this field is the source of truth, never silently moved
+   * by editing an earlier month.
+   */
+  protected setPotStart(account: Account, pounds: number): void {
+    // Forced: typing a starting balance is a deliberate request for a pot to exist, even on an
+    // account with no Deposit line yet to link it to (see `ensureAccountPot`).
+    ensureAccountPot(this.state, account, true);
+    const pot = this.accountPot(account);
+    if (pot) {
+      pot.base = pounds;
+      pot.baseManual = true;
+    }
+    this.markChanged();
+  }
+
+  /** A mortgage-kind account's own interest rate, percent a year — 0 charges none. */
+  protected potRateOf(account: Account): number {
+    return this.accountPot(account)?.annualRate ?? 0;
+  }
+
+  protected setPotRate(account: Account, percent: number): void {
+    // Forced: same reasoning as `setPotStart` — typing a rate is a deliberate request for the pot.
+    ensureAccountPot(this.state, account, true);
+    const pot = this.accountPot(account);
+    if (pot) {
+      const rate = Number(percent);
+      pot.annualRate = Number.isFinite(rate) && rate > 0 ? Math.min(rate, 100) : 0;
+    }
     this.markChanged();
   }
 
@@ -351,6 +902,57 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.state.entries.filter((e) => e.kind === 'income');
   }
 
+  /** Which column an account's card lands in, by kind: spending, savings, or credit/debt. */
+  private static readonly SAVINGS_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>(['savings', 'investments']);
+  private static readonly CREDIT_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>(['credit', 'mortgage']);
+
+  protected get spendingAccounts(): Account[] {
+    return this.state.accounts.filter((a) => SPENDING_POT_KINDS.has(a.kind));
+  }
+
+  /** Spending accounts still show In/Out/Remaining per month; savings/credit pots make those stats
+   * always inaccurate, since those accounts' totals accumulate in their pot, not per month. */
+  protected isSpendingAccount(account: Account): boolean {
+    return SPENDING_POT_KINDS.has(account.kind);
+  }
+
+  protected get savingsAccounts(): Account[] {
+    return this.state.accounts.filter((a) => MonthWorkspaceComponent.SAVINGS_KINDS.has(a.kind));
+  }
+
+  protected get creditAccounts(): Account[] {
+    return this.state.accounts.filter((a) => MonthWorkspaceComponent.CREDIT_KINDS.has(a.kind));
+  }
+
+  // ---- account cards: collapse / expand ---------------------------------------------------------
+  /** Below this, Spending accounts start out collapsed — there is no room to show them all open. */
+  private static readonly COLLAPSE_SPENDING_BELOW = 1024;
+
+  /** Whether the viewport is narrow enough (tablet or mobile) to collapse Spending by default. */
+  protected narrowViewport = typeof window !== 'undefined' && window.innerWidth < MonthWorkspaceComponent.COLLAPSE_SPENDING_BELOW;
+
+  /** Only holds an account once the user has clicked its chevron — overrides the automatic default. */
+  private readonly manualCollapse = new Map<string, boolean>();
+
+  @HostListener('window:resize')
+  protected onViewportResize(): void {
+    this.narrowViewport = window.innerWidth < MonthWorkspaceComponent.COLLAPSE_SPENDING_BELOW;
+  }
+
+  /**
+   * Collapsed once the user has said so either way; otherwise a Spending account on a narrow
+   * screen starts collapsed and everything else starts open.
+   */
+  protected isCollapsed(account: Account): boolean {
+    const chosen = this.manualCollapse.get(account.id);
+    if (chosen !== undefined) return chosen;
+    return this.narrowViewport && SPENDING_POT_KINDS.has(account.kind);
+  }
+
+  protected toggleCollapsed(account: Account): void {
+    this.manualCollapse.set(account.id, !this.isCollapsed(account));
+  }
+
   protected addIncome(): void {
     this.addEntry(this.state.accounts[0].id, 'income');
   }
@@ -359,22 +961,277 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.state.entries.filter((e) => e.accountId === accountId && e.kind === kind);
   }
 
+  /** A total one account's own Deposit builds up, rather than one an expense made for itself. */
+  protected isDepositTotal(b: Balance): boolean {
+    return isDepositBalance(b.key);
+  }
+
+  /** A total one expense built for itself with "Create a pot". */
+  protected isCustomPot(b: Balance): boolean {
+    return isCustomPotBalance(b.key);
+  }
+
+  /**
+   * How a total is presented. There are no fixed built-ins any more: an account's own total, or a
+   * pot an expense made for itself, is named after whatever the user called that account or
+   * expense — the two are told apart only by colour, so two pots sharing a name never collide.
+   *
+   * A spending account's pot reads as "<name> remaining" rather than "<name> total": it is the
+   * account's own running balance, not a figure something else builds up — see `isSpendingPot`.
+   */
+  private names(b: Balance): { long: string; short: string; colour: string } {
+    if (this.isDepositTotal(b)) {
+      const account = this.potOwnerAccount(b);
+      const suffix =
+        account?.kind === 'investments'
+          ? 'invested'
+          : account && (MonthWorkspaceComponent.CREDIT_KINDS.has(account.kind) || SPENDING_POT_KINDS.has(account.kind))
+            ? 'remaining'
+            : 'total';
+      return { long: `${b.label} ${suffix}`, short: b.label, colour: 'text-emerald-700' };
+    }
+    return { long: `${b.label} total`, short: b.label, colour: 'text-indigo-700' };
+  }
+
   protected totalLabel(b: Balance): string {
-    return b.key === 'credit_card' ? 'Credit card remaining' : b.key === 'tax_saved' ? 'Tax saved total' : 'Savings total';
+    return this.names(b).long;
+  }
+
+  /** The name used in the small "counts toward" dropdowns, where there is no room for the long one. */
+  protected shortLabel(b: Balance): string {
+    return this.names(b).short;
+  }
+
+  protected totalColour(b: Balance): string {
+    return this.names(b).colour;
+  }
+
+  /** The account a per-account total belongs to: what names it, and what explains it. */
+  private depositAccount(b: Balance): Account | undefined {
+    return this.state.accounts.find((a) => depositBalanceKey(a.id) === b.key);
+  }
+
+  /** The account behind a pot, whichever kind it is: its own deposit, or the expense that made it. */
+  private potOwnerAccount(b: Balance): Account | undefined {
+    if (this.isCustomPot(b)) {
+      const entry = this.state.entries.find((e) => e.key === customPotOwner(b.key as `pot_${string}`));
+      return entry ? this.state.accounts.find((a) => a.id === entry.accountId) : undefined;
+    }
+    return this.depositAccount(b);
+  }
+
+  /** A spending account's own pot — its remaining pocket money, not a total something builds up. */
+  protected isSpendingPot(b: Balance): boolean {
+    if (!this.isDepositTotal(b)) return false;
+    const account = this.potOwnerAccount(b);
+    return !!account && SPENDING_POT_KINDS.has(account.kind);
+  }
+
+  /**
+   * The same background used for a pot's owning account column — savings/spending (green) or
+   * credit (red) — so a pot in Monthly total pots reads as the same category at a glance. A
+   * spending account's pot reads green too: it is the "remaining pocket money" figure. Falls back
+   * to a neutral background once its account is gone.
+   */
+  protected potCategoryClass(b: Balance): string {
+    const account = this.potOwnerAccount(b);
+    if (this.isSpendingPot(b)) return 'bg-emerald-200/80';
+    if (!account) return 'bg-slate-50';
+    if (SPENDING_POT_KINDS.has(account.kind)) return 'bg-sky-50/70';
+    if (MonthWorkspaceComponent.SAVINGS_KINDS.has(account.kind)) return 'bg-emerald-50/70';
+    if (MonthWorkspaceComponent.CREDIT_KINDS.has(account.kind)) return 'bg-rose-50/70';
+    return 'bg-slate-50';
+  }
+
+  /**
+   * `state.balances` renders in whatever order pots happened to get pushed in, which varies month
+   * to month — this is purely a display order, so it never mutates `state.balances` itself (other
+   * code keys off that array by `key`, not position). Spending pots come first, since they are
+   * each account's own "remaining" figure and the most-checked; everything else follows, both
+   * groups alphabetical by their displayed label.
+   */
+  protected get orderedBalances(): Balance[] {
+    const spending: Balance[] = [];
+    const rest: Balance[] = [];
+    for (const b of this.state.balances) (this.isSpendingPot(b) ? spending : rest).push(b);
+    const byLabel = (a: Balance, b: Balance) => a.label.localeCompare(b.label);
+    return [...spending.sort(byLabel), ...rest.sort(byLabel)];
+  }
+
+  protected totalHint(b: Balance): string {
+    if (this.isCustomPot(b)) {
+      return `Everything ${b.label} has added, this month's on top of what it carried in. Started with "Create a pot" on an expense; remove it with the × above to stop and delete this total.`;
+    }
+    const account = this.depositAccount(b);
+    const running = `Everything that has gone into ${b.label}, this month's on top of what it carried in.`;
+    if (!account) return running; // the account is gone; syncDepositBalances drops this next pass
+    return this.depositLinesFor(account).length
+      ? `${running} It is fed by the Deposit figure on ${b.label}. Its starting balance and${this.chargesInterest(b) ? ' rate are' : ' is'} edited on the account card.`
+      : `${running} Nothing feeds it this month: add a Deposit line to ${b.label} with + Deposit. Its starting balance is edited on the account card.`;
+  }
+
+  protected removeTotalHint(b: Balance): string {
+    return this.isDepositTotal(b)
+      ? `Deletes ${b.label} from Monthly total pots for good. Its Deposit stops accumulating, but still counts as the funding account's Out; "Create a pot" there starts a fresh one.`
+      : `Deletes ${b.label} from Monthly total pots for good, and stops the expense feeding it from accumulating. The expense itself stays.`;
+  }
+
+  /** What this month added to an account's own total — its Deposit figure, or an older line. */
+  protected addedOf(b: Balance): number {
+    return this.totals.balancesDeltaPence[b.key] ?? 0;
+  }
+
+  /**
+   * What to show on "£X in this month" for a pot. For a spending account's own pot,
+   * `addedOf`/`balancesDeltaPence` is a net change (in minus out — it drives the running balance,
+   * see the comment above `names`), which reads as misleadingly small or negative next to the
+   * account's real Deposit figure; show the gross money that reached the account instead. Every
+   * other pot already gets a gross figure from `addedOf`, so it is left alone.
+   */
+  protected addedDisplayOf(b: Balance): number {
+    if (this.isSpendingPot(b)) {
+      const account = this.potOwnerAccount(b);
+      return account ? this.inOf(account.id) : this.addedOf(b);
+    }
+    return this.addedOf(b);
+  }
+
+  /**
+   * Every pot currently in Monthly total pots — the candidates an income box may add to or take
+   * off, account pots included: a refund can pay a mortgage-kind account's pot down, or a bonus
+   * can top up a savings account's, exactly as it would if paid straight into that account.
+   */
+  protected get linkableBalances(): Balance[] {
+    return this.state.balances;
+  }
+
+  /** The pot this line would make for itself with "Create a pot" — an expense's own, or its account's. */
+  private potKeyFor(entry: Entry): Balance['key'] {
+    return entry.kind === 'transfer' ? depositBalanceKey(entry.accountId) : customPotKey(entry.key);
+  }
+
+  /** Whether this line already has a pot of its own in Monthly total pots. */
+  protected isAccumulating(entry: Entry): boolean {
+    return entry.countsToward === this.potKeyFor(entry);
+  }
+
+  /**
+   * Gives a custom expense, or an account's Deposit, a pot of its own in Monthly total pots,
+   * carrying forward each month like any other pot. A pot's key is tied to its expense or account
+   * for good, so if it was deleted from Monthly total pots and this is clicked again, a fresh one
+   * starts at zero.
+   */
+  protected accumulate(entry: Entry): void {
+    if (this.isAccumulating(entry)) return;
+    if (entry.kind === 'transfer') {
+      const account = this.state.accounts.find((a) => a.id === entry.accountId);
+      if (account) {
+        ensureAccountPot(this.state, account); // creates the pot if it does not exist yet
+        entry.countsToward = depositBalanceKey(account.id); // a click here always means "link it"
+      }
+    } else {
+      const key = customPotKey(entry.key);
+      if (!this.state.balances.some((b) => b.key === key)) {
+        this.state.balances.push({ key, label: entry.label, base: 0, baseManual: false, annualRate: 0 });
+      }
+      entry.countsToward = key;
+      entry.countsTowardDirection = null;
+    }
+    this.markChanged();
+  }
+
+  /**
+   * The account card's own "Create a pot", for a savings or credit account: gives the account its
+   * pot if it does not already have one, and links every one of its Deposit lines to it — the
+   * same effect "Create a pot" on one Deposit line always had, just applied to all of them at
+   * once, since the pot belongs to the whole account rather than to any single line.
+   */
+  protected createPot(account: Account): void {
+    // Forced: this button is only enabled when `hasPot(account)` is false, so it must always
+    // succeed — including on an account with no Deposit line yet (see `ensureAccountPot`).
+    ensureAccountPot(this.state, account, true);
+    const key = depositBalanceKey(account.id);
+    for (const transfer of this.depositLinesFor(account)) transfer.countsToward = key;
+    this.markChanged();
+  }
+
+  /** Deletes any pot, for good — an account's own, or one an expense made for itself. */
+  protected removeTotal(b: Balance): void {
+    for (const entry of this.state.entries) {
+      if (entry.countsToward === b.key) {
+        entry.countsToward = null;
+        entry.countsTowardDirection = null;
+      }
+    }
+    this.state.balances = this.state.balances.filter((x) => x.key !== b.key);
+    this.markChanged();
+  }
+
+  /**
+   * What an income box may do to a total: nothing beyond the income it already is, or add to / take
+   * off each of them. Every income box counts toward Total income either way, which is why that is
+   * the first option and the default. An expense only picks the total, because which way it goes
+   * never varies (a card payment pays it down).
+   */
+  protected get incomeTotalOptions(): { value: string; label: string }[] {
+    return [
+      { value: '', label: 'Total income' },
+      ...this.linkableBalances.flatMap((b) => [
+        { value: `${b.key}:add`, label: `Add to ${this.shortLabel(b)}` },
+        { value: `${b.key}:subtract`, label: `Take off ${this.shortLabel(b)}` },
+      ]),
+    ];
+  }
+
+  protected incomeTotalValue(entry: Entry): string {
+    if (!entry.countsToward) return '';
+    return `${entry.countsToward}:${balanceDirection(entry, entry.countsToward, this.state.accounts) === -1 ? 'subtract' : 'add'}`;
+  }
+
+  protected setIncomeTotal(entry: Entry, value: string): void {
+    const [key, direction] = value.split(':');
+    entry.countsToward = (key || null) as Entry['countsToward'];
+    entry.countsTowardDirection = entry.countsToward ? (direction as BalanceDirection) : null;
+    this.markChanged();
   }
 
   // ---- editing -------------------------------------------------------------------------------
   protected markChanged(): void {
     this.dirty = true;
+    this.clearMessages();
+  }
+
+  /** Back to a clean slate: no save in flight, nothing reported and nothing refused. */
+  private clearMessages(): void {
     this.saveState = 'idle';
     this.saveMessage = '';
     this.blockedMessage = '';
   }
 
-  protected addAccount(): void {
+  protected addAccount(kind: AccountKind = 'current'): void {
     let n = this.state.accounts.length + 1;
     while (this.state.accounts.some((a) => a.name.toLowerCase() === `account ${n}`)) n++;
-    this.state.accounts.push({ id: newId(), name: `Account ${n}`, kind: 'current', fundedBy: null });
+    const account: Account = { id: newId(), name: `Account ${n}`, kind };
+    this.state.accounts.push(account);
+    // A new Savings or Credit account starts with one Deposit line already pointed at the first
+    // Spending account, if there is one, so it shows Money in straight away instead of needing
+    // + Deposit clicked by hand first. A new Spending account starts from its own income, as Main
+    // account itself does.
+    const source = SPENDING_POT_KINDS.has(kind) ? null : (this.spendingAccounts[0]?.id ?? null);
+    if (source) {
+      this.state.entries.push({
+        kind: 'transfer',
+        key: transferEntryKey(account.id),
+        label: 'Deposit',
+        amount: 0,
+        accountId: account.id,
+        isCustom: false,
+        countsToward: null,
+        countsTowardDirection: null,
+        sourceAccountId: source,
+      });
+    }
+    ensureAccountPot(this.state, account);
     this.markChanged();
   }
 
@@ -382,25 +1239,117 @@ export class MonthWorkspaceComponent implements DoCheck {
     if (this.state.accounts.length < 2) return;
     const remaining = this.state.accounts.filter((a) => a.id !== id);
     const fallback = remaining[0].id;
-    // Custom expenses die with their account; income and built-in lines move to the first account.
+    // Custom expenses and money-in lines die with their account; so does every Deposit line into
+    // it, which has no meaning anywhere else. Income and built-in lines move to the first account
+    // instead.
     this.state.entries = this.state.entries.filter(
-      (e) => !(e.accountId === id && e.isCustom && e.kind === 'expense'),
+      (e) => !(e.accountId === id && ((e.isCustom && e.kind !== 'income') || e.kind === 'transfer')),
     );
     for (const e of this.state.entries) if (e.accountId === id) e.accountId = fallback;
-    for (const a of remaining) if (a.fundedBy === id) a.fundedBy = null;
+    // A Deposit line elsewhere that named this account as its source has nothing left to point at.
+    for (const e of this.state.entries) if (e.kind === 'transfer' && e.sourceAccountId === id) e.sourceAccountId = null;
     this.state.accounts = remaining;
     this.markChanged();
   }
 
+  protected removeAccountHint(account: Account): string {
+    const fallback = this.state.accounts.find((a) => a.id !== account.id);
+    return `Removes ${account.name}. Its own custom expenses, money-in lines and Deposit figure go with it, and so does its total on the right; the built-in lines and any income move to ${fallback?.name ?? 'the first account'}.`;
+  }
+
+  // ---- accounts: reordering by drag -----------------------------------------------------------
+  /** The dragged account dims; the one it would land before gets a ring, as the expense drag does. */
+  protected accountBoxClass(account: Account): string {
+    return this.accountDrag.boxClass(account.id);
+  }
+
+  protected accountDragHint(account: Account): string {
+    return `Drag ${account.name} by this handle to reorder it among the other accounts. With the keyboard: Alt + ← or → moves it left or right.`;
+  }
+
+  /** Only the handle is draggable, so the name box still selects text as usual. */
+  protected startAccountDrag(event: DragEvent, account: Account, box: HTMLElement): void {
+    this.accountDrag.start(event, account.id, account.name, box);
+  }
+
+  protected endAccountDrag(): void {
+    this.accountDrag.end();
+  }
+
+  /** Over an account box: the dragged one would take its place, pushing it along. */
+  protected overAccountBox(event: DragEvent, account: Account): void {
+    this.accountDrag.overItem(event, account.id); // the grid below would otherwise claim the drop as "last"
+  }
+
+  protected dropOnAccountBox(event: DragEvent, account: Account): void {
+    if (!this.accountDrag.drop(event, true)) return;
+    this.moveAccountTo(this.accountDrag.draggingId!, account.id);
+  }
+
+  /** Anywhere else in the accounts grid: the dragged account goes last. */
+  protected overAccountsGrid(event: DragEvent): void {
+    this.accountDrag.overZone(event);
+  }
+
+  protected dropOnAccountsGrid(event: DragEvent): void {
+    if (!this.accountDrag.drop(event, false)) return;
+    this.moveAccountTo(this.accountDrag.draggingId!, null);
+  }
+
+  /** Alt and the left/right arrow keys do the same move without a mouse, from the handle. */
+  protected onAccountHandleKey(event: KeyboardEvent, account: Account): void {
+    if (!event.altKey) return;
+    const accounts = this.state.accounts;
+    const here = accounts.findIndex((a) => a.id === account.id);
+    switch (event.key) {
+      case 'ArrowLeft':
+        if (here > 0) this.moveAccountTo(account.id, accounts[here - 1].id);
+        break;
+      case 'ArrowRight':
+        // Past the one after it, which means before the one after that, or last.
+        if (here < accounts.length - 1) this.moveAccountTo(account.id, accounts[here + 2]?.id ?? null);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  private moveAccountTo(accountId: string, beforeId: string | null): void {
+    this.endAccountDrag();
+    if (moveAccount(this.state, accountId, beforeId)) this.markChanged();
+  }
+
+  // Only 'income' and 'expense' are ever added through the generic "+" buttons this labels.
+  // 'transfer' is added through `addDepositLine` instead, one call per "+ Deposit" click; 'deposit'
+  // can no longer be added at all (an older line survives, but nothing creates a new one any more).
+  // Both stay here so this record can still be exhaustive over EntryKind.
+  private static readonly NEW_LABELS: Record<EntryKind, string> = {
+    income: 'Extra income',
+    expense: 'Custom expense',
+    deposit: 'Money in',
+    transfer: 'Deposit',
+  };
+
   protected addEntry(accountId: string, kind: EntryKind): void {
+    // An expense on a savings, investments, credit or mortgage account is, by default, that
+    // account's own pot moving — the opposite way from a Deposit on it (see `defaultExpenseLink`).
+    // Every other line names no total of its own: a money-in line's split already moved this money
+    // once, and an expense on a spending account is just spending, unless "Create a pot" says
+    // otherwise.
+    const account = this.state.accounts.find((a) => a.id === accountId);
+    const link = kind === 'expense' && account ? defaultExpenseLink(account) : { countsToward: null, countsTowardDirection: null };
     this.state.entries.push({
       kind,
       key: customKey(),
-      label: kind === 'income' ? 'Extra income' : 'Custom expense',
+      label: MonthWorkspaceComponent.NEW_LABELS[kind],
       amount: 0,
       accountId,
       isCustom: true,
-      countsToward: null,
+      countsToward: link.countsToward,
+      countsTowardDirection: link.countsTowardDirection,
+      sourceAccountId: null,
     });
     this.markChanged();
   }
@@ -410,42 +1359,250 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.markChanged();
   }
 
+  // ---- expense boxes: colours and dragging ---------------------------------------------------
+  protected expenseClass(entry: Entry): string {
+    return 'border-dashed border-indigo-300 bg-indigo-50/30' + this.expenseDrag.boxClass(entry.key);
+  }
+
+  protected dragHint(entry: Entry): string {
+    return `Drag ${entry.label} by this handle to reorder it or drop it into another account. With the keyboard: Alt + ↑ or ↓ reorders it, Alt + ← or → moves it to the account beside this one.`;
+  }
+
+  /**
+   * Only the handle is draggable, so the amount and name boxes still select text as usual. The drag
+   * image is the whole line rather than the handle alone.
+   */
+  protected startDrag(event: DragEvent, entry: Entry, box: HTMLElement): void {
+    this.expenseDrag.start(event, entry.key, entry.label, box);
+  }
+
+  protected endDrag(): void {
+    this.expenseDrag.end();
+  }
+
+  /** Over a line: the dragged one would take its place, pushing it down. */
+  protected overEntry(event: DragEvent, entry: Entry): void {
+    this.expenseDrag.overItem(event, entry.key); // the account below would otherwise claim the drop as "last"
+  }
+
+  protected dropOnEntry(event: DragEvent, accountId: string, entry: Entry): void {
+    if (!this.expenseDrag.drop(event, true)) return;
+    this.moveTo(this.expenseDrag.draggingId!, accountId, entry.key);
+  }
+
+  /** Anywhere else in an account's "Money out" list: the dragged line goes last. */
+  protected overAccount(event: DragEvent, accountId: string): void {
+    this.expenseDrag.overZone(event, accountId);
+  }
+
+  protected dropOnAccount(event: DragEvent, accountId: string): void {
+    if (!this.expenseDrag.drop(event, false)) return;
+    this.moveTo(this.expenseDrag.draggingId!, accountId, null);
+  }
+
+  /** Alt and the arrow keys do the same move without a mouse, from the handle. */
+  protected onHandleKey(event: KeyboardEvent, entry: Entry, account: Account): void {
+    if (!event.altKey) return;
+    const siblings = this.entriesFor(account.id, 'expense');
+    const here = siblings.findIndex((e) => e.key === entry.key);
+    const accounts = this.state.accounts;
+    const account_ = accounts.findIndex((a) => a.id === account.id);
+
+    switch (event.key) {
+      case 'ArrowUp':
+        if (here > 0) this.moveTo(entry.key, account.id, siblings[here - 1].key);
+        break;
+      case 'ArrowDown':
+        // Past the line below, which means before the one after it, or last.
+        if (here < siblings.length - 1) this.moveTo(entry.key, account.id, siblings[here + 2]?.key ?? null);
+        break;
+      case 'ArrowLeft':
+        if (account_ > 0) this.moveTo(entry.key, accounts[account_ - 1].id, null);
+        break;
+      case 'ArrowRight':
+        if (account_ < accounts.length - 1) this.moveTo(entry.key, accounts[account_ + 1].id, null);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  private moveTo(key: string, accountId: string, beforeKey: string | null): void {
+    this.endDrag();
+    if (moveExpense(this.state, key, accountId, beforeKey)) this.markChanged();
+  }
+
+  // ---- Deposit lines: colours and dragging ---------------------------------------------------
+  protected depositClass(entry: Entry): string {
+    return this.depositDrag.boxClass(entry.key);
+  }
+
+  protected depositDragHint(): string {
+    return 'Drag by this handle to reorder this Deposit line among the others on this account. With the keyboard: Alt + ↑ or ↓ reorders it.';
+  }
+
+  /** Mirrors `startDrag`, for a Deposit line. */
+  protected startDepositDrag(event: DragEvent, entry: Entry, box: HTMLElement): void {
+    this.depositDrag.start(event, entry.key, entry.label, box);
+  }
+
+  protected endDepositDrag(): void {
+    this.depositDrag.end();
+  }
+
+  /** Over a Deposit line: the dragged one would take its place, pushing it down. */
+  protected overDepositEntry(event: DragEvent, entry: Entry): void {
+    this.depositDrag.overItem(event, entry.key); // the list below would otherwise claim the drop as "last"
+  }
+
+  protected dropOnDepositEntry(event: DragEvent, accountId: string, entry: Entry): void {
+    if (!this.depositDrag.drop(event, true)) return;
+    this.moveDepositTo(this.depositDrag.draggingId!, accountId, entry.key);
+  }
+
+  /** Anywhere else in an account's Deposit list: the dragged line goes last. */
+  protected overDepositList(event: DragEvent, accountId: string): void {
+    this.depositDrag.overZone(event, accountId);
+  }
+
+  protected dropOnDepositList(event: DragEvent, accountId: string): void {
+    if (!this.depositDrag.drop(event, false)) return;
+    this.moveDepositTo(this.depositDrag.draggingId!, accountId, null);
+  }
+
+  /**
+   * Alt + ↑/↓ reorders a Deposit line the same way `onHandleKey` does for an expense. There is no
+   * Alt + ←/→: a Deposit line is scoped to the account it funds, not freely movable to another one
+   * the way an expense is, so only reordering within the account applies here.
+   */
+  protected onDepositHandleKey(event: KeyboardEvent, entry: Entry, account: Account): void {
+    if (!event.altKey) return;
+    const siblings = this.depositLinesFor(account);
+    const here = siblings.findIndex((e) => e.key === entry.key);
+
+    switch (event.key) {
+      case 'ArrowUp':
+        if (here > 0) this.moveDepositTo(entry.key, account.id, siblings[here - 1].key);
+        break;
+      case 'ArrowDown':
+        // Past the line below, which means before the one after it, or last.
+        if (here < siblings.length - 1) this.moveDepositTo(entry.key, account.id, siblings[here + 2]?.key ?? null);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  private moveDepositTo(key: string, accountId: string, beforeKey: string | null): void {
+    this.endDepositDrag();
+    if (moveDeposit(this.state, key, accountId, beforeKey)) this.markChanged();
+  }
+
+  /**
+   * Empties every amount on the month, income and expenses alike. The totals are left where the
+   * month started — what this month had added to them comes off again, and they keep the figure
+   * carried in from last month rather than being wiped.
+   */
+  protected clearAll(): void {
+    clearAmounts(this.state);
+    this.editingKey = null;
+    this.markChanged();
+    this.saveMessage =
+      'Cleared every income and expense amount. The totals are back to what this month started at. Press Save month to keep it, or Discard to undo.';
+  }
+
+  protected requestReset(): void {
+    this.resetOpen = true;
+  }
+
+  protected confirmReset(): void {
+    this.resetOpen = false;
+    void this.resetMonth();
+  }
+
+  /**
+   * Wipes this month back to exactly what a brand-new one looks like — every account, income and
+   * expense box gone, the default income boxes in their place — and saves it immediately, the same
+   * way any other save does: by replacing this month's entries, balances and accounts in the
+   * database rather than merely resetting what is shown here. Unlike Clear all, this is not
+   * something Discard can undo once it is done.
+   */
+  private async resetMonth(): Promise<void> {
+    this.state = createEmptyMonth(this.currentKey);
+    this.editingKey = null;
+    this.markChanged();
+    await this.saveMonth();
+  }
+
   protected startOf(b: Balance): number {
     return toSignedPence(b.base);
   }
 
-  protected beginEdit(b: Balance): void {
-    this.draft = b.base;
-    this.editing = b.key;
+  /**
+   * A custom pot's starting figure is typed inline here, one at a time. An account's own pot has
+   * no inline edit any more — its Starting balance (and, for a mortgage, its rate) are edited on
+   * the account card instead (see `potStartOf`/`setPotStart`/`setPotRate`), always as the source
+   * of truth.
+   */
+  protected isEditing(b: Balance): boolean {
+    return this.editingKey === b.key;
   }
 
-  /**
-   * What you type is the starting amount for this month and the source of truth: it is kept as
-   * typed. The expenses entered this month then move it (card payments reduce it, Tax and Savings
-   * add to theirs).
-   */
+  protected beginEdit(b: Balance): void {
+    this.draft = b.base;
+    this.editingKey = b.key;
+  }
+
+  /** What you type is kept as typed: it is this month's source of truth, not derived. */
   protected saveEdit(b: Balance): void {
     b.base = toSignedPence(this.draft) / 100;
     b.baseManual = true;
-    this.editing = null;
-    this.markChanged();
-  }
-
-  /** Drop a typed start and follow last month's total again (when last month is known). */
-  protected useCarriedForward(b: Balance): void {
-    const previous = this.snapshots.get(shiftMonth(this.currentKey, -1));
-    if (previous) b.base = (calculateMonth(previous).balancesFinalPence[b.key] ?? 0) / 100;
-    b.baseManual = false;
-    this.markChanged();
-  }
-
-  protected setCountsToward(entry: Entry, target: Balance['key'] | null): void {
-    entry.countsToward = target;
+    this.editingKey = null;
     this.markChanged();
   }
 
   protected cancelEdit(): void {
-    this.editing = null;
+    this.editingKey = null;
+  }
+
+  // ---- interest ------------------------------------------------------------------------------
+  /** Only a mortgage-kind account's pot splits a payment into interest and capital. */
+  protected chargesInterest(b: Balance): boolean {
+    return isInterestBearing(b.key, this.state.accounts);
+  }
+
+  /** This month's interest on the total, charged only in a month that pays something against it. */
+  protected interestOf(b: Balance): number {
+    return this.totals.balancesInterestPence[b.key] ?? 0;
+  }
+
+  /** What the month's lines put against the total before interest took its share. */
+  protected paidOf(b: Balance): number {
+    return -(this.totals.balancesDeltaPence[b.key] ?? 0) + this.interestOf(b);
+  }
+
+  /** What actually came off the debt: the payment less the interest it had to cover first. */
+  protected capitalOf(b: Balance): number {
+    return this.paidOf(b) - this.interestOf(b);
+  }
+
+  protected rateHint(b: Balance): string {
+    const monthly = this.money(monthlyInterestPence(b, this.state.accounts));
+    return b.annualRate > 0
+      ? `${b.annualRate}% a year on ${this.totalLabel(b)}, which is ${monthly} of interest this month on what it starts at. A payment covers that first, and only the rest comes off the debt. Change it on the account card.`
+      : `${this.totalLabel(b)} has no interest rate yet, so the whole payment comes off it. Give it one on the account card, and a payment will come off it by what is left once the month's interest is covered — the capital.`;
+  }
+
+  /** Drop a typed start and follow last month's total again (when last month is known). */
+  protected useCarriedForward(b: Balance): void {
+    const previous = this.previousSnapshot;
+    if (previous) b.base = (calculateMonth(previous).balancesFinalPence[b.key] ?? 0) / 100;
+    b.baseManual = false;
+    this.markChanged();
   }
 
   // ---- month navigation and saving -----------------------------------------------------------
@@ -458,7 +1615,8 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected onEnter(event: Event): void {
     const e = event as KeyboardEvent;
     const target = e.target as HTMLElement | null;
-    if (!this.dirty || this.saveState === 'saving' || this.editing !== null || e.isComposing) return;
+    if (this.dialogOpen) return;
+    if (!this.dirty || this.saveState === 'saving' || this.editingKey !== null || e.isComposing) return;
     if (target?.closest('form, button, select, textarea, a')) return;
     e.preventDefault();
     void this.saveMonth();
@@ -470,11 +1628,84 @@ export class MonthWorkspaceComponent implements DoCheck {
     if (this.dirty) event.preventDefault();
   }
 
+  /** Left and right step through the months — unless a dialog is open, or Alt is moving an expense. */
   @HostListener('window:keydown', ['$event'])
   protected onKey(event: KeyboardEvent): void {
+    if (this.dialogOpen || event.altKey || event.ctrlKey || event.metaKey) return;
     if ((event.target as HTMLElement | null)?.matches('input, select, textarea, [contenteditable="true"]')) return;
     if (event.key === 'ArrowLeft') this.previousMonth();
     if (event.key === 'ArrowRight') this.nextMonth();
+  }
+
+  protected get dialogOpen(): boolean {
+    return this.overviewOpen || this.infoOpen || this.resetOpen;
+  }
+
+  // ---- six months overview -------------------------------------------------------------------
+  /** Opens on the five months before the one on screen, with it last. */
+  protected openOverview(): void {
+    this.overviewStart = shiftMonth(this.currentKey, -5);
+    this.buildOverview();
+    this.overviewOpen = true;
+  }
+
+  /** One month on or back: a month joins one side and the far column drops off. */
+  protected shiftOverview(by: number): void {
+    const next = shiftMonth(this.overviewStart, by);
+    const { first, last } = this.overviewBounds;
+    if (next < first || next > last) return;
+    this.overviewStart = next;
+    this.buildOverview();
+  }
+
+  protected get canOverviewBack(): boolean {
+    return this.overviewStart > this.overviewBounds.first;
+  }
+
+  protected get canOverviewForward(): boolean {
+    return this.overviewStart < this.overviewBounds.last;
+  }
+
+  /**
+   * How far the window may scroll: back until the earliest month we hold is the last column, on
+   * until the latest is the first. There is nothing to see beyond that in either direction.
+   */
+  private get overviewBounds(): { first: string; last: string } {
+    const keys = [...this.snapshots.keys(), this.currentKey];
+    return {
+      first: shiftMonth(keys.reduce((a, b) => (b < a ? b : a)), -5),
+      last: keys.reduce((a, b) => (b > a ? b : a)),
+    };
+  }
+
+  /**
+   * The month on screen is read live, unsaved changes included; the rest come from what was loaded.
+   * A month we hold nothing for shows dashes rather than zeros, which would read as a real figure.
+   */
+  private buildOverview(): void {
+    const keys = Array.from({ length: 6 }, (_, i) => shiftMonth(this.overviewStart, i));
+    const totals = keys.map((key) => {
+      const source = key === this.currentKey ? this.state : this.snapshots.get(key);
+      return source ? calculateMonth(source) : null;
+    });
+
+    this.overviewColumns = keys.map((key) => ({
+      key,
+      label: monthShortLabel(key),
+      status: key === this.currentKey && this.dirty ? 'Editing' : this.savedMonths.has(key) ? 'Saved' : this.snapshots.has(key) || key === this.currentKey ? 'Draft' : '',
+      current: key === this.currentKey,
+    }));
+
+    this.overviewRows = [
+      { label: 'Total income', colour: 'text-slate-900', values: totals.map((t) => t?.incomePence ?? null) },
+      { label: 'Total outgoing', colour: 'text-slate-900', values: totals.map((t) => t?.outgoingPence ?? null) },
+      { label: 'Pocket money', colour: '', emphasis: true, signed: true, values: totals.map((t) => t?.remainingPence ?? null) },
+      ...this.state.balances.map((b) => ({
+        label: this.totalLabel(b),
+        colour: this.totalColour(b),
+        values: totals.map((t) => (t ? (t.balancesFinalPence[b.key] ?? 0) : null)),
+      })),
+    ];
   }
 
   protected previousMonth(): void {
@@ -496,32 +1727,24 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /**
-   * Copies every amount (income, expenses, savings, tax, card payment) into next month, replacing
-   * what is there even if next month is already saved. It arrives as unsaved changes, so nothing is
-   * overwritten until Save month, and Discard restores the previous next month.
+   * Fills this month in from the month before it: every line last month has, with the amount it has
+   * there — the extra income and custom expense boxes included, not only the built-in lines. That
+   * is how a month that repeats is filled in now that expenses start at zero. It arrives as unsaved
+   * changes, so nothing is stored until Save month and Discard undoes it. The carried starting
+   * balances are this month's own and are left alone.
    */
-  protected copyToNextMonth(): void {
+  protected copyFromPreviousMonth(): void {
     if (this.dirty) {
-      this.blockedMessage = 'Save this month before copying it to the next one.';
+      this.blockedMessage = 'Save or discard your changes before copying last month in.';
       return;
     }
-    const source = this.state;
-    const nextKey = shiftMonth(source.month, 1);
-    const totals = calculateMonth(source);
-    const copy = cloneMonth(source);
-    copy.month = nextKey;
-    // Keep the existing revision so saving over an already-saved month is not treated as stale.
-    copy.revision = this.snapshots.get(nextKey)?.revision ?? 0;
-    // Balances still carry forward from this month's totals.
-    this.carryBalances(copy, totals, this.snapshots.get(nextKey));
+    const previous = this.previousSnapshot;
+    if (!previous) return;
+    fillFromMonth(this.state, previous);
 
-    this.currentKey = nextKey;
-    this.state = copy;
-    this.dirty = true;
-    this.editing = null;
-    this.saveState = 'idle';
-    this.blockedMessage = '';
-    this.saveMessage = `Copied from ${monthLabel(source.month)}. Review it, then press Save month.`;
+    this.markChanged();
+    this.editingKey = null;
+    this.saveMessage = `Copied the amounts from ${monthLabel(previous.month)}. Review them, then press Save month.`;
   }
 
   protected discardChanges(): void {
@@ -531,12 +1754,22 @@ export class MonthWorkspaceComponent implements DoCheck {
   private load(key: string): void {
     const snapshot = this.snapshots.get(key);
     this.currentKey = key;
-    this.state = snapshot ? cloneMonth(snapshot) : createEmptyMonth(key);
+    this.state = snapshot ? cloneMonth(snapshot) : this.freshMonth(key);
     this.dirty = false;
-    this.editing = null;
-    this.saveState = 'idle';
-    this.saveMessage = '';
-    this.blockedMessage = '';
+    this.editingKey = null;
+    this.clearMessages();
+  }
+
+  /**
+   * A month we hold nothing for. It still uses the layout of the latest month we do have, so the
+   * lines sit in the accounts the user put them in; only the built-in default is left when there is
+   * no month at all. Amounts are zero, and balances do not carry across the gap.
+   */
+  private freshMonth(key: string): MonthState {
+    const fresh = createEmptyMonth(key);
+    const latest = [...this.snapshots.values()].sort((x, y) => x.month.localeCompare(y.month)).pop();
+    if (latest) applyLayout(fresh, latest);
+    return fresh;
   }
 
   protected async saveMonth(): Promise<void> {
@@ -557,12 +1790,15 @@ export class MonthWorkspaceComponent implements DoCheck {
       try {
         const result = await this.api.saveMonth(buildMonthPayload(state));
         if (result.status === 'failed') throw new Error(result.error ?? 'The server rejected this month');
-        message =
-          result.status === 'pending'
-            ? 'Accepted. Still processing in the background.'
-            : result.status === 'superseded'
-              ? 'A newer save already exists for this month.'
-              : 'Saved.';
+        // Still pending once the polling is over means the server took the month but never
+        // confirmed it. It is not saved, and saying otherwise would leave the month looking
+        // stored while later months go on carrying forward a figure the server never wrote.
+        if (result.status === 'pending') {
+          throw new Error(
+            'The server took this month but has not confirmed it. Nothing has been saved — your changes are still here, so try again in a moment.',
+          );
+        }
+        message = result.status === 'superseded' ? 'A newer save already exists for this month.' : 'Saved.';
       } catch (err) {
         this.saveState = 'error';
         this.saveMessage = err instanceof Error ? err.message : 'Could not save. Your changes are kept.';
@@ -579,7 +1815,9 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   /**
    * Next month starts from this month's totals, except where its start was typed by the user: a
-   * typed start is the source of truth and is kept.
+   * typed start is the source of truth and is kept. A spending account's own pot (`SPENDING_POT_KINDS`)
+   * is a further exception — it is a starting balance typed by hand each month, never money carried
+   * in from what it happened to finish the month before at (see `seedDepositTotals` in `month-calc.ts`).
    */
   private carryBalances(
     target: MonthState,
@@ -591,10 +1829,16 @@ export class MonthWorkspaceComponent implements DoCheck {
       if (typed) {
         b.base = typed.base;
         b.baseManual = true;
-      } else {
-        b.base = (totals.balancesFinalPence[b.key] ?? 0) / 100;
-        b.baseManual = false;
+        continue;
       }
+      const account = target.accounts.find((a) => depositBalanceKey(a.id) === b.key);
+      if (account && SPENDING_POT_KINDS.has(account.kind)) {
+        b.base = 0;
+        b.baseManual = true;
+        continue;
+      }
+      b.base = (totals.balancesFinalPence[b.key] ?? 0) / 100;
+      b.baseManual = false;
     }
   }
 
@@ -610,16 +1854,24 @@ export class MonthWorkspaceComponent implements DoCheck {
     this.savedMonths.add(saved.month);
 
     const nextKey = shiftMonth(saved.month, 1);
-    if (this.savedMonths.has(nextKey)) return;
+    if (!this.savedMonths.has(nextKey)) {
+      const totals = calculateMonth(saved);
+      const next = cloneMonth(saved);
+      next.month = nextKey;
+      next.revision = 0;
+      // Balances carry forward, and so does plain income, but no amount that moved a total does:
+      // an expense, or an income box pointed at a pot, is this month's own. Its movement is
+      // already inside the balance carried across, so bringing the amount over would apply it
+      // twice. "Copy previous month" is the explicit way to carry figures over.
+      this.carryBalances(next, totals, this.snapshots.get(nextKey));
+      for (const e of next.entries) if (!carriesToNextMonth(e)) e.amount = 0;
+      this.snapshots.set(nextKey, next);
+    }
 
-    const totals = calculateMonth(saved);
-    const next = cloneMonth(saved);
-    next.month = nextKey;
-    next.revision = 0;
-    // Balances carry forward; this month's savings, tax and card payment start again at zero.
-    this.carryBalances(next, totals, this.snapshots.get(nextKey));
-    for (const e of next.entries) if (e.kind === 'expense' && LINKED_EXPENSES[e.key]) e.amount = 0;
-    this.snapshots.set(nextKey, next);
+    // Nothing else is touched. A month that already exists is its own: the lines it holds, and the
+    // ones the user has added to it, are not replaced by the month being saved here. Only a month
+    // that does not exist yet is built from this one, just above, and "Copy previous month"
+    // is how figures are brought across on purpose.
   }
 
   private async syncFromServer(signedIn: boolean): Promise<void> {
@@ -631,12 +1883,22 @@ export class MonthWorkspaceComponent implements DoCheck {
     }
     try {
       const months = await this.api.loadMonths();
+      // Before the months are chained together: an account's own total has to exist on each of
+      // them for the chaining below to carry it, and a month saved before accounts had totals of
+      // their own comes back without one.
+      for (const m of months) syncDepositBalances(m);
+      // Each month starts where the one before it finished, so that is worked out here rather
+      // than taken on trust: a figure stored before a total learned to follow a line, or while
+      // this month was not loaded, would otherwise keep every month after it out by the same
+      // amount. A start typed by hand is left alone. It is only put back on the server when the
+      // month is next saved.
+      rebaseFromPreviousMonths(months);
       for (const m of months) this.snapshots.set(m.month, m);
       // Drafts (carried-forward months nobody saved yet) have revision 0.
       for (const m of months) if (m.revision > 0) this.savedMonths.add(m.month);
-      const latestDraft = months.filter((m) => m.revision === 0).map((m) => m.month).sort().pop();
-      const latest = months.map((m) => m.month).sort().pop();
-      this.load(latestDraft ?? latest ?? todayKey());
+      // The app always opens on the calendar month we are in: its saved month or carried-forward
+      // draft when the server has one, otherwise a fresh month. Other months are an arrow away.
+      this.load(todayKey());
     } catch {
       this.load(todayKey());
       this.saveState = 'error';

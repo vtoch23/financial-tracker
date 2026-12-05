@@ -29,14 +29,15 @@ def test_deliver_pending_saves_the_month_once(session_factory) -> None:
 
     with session_factory() as db:
         assert db.get(Command, key).status == "succeeded"
-        assert db.scalar(select(func.count()).select_from(MonthEntry)) == 7
+        # November's 7 lines, plus the 7 December's carried-forward draft starts with.
+        assert db.scalar(select(func.count()).select_from(MonthEntry)) == 14
         assert (
             db.scalar(select(func.count()).select_from(Outbox).where(Outbox.published_at.is_(None)))
             == 0
         )
         # running delivery again must not duplicate anything
         deliver_pending(session_factory)
-        assert db.scalar(select(func.count()).select_from(MonthEntry)) == 7
+        assert db.scalar(select(func.count()).select_from(MonthEntry)) == 14
 
 
 def test_inprocess_mode_makes_a_signed_in_save_persist(

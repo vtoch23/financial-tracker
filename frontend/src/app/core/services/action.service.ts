@@ -2,7 +2,8 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { Account, AccountKind, Balance, Entry, MonthState, createEmptyMonth, newId } from '../../month/month.model';
+import { Account, AccountKind, Balance, BalanceDirection, CustomPotKey, DepositBalanceKey, Entry, EntryKind, LegacyBalanceKey, MonthState, createEmptyMonth, isCustomPotBalance, isDepositBalance, newId } from '../../month/month.model';
+import { LEGACY_BALANCE_KEYS } from '../../month/month-calc';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
 
@@ -16,10 +17,19 @@ interface ServerMonth {
   month: string;
   status: 'draft' | 'saved';
   revision: number;
-  accounts: { id: string; name: string; kind: AccountKind; fundedByAccountId: string | null }[];
-  entries: { kind: 'income' | 'expense'; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean; meta?: Record<string, unknown> }[];
-  balances: { key: Balance['key']; label: string; basePence: number; baseIsManual?: boolean }[];
-  fields: { kind: 'income' | 'expense'; key: string; label: string; accountId: string | null }[];
+  accounts: { id: string; name: string; kind: AccountKind }[];
+  entries: {
+    kind: EntryKind;
+    key: string;
+    label: string;
+    amountPence: number;
+    accountId: string;
+    isCustom: boolean;
+    meta?: Record<string, unknown>;
+    sourceAccountId: string | null;
+  }[];
+  balances: { key: string; label: string; basePence: number; baseIsManual?: boolean; annualRateBp?: number }[];
+  fields: { kind: EntryKind; key: string; label: string; accountId: string | null }[];
 }
 
 const TOKEN_KEY = 'ft.accessToken';
@@ -69,7 +79,9 @@ export class ActionService {
     for (let attempt = 0; attempt < 10; attempt++) {
       const result = await this.request<CommandResult>('GET', `/api/commands/${commandId}`);
       if (result.status !== 'pending') return result;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      // A month is usually applied within a few milliseconds of the response, so the first wait is
+      // short and saving feels immediate; the rest are a second apart, as a slow one deserves.
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 150 : 1000));
     }
     return { commandId, status: 'pending' };
   }
@@ -133,10 +145,10 @@ export class ActionService {
 }
 
 function toMonthState(server: ServerMonth): MonthState {
-  const accounts: Account[] = server.accounts.map(({ id, name, kind, fundedByAccountId }) => ({ id, name, kind, fundedBy: fundedByAccountId }));
+  const accounts: Account[] = server.accounts.map(({ id, name, kind }) => ({ id, name, kind }));
   const fallbackAccount = accounts[0]?.id ?? newId();
 
-  // A carried-forward draft has balances but no entries yet: rebuild its lines from field definitions.
+  // Fallback for a draft stored before carry-forward wrote its lines: rebuild them from the catalogue.
   const entries: Entry[] = server.entries.length
     ? server.entries.map((e) => ({
         kind: e.kind,
@@ -145,7 +157,13 @@ function toMonthState(server: ServerMonth): MonthState {
         amount: e.amountPence / 100,
         accountId: e.accountId,
         isCustom: e.isCustom,
-        countsToward: asBalanceKey(e.meta?.['countsToward']),
+        // A money-in line names no total of its own: it always feeds the one belonging to the
+        // account it was paid into. Months saved before that was settled still carry a name in
+        // their meta; dropping it here keeps it out of the payload, so it clears on the next
+        // save. The totals ignore it either way (see linkedBalance).
+        countsToward: e.kind === 'deposit' ? null : asCountsToward(e.meta?.['countsToward']),
+        countsTowardDirection: e.kind === 'deposit' ? null : asDirection(e.meta?.['countsTowardDirection']),
+        sourceAccountId: e.sourceAccountId,
       }))
     : server.fields.map((f) => ({
         kind: f.kind,
@@ -155,19 +173,42 @@ function toMonthState(server: ServerMonth): MonthState {
         accountId: f.accountId ?? fallbackAccount,
         isCustom: f.key.startsWith('c_'),
         countsToward: null,
+        countsTowardDirection: null,
+        sourceAccountId: null,
       }));
 
+  // There are no fixed built-in pots any more: every balance the server holds is either an
+  // account's own pot or one a user made with "Create a pot" — `syncDepositBalances` /
+  // `syncCustomPotBalances` drop any whose account or expense has since gone.
+  const balances: Balance[] = server.balances.map(toBalance);
   const template = createEmptyMonth(server.month);
-  const balances: Balance[] = template.balances.map((b) => {
-    const found = server.balances.find((s) => s.key === b.key);
-    return found
-      ? { key: b.key, label: found.label, base: found.basePence / 100, baseManual: found.baseIsManual ?? false }
-      : { ...b };
-  });
 
   return { month: server.month, revision: server.revision, accounts: accounts.length ? accounts : template.accounts, entries, balances };
 }
 
-function asBalanceKey(value: unknown): Balance['key'] | null {
-  return value === 'savings' || value === 'tax_saved' || value === 'credit_card' ? value : null;
+/** Pence and basis points on the wire, pounds and percent in the UI. */
+function toBalance(wire: ServerMonth['balances'][number]): Balance {
+  return {
+    key: wire.key as Balance['key'],
+    label: wire.label,
+    base: wire.basePence / 100,
+    baseManual: wire.baseIsManual ?? false,
+    annualRate: (wire.annualRateBp ?? 0) / 100,
+  };
+}
+
+/**
+ * What a line's `countsToward` may name: an account's pot, one a custom expense made for itself,
+ * or — a month saved before either existed — one of the old fixed totals.
+ */
+function asCountsToward(value: unknown): DepositBalanceKey | CustomPotKey | LegacyBalanceKey | null {
+  if (typeof value !== 'string') return null;
+  if (isCustomPotBalance(value)) return value;
+  if (isDepositBalance(value)) return value;
+  if (LEGACY_BALANCE_KEYS.has(value as LegacyBalanceKey)) return value as LegacyBalanceKey;
+  return null;
+}
+
+function asDirection(value: unknown): BalanceDirection | null {
+  return value === 'add' || value === 'subtract' ? value : null;
 }

@@ -9,6 +9,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.db import Base, get_db
 from app.main import app
+from app.services.summary import custom_pot_key, deposit_balance_key
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +66,14 @@ def client(session_factory):
 
 # --- fixtures shared by the month tests (anonymised numbers) ---------------------------------
 MAIN = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
-CARD = uuid.UUID("00000000-0000-0000-0000-0000000000a2")
+CREDIT = uuid.UUID("00000000-0000-0000-0000-0000000000a2")
+
+# There are no fixed built-in pots any more: "savings" and "tax" are plain custom expenses that
+# each made a pot of their own with "Create a pot", and "credit_card" points at CREDIT's own pot
+# (CREDIT is a credit-kind account, so it carries one automatically).
+SAVINGS_POT = custom_pot_key("savings")
+TAX_POT = custom_pot_key("tax")
+CREDIT_POT = deposit_balance_key(CREDIT)
 
 
 def _expense(key: str, label: str, pence: int, account=MAIN, **extra) -> dict:
@@ -75,6 +83,7 @@ def _expense(key: str, label: str, pence: int, account=MAIN, **extra) -> dict:
         "label": label,
         "amountPence": pence,
         "accountId": str(account),
+        "isCustom": True,
         **extra,
     }
 
@@ -86,7 +95,7 @@ def month_payload(**overrides) -> dict:
         "schemaVersion": 1,
         "accounts": [
             {"id": str(MAIN), "name": "Main account", "kind": "current"},
-            {"id": str(CARD), "name": "Credit card", "kind": "credit_card"},
+            {"id": str(CREDIT), "name": "Credit card", "kind": "credit"},
         ],
         "entries": [
             {
@@ -98,16 +107,16 @@ def month_payload(**overrides) -> dict:
             },
             _expense("rent", "Rent", 100000),
             _expense("groceries", "Groceries", 20000),
-            _expense("c_massage", "Massage", 5000, CARD, isCustom=True),
-            # Linked expenses: these also move the carried-forward balances.
-            _expense("savings", "Savings", 20000),
-            _expense("tax", "Tax", 8000),
-            _expense("credit_card", "Credit card", 30000),
+            _expense("c_massage", "Massage", 5000, CREDIT),
+            # Each of these points at a pot of its own via "Create a pot" / its account's pot.
+            _expense("savings", "Savings", 20000, meta={"countsToward": SAVINGS_POT}),
+            _expense("tax", "Tax", 8000, meta={"countsToward": TAX_POT}),
+            _expense("credit_card", "Credit card", 30000, meta={"countsToward": CREDIT_POT}),
         ],
         "balances": [
-            {"key": "savings", "label": "Savings", "basePence": 50000},
-            {"key": "tax_saved", "label": "Tax saved", "basePence": 10000},
-            {"key": "credit_card", "label": "Credit card remaining", "basePence": 90000},
+            {"key": SAVINGS_POT, "label": "Savings", "basePence": 50000},
+            {"key": TAX_POT, "label": "Tax saved", "basePence": 10000},
+            {"key": CREDIT_POT, "label": "Credit card remaining", "basePence": 90000},
         ],
     }
     payload.update(overrides)

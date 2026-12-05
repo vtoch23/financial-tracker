@@ -9,7 +9,14 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.services.summary import BALANCE_KEYS
+from app.services.summary import (
+    DIRECTIONS,
+    custom_pot_key,
+    deposit_balance_key,
+    is_custom_pot_balance,
+    is_deposit_balance,
+    is_known_balance,
+)
 
 MAX_PENCE = 10**12
 KEY_PATTERN = r"^[a-z0-9_]{1,64}$"
@@ -22,38 +29,57 @@ class WireModel(BaseModel):
 class AccountIn(WireModel):
     id: UUID
     name: str = Field(min_length=1, max_length=80)
-    kind: Literal["current", "savings", "credit_card", "cash"] = "current"
+    kind: Literal["current", "savings", "credit", "cash", "investments", "mortgage"] = (
+        "current"
+    )
     position: int = Field(default=0, ge=0)
-    funded_by_account_id: UUID | None = None
 
 
 class EntryIn(WireModel):
-    kind: Literal["income", "expense"]
+    # "deposit" is a money-in line on an account that holds money put aside: it says where money
+    # an expense has already moved then went. It changes no total of its own.
+    # "transfer" is a "Deposit" line: how much moves in from the account named in its own
+    # `source_account_id`, typed directly by the user. An account may have several, each with its
+    # own source. Like a deposit it changes no total, and the frontend is what adds it to the
+    # funding account's own outgoing — the backend only stores it.
+    kind: Literal["income", "expense", "deposit", "transfer"]
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
     amount_pence: int = Field(ge=0, le=MAX_PENCE)
     account_id: UUID
     is_custom: bool = False
     position: int = Field(default=0, ge=0)
-    # meta.countsToward ("savings" | "tax_saved" | "credit_card") links an expense to a total.
+    # Only meaningful on a transfer line: which account its Deposit money comes from. Null until
+    # the user has picked one.
+    source_account_id: UUID | None = None
+    # meta.countsToward names a total this line moves; meta.countsTowardDirection ("add" or
+    # "subtract") says which way, overriding the total's own direction.
     meta: dict[str, str | int | bool | None] = Field(default_factory=dict)
 
     @field_validator("meta")
     @classmethod
     def _check_counts_toward(cls, meta: dict[str, str | int | bool | None]):
         target = meta.get("countsToward")
-        if target is not None and target not in BALANCE_KEYS:
-            raise ValueError("countsToward must be savings, tax_saved or credit_card")
+        if target is not None and not (isinstance(target, str) and is_known_balance(target)):
+            raise ValueError("countsToward must name a pot this month knows about")
+        direction = meta.get("countsTowardDirection")
+        if direction is not None and direction not in DIRECTIONS:
+            raise ValueError("countsTowardDirection must be add or subtract")
         return meta
 
 
 class BalanceIn(WireModel):
+    # Either `deposits_<account id>` (one account's own total, fed by its Deposit) or
+    # `pot_<entry key>` (one custom expense's own total, made with "Create a pot") — both carry
+    # forward like any other pot, and both can be deleted.
     key: str = Field(pattern=KEY_PATTERN)
     label: str = Field(min_length=1, max_length=80)
     # Signed: an overpaid credit card is a legitimate negative balance.
     base_pence: int = Field(ge=-MAX_PENCE, le=MAX_PENCE)
     # True when the user typed this starting balance (source of truth: never overwritten).
     base_is_manual: bool = False
+    # Interest the debt charges, in basis points a year: 291 is 2.91%, 0 charges none.
+    annual_rate_bp: int = Field(default=0, ge=0, le=10_000)
 
 
 class TotalsIn(WireModel):
@@ -82,22 +108,58 @@ class MonthSavePayload(WireModel):
         if len({a.name.strip().lower() for a in self.accounts}) != len(self.accounts):
             raise ValueError("account names must be unique")
 
-        funded = {a.id: a.funded_by_account_id for a in self.accounts if a.funded_by_account_id}
-        for account_id, source_id in funded.items():
-            if source_id == account_id:
-                raise ValueError("an account cannot fund itself")
-            if source_id not in account_ids:
-                raise ValueError("funding account is not part of this month")
-            if source_id in funded:
-                raise ValueError("a funding account cannot itself be funded by a transfer")
-
         entry_keys = [(e.kind, e.key) for e in self.entries]
         if len(set(entry_keys)) != len(entry_keys):
             raise ValueError("duplicate entry keys")
         if any(e.account_id not in account_ids for e in self.entries):
             raise ValueError("entry references an unknown account")
 
+        # Any account may fund any other, through as many Deposit lines as it likes, and a chain is
+        # fine (the current account tops up the card, which tops up the savings pot): each line's
+        # own figure is typed in independently. The one shape that cannot work is a loop, where
+        # funding never bottoms out at an account that pays for itself.
+        sources: dict[UUID, set[UUID]] = {}
+        for e in self.entries:
+            if e.kind != "transfer" or e.source_account_id is None:
+                continue
+            if e.source_account_id == e.account_id:
+                raise ValueError("an account cannot fund itself")
+            if e.source_account_id not in account_ids:
+                raise ValueError("funding account is not part of this month")
+            sources.setdefault(e.account_id, set()).add(e.source_account_id)
+        in_progress: set[UUID] = set()
+        done: set[UUID] = set()
+
+        def visit(node: UUID) -> None:
+            if node in done:
+                return
+            in_progress.add(node)
+            for parent in sources.get(node, ()):
+                if parent in in_progress:
+                    raise ValueError("accounts cannot fund each other in a loop")
+                visit(parent)
+            in_progress.discard(node)
+            done.add(node)
+
+        for node in sources:
+            visit(node)
+
         balance_keys = [b.key for b in self.balances]
         if len(set(balance_keys)) != len(balance_keys):
             raise ValueError("duplicate balance keys")
+        # A per-account total belongs to one of this month's accounts; a key naming an account
+        # that is not here would carry forward for ever with nothing to feed it. The account's kind
+        # is not checked: changing a kind must not strand a total the account already holds.
+        pot_of = {deposit_balance_key(a): a for a in account_ids}
+        for key in balance_keys:
+            if is_deposit_balance(key) and key not in pot_of:
+                raise ValueError("balance names an unknown account")
+
+        # A pot made with "Accumulate in Month totals" belongs to one of this month's entries, the
+        # one whose key it names; a key naming no entry here would carry forward for ever with
+        # nothing left that could ever feed it again.
+        entry_pot_keys = {custom_pot_key(e.key) for e in self.entries}
+        for key in balance_keys:
+            if is_custom_pot_balance(key) and key not in entry_pot_keys:
+                raise ValueError("balance names an unknown entry")
         return self

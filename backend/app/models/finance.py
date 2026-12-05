@@ -54,7 +54,8 @@ class Account(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_accounts_user_name"),
         CheckConstraint(
-            "kind IN ('current','savings','credit_card','cash')", name="ck_accounts_kind"
+            "kind IN ('current','savings','credit','cash','investments','mortgage')",
+            name="ck_accounts_kind",
         ),
     )
 
@@ -63,11 +64,6 @@ class Account(Base):
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="current")
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    # When set, this account is topped up by a transfer from that account, sized to cover this
-    # account's own expenses. The transfer is derived, never stored, and never changes totals.
-    funded_by_account_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("accounts.id"), nullable=True
-    )
 
 
 class Month(Base):
@@ -93,12 +89,27 @@ class Month(Base):
 
 
 class MonthEntry(Base):
-    """An income or expense line. Custom fields are simply rows with is_custom = true."""
+    """An income, expense, deposit or transfer line. Custom fields are rows with is_custom = true.
+
+    A *deposit* is a money-in line on an account that holds money put aside (savings or
+    investments): it records where money an expense has already moved then went. It takes nothing
+    off the month — counting it would take the same money off twice — so it is a separate kind.
+    What it does feed is the account's own carried total, `deposits_<account id>`, which builds up
+    month by month.
+
+    A *transfer* is a "Deposit" line: how much moves in from the account named in its own
+    `source_account_id`, typed directly rather than derived. An account may hold several, each
+    with its own source, added with "+ Deposit". It changes no total either, for the same reason a
+    deposit does not; the per-account math that adds it to the funding account's own outgoing
+    lives in the frontend only (see month-calc.ts), same as every other per-account figure.
+    """
 
     __tablename__ = "month_entries"
     __table_args__ = (
         UniqueConstraint("month_id", "key", name="uq_month_entries_month_key"),
-        CheckConstraint("kind IN ('income','expense')", name="ck_month_entries_kind"),
+        CheckConstraint(
+            "kind IN ('income','expense','deposit','transfer')", name="ck_month_entries_kind"
+        ),
         CheckConstraint("amount_pence >= 0", name="ck_month_entries_amount"),
     )
 
@@ -114,13 +125,19 @@ class MonthEntry(Base):
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     meta: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
+    # A transfer-kind line's own funder: which account its Deposit money comes from. Null on
+    # every other kind, and on a transfer line nobody has picked a source for yet.
+    source_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id"), nullable=True
+    )
 
 
 class MonthBalance(Base):
-    """Carried-forward pot: savings, tax_saved, credit_card or a user-defined pot."""
+    """Carried-forward pot: savings, tax_saved, credit_card, mortgage, or one account's own total
+    (`deposits_<account id>`, built up by the money-in lines paid into that account)."""
 
     __tablename__ = "month_balances"
-    __table_args__ = (CheckConstraint("delta_pence >= 0", name="ck_month_balances_delta"),)
+    # No sign constraint on delta_pence: a movement is signed, so a line may pay a pot down.
 
     month_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("months.id", ondelete="CASCADE"), primary_key=True
@@ -134,6 +151,11 @@ class MonthBalance(Base):
     # forward and edits to earlier months never overwrite it.
     base_is_manual: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
+    )
+    # Interest the debt charges, in basis points a year (291 = 2.91%), 0 for one charging none.
+    # A payment covers the month's interest first; only what is left comes off what is owed.
+    annual_rate_bp: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
     )
     # Account the money moves out of (e.g. the Barclays account paying the card).
     account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"), nullable=True)
