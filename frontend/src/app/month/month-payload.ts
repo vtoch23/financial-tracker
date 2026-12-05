@@ -6,7 +6,7 @@ export interface MonthSavePayload {
   month: string; // YYYY-MM-01
   revision: number;
   schemaVersion: 1;
-  accounts: { id: string; name: string; kind: string; position: number; fundedByAccountId: string | null }[];
+  accounts: { id: string; name: string; kind: string; position: number }[];
   entries: {
     kind: string;
     key: string;
@@ -16,6 +16,7 @@ export interface MonthSavePayload {
     isCustom: boolean;
     position: number;
     meta: Record<string, string>;
+    sourceAccountId: string | null;
   }[];
   balances: { key: string; label: string; basePence: number; baseIsManual: boolean; annualRateBp: number }[];
   clientTotals: { incomePence: number; outgoingPence: number; remainingPence: number };
@@ -27,12 +28,11 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
     month: `${state.month}-01`,
     revision: state.revision,
     schemaVersion: 1,
-    accounts: state.accounts.map(({ id, name, kind, fundedBy }, position) => ({
+    accounts: state.accounts.map(({ id, name, kind }, position) => ({
       id,
       name: name.trim() || 'Account',
       kind,
       position,
-      fundedByAccountId: fundedBy,
     })),
     entries: state.entries.map((entry, position) => ({
       kind: entry.kind,
@@ -48,6 +48,7 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
             ...(entry.countsTowardDirection ? { countsTowardDirection: entry.countsTowardDirection } : {}),
           }
         : {}) as Record<string, string>,
+      sourceAccountId: entry.kind === 'transfer' ? entry.sourceAccountId : null,
     })),
     // Only the carried-in base is sent; the server derives each movement from the linked expense.
     balances: state.balances.map((b) => ({

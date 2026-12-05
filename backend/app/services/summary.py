@@ -2,26 +2,16 @@
 
 The frontend mirrors this logic in `frontend/src/app/month/month-calc.ts`; both are tested
 against the same fixture numbers. Per-account figures (and transfers between accounts) are only
-shown in the UI and never change these totals, so they live in the frontend only.
+shown in the UI and never change these totals, so they live in the frontend only — in particular,
+a transfer's amount never reaches `outgoing_pence` here, only each account's own Out in the UI.
 
-Carried balances (savings, tax saved, holidays, credit card, mortgage) are driven by the lines
-that name them: the built-in expenses below, or any line whose `meta.countsToward` names a
-balance — which is the only way anything feeds Holidays, since it has no built-in expense of its
-own; a custom field pointed at it from the "Counts toward" dropdown does the same job.
-
-    expense 'savings'     -> balance 'savings'      (final = base + amount)
-    expense 'tax'         -> balance 'tax_saved'    (final = base + amount)
-    expense 'credit_card' -> balance 'credit_card'  (final = base - payment)
-
-A *deposit* is a money-in line on an account that holds money put aside — a savings or an
-investments account: it says where money an expense has already moved then went, into as many
-named pots as the user wants. The expense leaving the account that paid it is what the month
-counts; a deposit takes nothing off the month, so counting it as an outgoing would take the same
-money off twice. (For a savings account that expense is the built-in Savings line, which is also
-the only thing feeding the Savings total.)
-
-What a deposit does feed is a carried-forward total of its own, one per account, keyed
-`deposits_<account id>`:
+There are no fixed built-in totals any more: every pot is either an account's own (keyed
+`deposits_<account id>`, fed by its "Deposit" line) or one a custom expense built for itself with
+"Create a pot" (keyed `pot_<entry key>`), and both are deletable. A line feeds whichever pot its
+`meta.countsToward` names — an expense, income or transfer line all resolve the same way — except
+a *deposit* line (see `MonthEntry.kind`), which always feeds the one belonging to the account it
+was paid into: it says where money an expense has already moved then went, so it takes nothing off
+the month, and letting it also choose a pot via `countsToward` would count that money twice.
 
     deposit on account A -> balance 'deposits_<A>'  (final = base + what A's lines come to)
 
@@ -29,15 +19,10 @@ That total behaves like any other pot — it starts at what the month before it 
 the user may type a starting figure instead — so the money paid into the account builds up month
 on month instead of reading as this month's split alone.
 
-A *transfer* is the "Deposit" line an account funded from another has (see `MonthEntry.kind`): how
-much moves in from the account funding it, typed directly rather than derived. On a savings or
-investments account it feeds the same total a deposit does — it has replaced money-in lines as the
-only way such an account grows one — so `calculate_month` needs to know which accounts those are;
-everywhere else, an account's kind plays no part.
-
 Each contribution is signed, and `final = base + delta`. Which way a line goes is the total's own
-direction — a card or a mortgage is paid off, the rest grow — unless the line says otherwise with
-`meta.countsTowardDirection`, which is how an income box chooses (a refund paying off the card).
+direction — a credit-card or mortgage account's pot is paid off, everything else grows — unless
+the line says otherwise with `meta.countsTowardDirection`, which is how an income box chooses (a
+refund paying off the card). Only a mortgage-kind account's pot charges interest, at its own rate.
 
 Income that names a total is earmarked: it arrives and goes straight back out to that total, so it
 counts once as income and once as outgoing and nets to nothing in what is left over. A refund that
@@ -46,33 +31,41 @@ pays a card down is real income and real money leaving, but it was never pocket 
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-LINKED_EXPENSES = {
-    "savings": "savings",
-    "tax": "tax_saved",
-    "credit_card": "credit_card",
-    "mortgage": "mortgage",
-}
-# Totals whose payments are partly interest: only what a payment leaves over comes off the debt.
-INTEREST_BEARING = frozenset({"mortgage"})
-BALANCE_KEYS = frozenset({"savings", "tax_saved", "holidays", "credit_card", "mortgage"})
-# A balance its lines pay off (a card, a mortgage) instead of growing.
-REDUCING_BALANCES = frozenset({"credit_card", "mortgage"})
 DIRECTIONS = {"add": 1, "subtract": -1}
 # A savings account's own carried total, fed by its money-in lines. The account id is in the key
 # so the total survives a rename, and `^[a-z0-9_]{1,64}$` (the wire format) allows no dashes.
 DEPOSIT_BALANCE_PREFIX = "deposits_"
-# A pot a user built for one particular custom expense, via "Accumulate in Month totals" on that
-# expense. The expense's own key is in the key, so the pot is tied to that expense for good and
-# survives a rename, same reasoning as DEPOSIT_BALANCE_PREFIX. Mirror of `customPotKey` in the
-# frontend's month.model.ts.
+# A pot a user built for one particular custom expense, via "Create a pot" on that expense. The
+# expense's own key is in the key, so the pot is tied to that expense for good and survives a
+# rename, same reasoning as DEPOSIT_BALANCE_PREFIX. Mirror of `customPotKey` in month.model.ts.
 CUSTOM_POT_PREFIX = "pot_"
-# Account kinds that take money in and keep it, rather than spend it — the ones a transfer feeds
-# a deposit total for. Mirror of DEPOSIT_ACCOUNT_KINDS in the frontend's month.model.ts.
+# Account kinds a brand new "Money in" line can no longer be added to. Frozen: an older line that
+# already exists keeps working regardless. Mirror of DEPOSIT_ACCOUNT_KINDS in month.model.ts.
 DEPOSIT_ACCOUNT_KINDS = frozenset({"savings", "investments"})
+# Account kinds that get a pot of their own automatically — see POT_ACCOUNT_KINDS in
+# month.model.ts and `ensureAccountPot` in month-workspace.component.ts.
+POT_ACCOUNT_KINDS = frozenset({"savings", "investments", "credit", "mortgage"})
+# A pot its lines pay off (a credit card, a mortgage) instead of growing.
+REDUCING_KINDS = frozenset({"credit", "mortgage"})
+# A pot whose payments are partly interest: only what a payment leaves over comes off the debt.
+INTEREST_BEARING_KINDS = frozenset({"mortgage"})
+# The fixed totals every month once had, before pots belonged to an account or a custom expense.
+# A month saved before that change may still hold one of these keys — in a `countsToward`, or as
+# its own balance row — and must go on being accepted and behaving as it always did, since there
+# is no single new-model owner to rewrite it onto: "Holidays" in particular could be fed by a
+# different custom field in different months, which a pot now tied to one expense cannot be.
+LEGACY_BALANCE_KEYS = frozenset({"savings", "tax_saved", "holidays", "credit_card", "mortgage"})
+LEGACY_REDUCING_KEYS = frozenset({"credit_card", "mortgage"})
+LEGACY_INTEREST_BEARING_KEYS = frozenset({"mortgage"})
+
+
+def is_known_balance(key: str) -> bool:
+    """Any pot this month's save may carry: an account's own, a custom one, or a legacy one."""
+    return is_deposit_balance(key) or is_custom_pot_balance(key) or key in LEGACY_BALANCE_KEYS
 
 
 def deposit_balance_key(account_id: object) -> str:
@@ -81,17 +74,17 @@ def deposit_balance_key(account_id: object) -> str:
 
 
 def is_deposit_balance(key: str) -> bool:
-    """A total one account's money-in lines feed, rather than one of the built-ins."""
+    """A total one account's own Deposit builds up, rather than one an expense made for itself."""
     return key.startswith(DEPOSIT_BALANCE_PREFIX)
 
 
 def custom_pot_key(entry_key: str) -> str:
-    """The key of the pot belonging to one custom expense that accumulates in Month totals."""
+    """The key of the pot belonging to one custom expense that accumulates in Monthly total pots."""
     return CUSTOM_POT_PREFIX + entry_key
 
 
 def is_custom_pot_balance(key: str) -> bool:
-    """A total one expense built for itself, rather than one of the built-ins."""
+    """A total one expense built for itself, rather than one belonging to an account."""
     return key.startswith(CUSTOM_POT_PREFIX)
 
 
@@ -117,6 +110,13 @@ class _Balance(Protocol):
     def annual_rate_bp(self) -> int: ...
 
 
+class _Account(Protocol):
+    @property
+    def id(self) -> object: ...
+    @property
+    def kind(self) -> str: ...
+
+
 @dataclass(frozen=True)
 class MonthTotals:
     income_pence: int
@@ -127,36 +127,44 @@ class MonthTotals:
     balances_final: dict[str, int]
 
 
-def linked_balance(
-    entry: _Entry, deposit_account_ids: frozenset[object] = frozenset()
-) -> str | None:
-    """Which total a line feeds: a built-in expense key, or the total the user chose.
+def account_kind_for(key: str, accounts: Sequence[_Account]) -> str | None:
+    """The account kind that owns a pot, or None for a custom pot. Mirror of `accountKindFor`."""
+    if not is_deposit_balance(key):
+        return None
+    for account in accounts:
+        if deposit_balance_key(account.id) == key:
+            return account.kind
+    return None
 
-    A money-in line always feeds the total belonging to the account it was paid into, whatever an
-    older line of its own may still name: it is a split of money an expense has already moved, so
-    letting it choose a built-in total as well would count the same money twice.
 
-    A transfer feeds the same total, but only on an account in `deposit_account_ids` — a savings
-    or investments account, which has no money-in lines of its own left to add (see
-    DEPOSIT_ACCOUNT_KINDS and the frontend's month-calc.ts, which mirrors this exactly). The caller
-    passes the ids, since nothing else this function sees says what kind an account currently is.
+def is_reducing_balance(key: str, accounts: Sequence[_Account] = ()) -> bool:
+    """A pot its lines pay off (a credit card, a mortgage) instead of growing."""
+    if key in LEGACY_REDUCING_KEYS:
+        return True
+    return account_kind_for(key, accounts) in REDUCING_KINDS
+
+
+def is_interest_bearing(key: str, accounts: Sequence[_Account] = ()) -> bool:
+    """Only a mortgage-kind account's pot (or the old built-in mortgage) splits a payment."""
+    if key in LEGACY_INTEREST_BEARING_KEYS:
+        return True
+    return account_kind_for(key, accounts) in INTEREST_BEARING_KINDS
+
+
+def linked_balance(entry: _Entry) -> str | None:
+    """Which pot a line feeds: whatever it names in `meta.countsToward`, with one exception.
+
+    A money-in line always feeds the total of the account it was paid into, and never whatever its
+    own `countsToward` might still name: that money has already been counted once, as the expense
+    that moved it, so feeding a pot here too would count it twice.
     """
     if entry.kind == "deposit":
         return deposit_balance_key(entry.account_id)
-    if entry.kind == "transfer":
-        return (
-            deposit_balance_key(entry.account_id)
-            if entry.account_id in deposit_account_ids
-            else None
-        )
-    built_in = LINKED_EXPENSES.get(entry.key) if entry.kind == "expense" else None
-    chosen = built_in or entry.meta.get("countsToward")
-    if not isinstance(chosen, str):
-        return None
-    return chosen if chosen in BALANCE_KEYS or is_custom_pot_balance(chosen) else None
+    chosen = entry.meta.get("countsToward")
+    return chosen if isinstance(chosen, str) else None
 
 
-def balance_direction(entry: _Entry, key: str) -> int:
+def balance_direction(entry: _Entry, key: str, accounts: Sequence[_Account] = ()) -> int:
     """+1 when the line grows the total, -1 when it pays it off.
 
     The line may say which way it goes, which is how an income box chooses; otherwise the total
@@ -165,10 +173,12 @@ def balance_direction(entry: _Entry, key: str) -> int:
     chosen = DIRECTIONS.get(str(entry.meta.get("countsTowardDirection")))
     if chosen is not None:
         return chosen
-    return -1 if key in REDUCING_BALANCES else 1
+    return -1 if is_reducing_balance(key, accounts) else 1
 
 
-def monthly_interest(key: str, base_pence: int, annual_rate_bp: int) -> int:
+def monthly_interest(
+    key: str, base_pence: int, annual_rate_bp: int, accounts: Sequence[_Account] = ()
+) -> int:
     """One month's interest on what is owed: the opening balance times a twelfth of the rate.
 
     The rate is in basis points a year (291 = 2.91%), so 2.91% on 20,573,300p is 49,890p. Interest
@@ -176,7 +186,7 @@ def monthly_interest(key: str, base_pence: int, annual_rate_bp: int) -> int:
     bills it. A total with no rate, or one not in debt, is charged nothing. Mirror of
     `monthlyInterestPence` in the frontend's month-calc.ts.
     """
-    if key not in INTEREST_BEARING or annual_rate_bp <= 0:
+    if not is_interest_bearing(key, accounts) or annual_rate_bp <= 0:
         return 0
     return round(max(0, base_pence) * annual_rate_bp / 120_000)
 
@@ -184,36 +194,44 @@ def monthly_interest(key: str, base_pence: int, annual_rate_bp: int) -> int:
 def calculate_month(
     entries: Iterable[_Entry],
     balances: Iterable[_Balance],
-    deposit_account_ids: frozenset[object] = frozenset(),
+    accounts: Sequence[_Account] = (),
 ) -> MonthTotals:
-    """income = income lines; outgoing = expense lines (savings, tax and card payments included)
-    plus earmarked income; remaining = income - outgoing; each balance carries forward as base
-    plus its signed movements. A deposit is a breakdown of money already counted, so it adds
-    nothing to income or outgoing; it only builds up its own account's total. A transfer does the
-    same, on a savings or investments account (`deposit_account_ids`) — see `linked_balance`.
+    """income = income lines; outgoing = expense lines plus earmarked income; remaining =
+    income - outgoing; each balance carries forward as base plus its signed movements. A deposit
+    is a breakdown of money already counted, so it adds nothing to income or outgoing; it only
+    builds up its own account's total. A transfer into a current or cash account does not touch
+    income or outgoing either — that money is still sitting somewhere spendable, just moved, and
+    the per-account bookkeeping is a frontend-only concern — but a transfer into a savings,
+    investments, credit card or mortgage account is this month's spending exactly like any other
+    expense, so it leaves pocket money the same way. Either way it still feeds a pot like any
+    other line, via `linked_balance`.
 
     Income that names a total is counted twice over, once in and once out, so it shows up in the
     month's income without ever reaching what is left to spend.
     """
     pots = list(balances)
+    kind_of = {a.id: a.kind for a in accounts}
     income = outgoing = 0
-    deltas = dict.fromkeys(BALANCE_KEYS, 0) | {b.key: 0 for b in pots}
+    deltas: dict[str, int] = {b.key: 0 for b in pots}
     # Totals this month put something against: only those are charged their month of interest, so
     # a month left empty does not quietly grow the mortgage before its payment has been entered.
     paid: set[str] = set()
     for entry in entries:
-        linked = linked_balance(entry, deposit_account_ids)
+        linked = linked_balance(entry)
         if entry.kind == "income":
             income += entry.amount_pence
             if linked is not None:
                 outgoing += entry.amount_pence
         elif entry.kind == "expense":
             outgoing += entry.amount_pence
-        # A deposit is left out of both: the Savings expense already took this money off the
+        elif entry.kind == "transfer" and kind_of.get(entry.account_id) in POT_ACCOUNT_KINDS:
+            outgoing += entry.amount_pence
+        # A deposit is left out of both: the expense that moved this money already took it off the
         # month, and taking it off again here would count it twice. It still feeds its total.
         if linked:
             deltas[linked] = (
-                deltas.get(linked, 0) + balance_direction(entry, linked) * entry.amount_pence
+                deltas.get(linked, 0)
+                + balance_direction(entry, linked, accounts) * entry.amount_pence
             )
             # An empty box is a line waiting to be filled in, not a payment: no interest.
             if entry.amount_pence > 0:
@@ -222,7 +240,11 @@ def calculate_month(
     # Interest is added to what is owed, so a payment only comes off the debt by what is left of
     # it once the month's interest is covered: that remainder is the capital repaid.
     interest = {
-        b.key: monthly_interest(b.key, b.base_pence, b.annual_rate_bp) if b.key in paid else 0
+        b.key: (
+            monthly_interest(b.key, b.base_pence, b.annual_rate_bp, accounts)
+            if b.key in paid
+            else 0
+        )
         for b in pots
     }
     for key, charged in interest.items():

@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import EntryIn, MonthSavePayload
 from app.services.outbox import enqueue_event
-from app.services.summary import DEPOSIT_ACCOUNT_KINDS, calculate_month, linked_balance
+from app.services.summary import calculate_month, linked_balance
 
 logger = structlog.get_logger()
 
@@ -90,7 +90,7 @@ def apply_month_save(
         finish_command(db, message_id, "superseded")
         return Outcome.SUPERSEDED
 
-    totals = calculate_month(command.entries, command.balances, _deposit_account_ids(command))
+    totals = calculate_month(command.entries, command.balances, command.accounts)
     if command.client_totals and (
         command.client_totals.remaining_pence != totals.remaining_pence
         or command.client_totals.outgoing_pence != totals.outgoing_pence
@@ -99,16 +99,18 @@ def apply_month_save(
         logger.warning("client_totals_mismatch", message_id=str(message_id))
 
     previous_finals: dict[str, int] | None = None
+    previous_rates: dict[str, int] = {}
     if month is None:
         month = Month(user_id=user_id, month=command.month)
         db.add(month)
         db.flush()
     else:
         if month.status == "saved":
-            previous_finals = {
-                b.key: b.final_pence
-                for b in db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id))
-            }
+            existing_balances = list(
+                db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id))
+            )
+            previous_finals = {b.key: b.final_pence for b in existing_balances}
+            previous_rates = {b.key: b.annual_rate_bp for b in existing_balances}
         db.execute(delete(MonthEntry).where(MonthEntry.month_id == month.id))
         db.execute(delete(MonthBalance).where(MonthBalance.month_id == month.id))
 
@@ -133,6 +135,7 @@ def apply_month_save(
                 account_id=entry.account_id,
                 position=entry.position,
                 meta=dict(entry.meta),
+                source_account_id=entry.source_account_id,
             )
         )
     for balance in command.balances:
@@ -150,7 +153,14 @@ def apply_month_save(
         )
 
     if previous_finals is not None:
-        _shift_later_months(db, user_id, command.month, previous_finals, totals.balances_final)
+        new_rates = {b.key: b.annual_rate_bp for b in command.balances}
+        _shift_later_months(
+            db, user_id, command.month, previous_finals, totals.balances_final,
+            previous_rates, new_rates,
+        )
+    # Run regardless of whether anything just changed: it repairs a gap left by an older bug or a
+    # save that landed out of order, the same way it seeds a pot genuinely new this time.
+    _seed_new_pots_into_later_months(db, user_id, command.month, totals.balances_final, command)
     _carry_forward(db, user_id, command, totals.balances_final)
     _sync_user_fields(db, user_id, command)
 
@@ -197,13 +207,39 @@ def _placeholder_name(account_id: uuid.UUID) -> str:
     return f"__pending_rename__{account_id}"
 
 
-def _deposit_account_ids(command: MonthSavePayload) -> frozenset[uuid.UUID]:
-    """Ids of accounts in this payload whose Deposit line feeds a total (see `calculate_month`)."""
-    return frozenset(a.id for a in command.accounts if a.kind in DEPOSIT_ACCOUNT_KINDS)
+def _delete_unreferenced_accounts(
+    db: Session, user_id: uuid.UUID, keep_ids: set[uuid.UUID]
+) -> None:
+    """An account the app's × took out of every month's layout is deleted for good here — unless
+    some month, past or present, still has a line or a pot pointing at it, in which case deleting
+    it would orphan real history, so it is left in place (it just stops being offered: every
+    month's own accounts list only ever shows what that month's layout names).
+
+    Without this, a removed account's row — and its name, unique per user — lived on forever,
+    so reusing that same name for a new account later failed the save outright.
+    """
+    stale = db.scalars(
+        select(Account).where(Account.user_id == user_id, Account.id.notin_(keep_ids))
+    )
+    for account in stale:
+        used = (
+            db.scalar(select(MonthEntry.id).where(MonthEntry.account_id == account.id).limit(1))
+            or db.scalar(
+                select(MonthEntry.id).where(MonthEntry.source_account_id == account.id).limit(1)
+            )
+            or db.scalar(
+                select(MonthBalance.month_id)
+                .where(MonthBalance.account_id == account.id)
+                .limit(1)
+            )
+        )
+        if used is None:
+            db.delete(account)
+    db.flush()
 
 
 def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:
-    """Create or update every account the payload names, then link its funding.
+    """Create or update every account the payload names.
 
     Names are renamed in two passes. Account names are unique per user, so giving each account its
     target name as we go can collide with whatever another account's row still holds — swapping two
@@ -213,6 +249,7 @@ def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload)
     with, and flushes so the database has seen it; the second pass then gives every row its real
     name, by which point nothing still holds a name this payload wants to reuse.
     """
+    _delete_unreferenced_accounts(db, user_id, {incoming.id for incoming in command.accounts})
     accounts: dict[uuid.UUID, Account] = {}
     for incoming in command.accounts:
         account = db.get(Account, incoming.id)
@@ -231,10 +268,6 @@ def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload)
         account.name = incoming.name
         account.kind = incoming.kind
         account.position = incoming.position
-        account.funded_by_account_id = None  # set below: the funding row must exist first
-    db.flush()
-    for incoming in command.accounts:
-        accounts[incoming.id].funded_by_account_id = incoming.funded_by_account_id
     db.flush()
 
 
@@ -244,6 +277,8 @@ def _shift_later_months(
     saved_month: date,
     previous_finals: dict[str, int],
     new_finals: dict[str, int],
+    previous_rates: dict[str, int],
+    new_rates: dict[str, int],
 ) -> None:
     """Keep carried-forward balances consistent after an earlier month changes.
 
@@ -251,13 +286,22 @@ def _shift_later_months(
     some amount (say Savings +300 because December was edited), every later month's starting
     balance and total moves by the same amount. The shift is additive, so a figure the user set
     by hand with "Edit amount" survives, and entries, income and outgoing are never touched.
+
+    The rate a debt charges belongs to the debt, not to one month (see `applyLayout`'s frontend
+    counterpart), so a changed rate is simply written into every later month's own row — it is not
+    additive like the balance, and it moves even for a month whose starting balance was typed by
+    hand, since the rate was never that figure's to keep.
     """
     deltas = {
         key: final - previous_finals[key]
         for key, final in new_finals.items()
         if key in previous_finals and final != previous_finals[key]
     }
-    if not deltas:
+    rate_changes = {
+        key: rate for key, rate in new_rates.items() if rate != previous_rates.get(key, rate)
+    }
+    keys = set(deltas) | set(rate_changes)
+    if not keys:
         return
     later_balances = db.scalars(
         select(MonthBalance)
@@ -265,11 +309,13 @@ def _shift_later_months(
         .where(
             Month.user_id == user_id,
             Month.month > saved_month,
-            MonthBalance.key.in_(list(deltas)),
+            MonthBalance.key.in_(list(keys)),
         )
         .order_by(Month.month)
     )
     for balance in later_balances:
+        if balance.key in rate_changes:
+            balance.annual_rate_bp = rate_changes[balance.key]
         delta = deltas.get(balance.key)
         if delta is None:
             continue
@@ -280,6 +326,118 @@ def _shift_later_months(
             continue
         balance.base_pence += delta
         balance.final_pence += delta
+
+
+def _seed_new_pots_into_later_months(
+    db: Session,
+    user_id: uuid.UUID,
+    saved_month: date,
+    new_finals: dict[str, int],
+    command: MonthSavePayload,
+) -> None:
+    """Every pot this month holds — an account's own, or one made with "Create a pot" — reaches
+    every already-saved later month too, the same way it already reaches the very next one
+    (`_carry_forward`). Unlike a plain expense or transfer line, which is each later month's own
+    business (see `_shift_later_months`, and the frontend's `carriesToNextMonth`), a pot missing
+    from one of them — because it is genuinely new this save, or because an older bug or an
+    out-of-order save left a gap — is seeded in there, carrying whichever line feeds it along (at
+    a zero amount, the same as any other line that carries forward) so it has something to belong
+    to; a month that already has it is left exactly as it is.
+    """
+    if not new_finals:
+        return
+    balance_by_key = {b.key: b for b in command.balances}
+    # Whichever line feeds a pot: a money-in "deposit" or "transfer" line always feeds its
+    # account's own total; anything else is whatever names the pot via `countsToward`. A transfer
+    # wins over another candidate, since it is the one line an account's own pot is normally fed
+    # by (see `linked_balance` and `ensureAccountPot`'s frontend counterpart).
+    entry_by_key: dict[str, EntryIn] = {}
+    for candidate in command.entries:
+        key = linked_balance(candidate)
+        if key is None:
+            continue
+        if key not in entry_by_key or candidate.kind == "transfer":
+            entry_by_key[key] = candidate
+    later_months = list(
+        db.scalars(
+            select(Month)
+            .where(Month.user_id == user_id, Month.month > saved_month, Month.status == "saved")
+            .order_by(Month.month)
+        )
+    )
+    if not later_months:
+        return
+    accounts = list(db.scalars(select(Account).where(Account.user_id == user_id)))
+    account_kinds = [_AccountKind(a.id, a.kind) for a in accounts]
+    # Each key's base in the next later month is whatever it finishes this one at — starting from
+    # the figure the month just saved finished with, same as any other pot picks up where the one
+    # before it left off.
+    running_base = dict(new_finals)
+
+    for month in later_months:
+        month_entries = list(
+            db.scalars(select(MonthEntry).where(MonthEntry.month_id == month.id))
+        )
+        month_balances = list(
+            db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id))
+        )
+        entries_by_key = {e.key: e for e in month_entries}
+        present = {b.key for b in month_balances}
+        new_here = [key for key in new_finals if key not in present]
+        for key in new_here:
+            entry = entry_by_key.get(key)
+            if entry is None:
+                continue  # no line names this pot: nothing to seed it with
+            balance = balance_by_key[key]
+            existing_line = entries_by_key.get(entry.key)
+            if existing_line is not None:
+                # The expense was already here, carrying its own amount: only its link to the
+                # pot is new, so that is all that changes — the amount stays whatever this month
+                # already has it at, and now counts toward the pot like it would anywhere else.
+                existing_line.meta = dict(entry.meta)
+            else:
+                existing_line = MonthEntry(
+                    month_id=month.id,
+                    kind=entry.kind,
+                    key=entry.key,
+                    label=entry.label,
+                    is_custom=entry.is_custom,
+                    amount_pence=0,
+                    account_id=entry.account_id,
+                    position=10_000,  # cosmetic ordering only: appended after the month's own lines
+                    meta=dict(entry.meta),
+                    source_account_id=entry.source_account_id,
+                )
+                db.add(existing_line)
+                month_entries.append(existing_line)
+            new_balance = MonthBalance(
+                month_id=month.id,
+                key=key,
+                label=balance.label,
+                base_pence=running_base[key],
+                base_is_manual=False,
+                annual_rate_bp=balance.annual_rate_bp,
+            )
+            db.add(new_balance)
+            month_balances.append(new_balance)
+        if new_here:
+            # The line carried along above may already hold its own amount this month, so the
+            # delta and final are worked out properly rather than assumed to be zero movement.
+            lines = [
+                _Line(e.kind, e.key, e.amount_pence, e.account_id, dict(e.meta))
+                for e in month_entries
+            ]
+            pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in month_balances]
+            totals = calculate_month(lines, pots, account_kinds)
+            for balance in month_balances:
+                if balance.key not in new_here:
+                    continue
+                balance.delta_pence = totals.balances_delta[balance.key]
+                balance.final_pence = totals.balances_final[balance.key]
+        by_key = {b.key: b for b in month_balances}
+        for key in new_finals:
+            if key in by_key:
+                running_base[key] = by_key[key].final_pence
 
 
 def _next_month(month: date) -> date:
@@ -352,6 +510,7 @@ def _carry_forward(
                 account_id=carried.account_id,
                 position=carried.position,
                 meta=dict(carried.meta),
+                source_account_id=carried.source_account_id,
             )
         )
         lines.append(carried)
@@ -376,7 +535,7 @@ def _carry_forward(
         pots.append(_Pot(balance.key, base, balance.annual_rate_bp))
 
     # Nothing that moves a pot carries an amount, so the deltas above stay zero.
-    draft_totals = calculate_month(lines, pots, _deposit_account_ids(command))
+    draft_totals = calculate_month(lines, pots, command.accounts)
     following.total_income_pence = draft_totals.income_pence
     following.total_outgoing_pence = draft_totals.outgoing_pence
     following.remaining_pence = draft_totals.remaining_pence
@@ -389,6 +548,31 @@ class _Pot:
     key: str
     base_pence: int
     annual_rate_bp: int = 0
+
+
+@dataclass(frozen=True)
+class _Line:
+    """An entry already saved to the database, reduced to what `calculate_month` reads.
+
+    `calculate_month` is typed against plain values (see `_Entry` in summary.py), which a
+    SQLAlchemy model's `Mapped[...]` columns do not structurally satisfy — unlike the payload's
+    own pydantic schema objects, which already are plain values. This is the ORM-row equivalent
+    of passing `command.entries` straight through.
+    """
+
+    kind: str
+    key: str
+    amount_pence: int
+    account_id: object
+    meta: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _AccountKind:
+    """An account reduced to what `calculate_month` reads: its id and kind, nothing else."""
+
+    id: object
+    kind: str
 
 
 def _sync_user_fields(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:

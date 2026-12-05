@@ -54,7 +54,7 @@ class Account(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_accounts_user_name"),
         CheckConstraint(
-            "kind IN ('current','savings','credit_card','cash','investments')",
+            "kind IN ('current','savings','credit','cash','investments','mortgage')",
             name="ck_accounts_kind",
         ),
     )
@@ -64,11 +64,6 @@ class Account(Base):
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="current")
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    # When set, this account is topped up by a transfer from that account, sized to cover this
-    # account's own expenses. The transfer is derived, never stored, and never changes totals.
-    funded_by_account_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("accounts.id"), nullable=True
-    )
 
 
 class Month(Base):
@@ -102,11 +97,11 @@ class MonthEntry(Base):
     What it does feed is the account's own carried total, `deposits_<account id>`, which builds up
     month by month.
 
-    A *transfer* is the "Deposit" line an account funded from another has: how much moves in
-    from the account funding it, typed directly rather than derived. It changes no total either,
-    for the same reason a deposit does not; the per-account math that adds it to the funding
-    account's own outgoing lives in the frontend only (see month-calc.ts), same as every other
-    per-account figure.
+    A *transfer* is a "Deposit" line: how much moves in from the account named in its own
+    `source_account_id`, typed directly rather than derived. An account may hold several, each
+    with its own source, added with "+ Deposit". It changes no total either, for the same reason a
+    deposit does not; the per-account math that adds it to the funding account's own outgoing
+    lives in the frontend only (see month-calc.ts), same as every other per-account figure.
     """
 
     __tablename__ = "month_entries"
@@ -130,6 +125,11 @@ class MonthEntry(Base):
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     meta: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
+    # A transfer-kind line's own funder: which account its Deposit money comes from. Null on
+    # every other kind, and on a transfer line nobody has picked a source for yet.
+    source_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id"), nullable=True
+    )
 
 
 class MonthBalance(Base):

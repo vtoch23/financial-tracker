@@ -221,7 +221,6 @@ def get_month(
                 "id": str(a.id),
                 "name": a.name,
                 "kind": a.kind,
-                "fundedByAccountId": as_str(a.funded_by_account_id),
             }
             for a in accounts
         ],
@@ -235,6 +234,7 @@ def get_month(
                 "isCustom": e.is_custom,
                 "position": e.position,
                 "meta": e.meta,
+                "sourceAccountId": as_str(e.source_account_id),
             }
             for e in entries
         ],

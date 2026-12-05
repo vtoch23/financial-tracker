@@ -1,4 +1,4 @@
-export type AccountKind = 'current' | 'savings' | 'credit_card' | 'cash' | 'investments';
+export type AccountKind = 'current' | 'savings' | 'credit' | 'cash' | 'investments' | 'mortgage';
 /**
  * A line on the page.
  *
@@ -7,11 +7,11 @@ export type AccountKind = 'current' | 'savings' | 'credit_card' | 'cash' | 'inve
  * moved then went, so it takes nothing off the month. What it does feed is the account's own
  * carried total, which builds up month after month (see `depositBalanceKey`).
  *
- * A *transfer* is the "Deposit" line on an account funded from another (see `Account.fundedBy`
- * and `transferEntryKey`): how much moves in from the account that funds it. It is typed directly,
- * not spending and not income, so like a deposit it changes neither the month's income nor its
- * outgoing — but it does show on both ends: as this account's In, and as Out on the account funding
- * it. There is exactly one per funded account, kept in step by `syncTransferEntries`.
+ * A *transfer* is a "Deposit" line: how much moves in from the account named in its own
+ * `Entry.sourceAccountId`. It is typed directly, not spending and not income, so like a deposit it
+ * changes neither the month's income nor its outgoing — but it does show on both ends: as this
+ * account's In, and as Out on the account funding it. An account may have several, added with
+ * "+ Deposit", each independently naming its own source.
  */
 export type EntryKind = 'income' | 'expense' | 'deposit' | 'transfer';
 
@@ -19,12 +19,6 @@ export interface Account {
   id: string;
   name: string;
   kind: AccountKind;
-  /**
-   * When set, this account is funded by a transfer from that account: see the "Deposit" line
-   * on it, a transfer entry the user types an amount into (`transferEntryKey`). Any account may
-   * fund any other; only a loop is refused.
-   */
-  fundedBy: string | null;
 }
 
 export type BalanceDirection = 'add' | 'subtract';
@@ -77,6 +71,16 @@ export function customPotOwner(key: CustomPotKey): string {
   return key.slice('pot_'.length);
 }
 
+/**
+ * The fixed totals every month once had, before pots belonged to an account or a custom expense.
+ * A month saved before that change may still carry one of these keys, in a `countsToward` or as
+ * its own balance row, and must go on being accepted and behaving as it always did: there is no
+ * single new-model owner to rewrite it onto, since "Holidays" in particular could be fed by a
+ * different custom field in different months, which a pot now tied to one expense cannot be.
+ * Mirror of LEGACY_BALANCE_KEYS in backend/app/services/summary.py.
+ */
+export type LegacyBalanceKey = 'savings' | 'tax_saved' | 'holidays' | 'credit_card' | 'mortgage';
+
 /** An income or expense line. Amounts are pounds in the UI and converted to pence at the edge. */
 export interface Entry {
   kind: EntryKind;
@@ -86,30 +90,32 @@ export interface Entry {
   accountId: string;
   isCustom: boolean;
   /**
-   * A custom line can feed one of the totals (e.g. a card payment), or a pot of its own made with
-   * "Accumulate in Month totals" (see `customPotKey`). Built-in lines are fixed, and a money-in
-   * line names none: it always feeds the total of the account it was paid into.
+   * Which pot this line feeds: an account's own pot (`DepositBalanceKey`), or one a custom
+   * expense built for itself with "Create a pot" (`CustomPotKey`). A money-in line names none: it
+   * always feeds the total of the account it was paid into.
    */
-  countsToward: BuiltInBalanceKey | CustomPotKey | null;
+  countsToward: DepositBalanceKey | CustomPotKey | LegacyBalanceKey | null;
   /**
    * Which way it moves that total. Null follows the total's own direction (a card or a mortgage is
    * paid off, the rest grow); an income box sets it, so a refund can pay the card down.
    */
   countsTowardDirection: BalanceDirection | null;
+  /**
+   * Only meaningful on a `transfer`-kind line: which account its Deposit money comes from. Null on
+   * every other kind, and on a transfer line nobody has picked a source for yet.
+   */
+  sourceAccountId: string | null;
 }
 
-/** The totals every month has. A savings account's own total is keyed per account instead. */
-export const BUILT_IN_BALANCE_KEYS = ['savings', 'tax_saved', 'credit_card', 'mortgage', 'holidays'] as const;
-
-export type BuiltInBalanceKey = (typeof BUILT_IN_BALANCE_KEYS)[number];
-
 /**
- * A pot that carries forward: savings, tax saved, the credit card, the mortgage, or one savings
- * account's own total. Only the carried-in base is stored; this month's movement comes from the
- * lines that feed it — the linked expenses (see LINKED_EXPENSES), or an account's money-in lines.
+ * A pot that carries forward: either an account's own total (`DepositBalanceKey`, auto-created
+ * for a money-holding account kind and fed by its Deposit) or one a custom expense built for
+ * itself with "Create a pot" (`CustomPotKey`). There are no fixed built-in pots any more — every
+ * month starts with none, and every pot can be deleted. Only the carried-in base is stored; this
+ * month's movement comes from whatever entry names it in `countsToward`.
  */
 export interface Balance {
-  key: BuiltInBalanceKey | DepositBalanceKey | CustomPotKey;
+  key: DepositBalanceKey | CustomPotKey | LegacyBalanceKey;
   label: string;
   base: number; // starting amount: carried in from the previous month, or typed by the user
   baseManual: boolean; // true when typed: the source of truth, never overwritten by carry-forward
@@ -132,22 +138,45 @@ export interface MonthState {
 export const ACCOUNT_KINDS: { value: AccountKind; label: string }[] = [
   { value: 'current', label: 'Current' },
   { value: 'savings', label: 'Savings' },
-  { value: 'credit_card', label: 'Credit card' },
+  { value: 'credit', label: 'Credit' },
   { value: 'cash', label: 'Cash' },
   { value: 'investments', label: 'Investments' },
+  { value: 'mortgage', label: 'Mortgage' },
 ];
 
 /**
- * The account kinds money-in lines belong on: the ones money is put into and left, rather than
- * spent from. Each such account carries a total of its own (see `depositBalanceKey`), built up by
- * the lines paid into it, so what it holds reads as a running figure rather than this month's
- * split alone. Everything downstream of this — the totals, the payload, carry-forward — works off
- * the lines and the account id, never the kind, so this set is the only thing that decides.
+ * The account kinds a brand new "Money in" line can no longer be added to — a savings or an
+ * investments account, which left that to its "Deposit" line instead. Frozen: an older line that
+ * already exists keeps working regardless (see the account cards' template). Nothing downstream
+ * of this set decides whether an account gets a pot of its own any more — see `POT_ACCOUNT_KINDS`.
  */
 export const DEPOSIT_ACCOUNT_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>([
   'savings',
   'investments',
 ]);
+
+/**
+ * The account kinds that hold a running total worth its own pot: added automatically (and linked
+ * to the account's Deposit) the moment an account becomes one of these, named after the account.
+ * That is a default, not a standing rule — deleting the pot with × in Monthly total pots does not
+ * bring it back on its own; see `accumulate` in month-workspace.component.ts. Mirror of
+ * POT_ACCOUNT_KINDS in backend/app/services/summary.py.
+ */
+export const POT_ACCOUNT_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>([
+  'savings',
+  'investments',
+  'credit',
+  'mortgage',
+]);
+
+/**
+ * Spending account kinds (current, cash) that also keep a running starting balance, typed in
+ * directly rather than fed by a Deposit line from another account — there is no funder to wait
+ * for, so the pot is created the moment the account exists (see `ensureAccountPot`). Kept apart
+ * from `POT_ACCOUNT_KINDS`: a transfer between two of these is not spending (see `calculateMonth`
+ * and the backend's `summary.py`), unlike a transfer into a `POT_ACCOUNT_KINDS` account.
+ */
+export const SPENDING_POT_KINDS: ReadonlySet<AccountKind> = new Set<AccountKind>(['current', 'cash']);
 
 export function newId(): string {
   return crypto.randomUUID();
@@ -164,39 +193,24 @@ export function customKey(): string {
  */
 export const MORTGAGE_DEFAULT_RATE = 2.91;
 
-const DEFAULT_EXPENSES: [string, string][] = [
-  ['transport', 'Transport'],
-  ['rent', 'Rent'],
-  ['gym', 'Gym'],
-  ['groceries', 'Groceries'],
-  ['netflix', 'Netflix'],
-  ['tax', 'Tax'], // adds to "Tax saved"
-  ['savings', 'Savings'], // adds to "Savings"
-  ['credit_card', 'Credit card'], // payment, reduces "Credit card remaining"
-  ['mortgage', 'Mortgage'], // payment, reduces "Mortgage remaining" by its capital part
-];
-
-/** A brand new month: everything zero, names editable, no demo data. */
+/**
+ * A brand new month: the main income box plus two starter income boxes (additional income,
+ * refunds) that the user can rename or delete, no expenses and no pots — every expense is a
+ * custom field the user adds themselves with "+ Expense", and a pot only exists once an account
+ * creates one for itself or the user makes one with "Create a pot".
+ */
 export function createEmptyMonth(month: string): MonthState {
-  const main: Account = { id: newId(), name: 'Main account', kind: 'current', fundedBy: null };
+  const main: Account = { id: newId(), name: 'Main account', kind: 'current' };
   return {
     month,
     revision: 0,
     accounts: [main],
     entries: [
-      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null },
-      ...DEFAULT_EXPENSES.map(
-        ([key, label]): Entry => ({ kind: 'expense', key, label, amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null }),
-      ),
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+      { kind: 'income', key: 'additional_income', label: 'Additional income', amount: 0, accountId: main.id, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+      { kind: 'income', key: 'refunds', label: 'Refunds', amount: 0, accountId: main.id, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
     ],
-    balances: [
-      { key: 'savings', label: 'Savings', base: 0, baseManual: false, annualRate: 0 },
-      { key: 'tax_saved', label: 'Tax saved', base: 0, baseManual: false, annualRate: 0 },
-      { key: 'holidays', label: 'Holidays total', base: 0, baseManual: false, annualRate: 0 },
-      { key: 'credit_card', label: 'Credit card remaining', base: 0, baseManual: false, annualRate: 0 },
-      // The one total a payment does not come off in full: see MORTGAGE_DEFAULT_RATE.
-      { key: 'mortgage', label: 'Mortgage remaining', base: 0, baseManual: false, annualRate: MORTGAGE_DEFAULT_RATE },
-    ],
+    balances: [],
   };
 }
 

@@ -1,34 +1,58 @@
 import {
   Account,
+  AccountKind,
   Balance,
-  BuiltInBalanceKey,
-  DEPOSIT_ACCOUNT_KINDS,
+  BalanceDirection,
   Entry,
+  MORTGAGE_DEFAULT_RATE,
   MonthState,
+  POT_ACCOUNT_KINDS,
+  SPENDING_POT_KINDS,
   customPotOwner,
   depositBalanceKey,
   isCustomPotBalance,
   isDepositBalance,
   shiftMonth,
-  transferEntryKey,
 } from './month.model';
 
 type Linkable = Pick<Entry, 'kind' | 'key' | 'accountId' | 'countsToward' | 'countsTowardDirection'>;
-
-/** Expense key -> balance it feeds. Mirror of LINKED_EXPENSES in backend/app/services/summary.py. */
-export const LINKED_EXPENSES: Record<string, BuiltInBalanceKey> = {
-  savings: 'savings',
-  tax: 'tax_saved',
-  credit_card: 'credit_card',
-  mortgage: 'mortgage',
-};
+type AccountLike = Pick<Account, 'id' | 'kind'>;
 
 /**
- * Totals whose payments are partly interest. A mortgage payment is: most of it covers the month's
- * interest at first and only the rest comes off what is owed. Everything else takes a payment in
- * full — money moved into savings is all savings. Mirror of INTEREST_BEARING in the backend.
+ * The fixed totals every month once had, before pots belonged to an account or a custom expense.
+ * A month saved before that change may still hold one of these keys and must go on being accepted
+ * and behaving as it always did — there is no single new-model owner to rewrite it onto, since
+ * "Holidays" in particular could be fed by a different custom field in different months, which a
+ * pot now tied to one expense cannot be. Mirror of LEGACY_BALANCE_KEYS in the backend's summary.py.
  */
-export const INTEREST_BEARING = new Set<Balance['key']>(['mortgage']);
+export const LEGACY_BALANCE_KEYS = new Set(['savings', 'tax_saved', 'holidays', 'credit_card', 'mortgage']);
+const LEGACY_REDUCING_KEYS = new Set(['credit_card', 'mortgage']);
+const LEGACY_INTEREST_BEARING_KEYS = new Set(['mortgage']);
+
+/** Any pot this month's save is allowed to carry: an account's, a custom one, or a legacy one. */
+export function isKnownBalance(key: string): boolean {
+  return isDepositBalance(key) || isCustomPotBalance(key) || LEGACY_BALANCE_KEYS.has(key);
+}
+
+/**
+ * The account kind that owns a pot, or null for a custom pot (made with "Create a pot" on an
+ * expense) — those belong to no account. Mirror of `account_kind_for` in the backend's summary.py.
+ */
+export function accountKindFor(key: Balance['key'], accounts: AccountLike[]): AccountKind | null {
+  if (!isDepositBalance(key)) return null;
+  return accounts.find((a) => depositBalanceKey(a.id) === key)?.kind ?? null;
+}
+
+/**
+ * Totals whose payments are partly interest. A mortgage account's pot is: most of a payment
+ * covers the month's interest at first and only the rest comes off what is owed. Everything else
+ * takes a payment in full — money moved into savings is all savings. Mirror of INTEREST_BEARING
+ * in the backend.
+ */
+export function isInterestBearing(key: Balance['key'], accounts: AccountLike[] = []): boolean {
+  if (LEGACY_INTEREST_BEARING_KEYS.has(key)) return true;
+  return accountKindFor(key, accounts) === 'mortgage';
+}
 
 /** Mirror of backend/app/services/summary.py. Keep the two in step; both are tested with the same numbers. */
 export interface AccountTotals {
@@ -48,126 +72,137 @@ const NO_ACCOUNT_TOTALS: AccountTotals = {
 export interface MonthTotals {
   incomePence: number;
   outgoingPence: number;
-  remainingPence: number; // pocket money
+  // Pocket money: the sum of what every spending account's own card currently shows as Remaining,
+  // starting balance folded in. Not a flow figure, so it does not generally equal
+  // incomePence - outgoingPence — see the fold in calculateMonth for why.
+  remainingPence: number;
   balancesDeltaPence: Record<string, number>; // what the month's lines moved, interest included
   balancesInterestPence: Record<string, number>; // the interest part of that, for the UI to show
   balancesFinalPence: Record<string, number>;
   perAccount: Record<string, AccountTotals>;
 }
 
-/** A total its lines pay off (a card, a mortgage) instead of growing. Mirror of REDUCING_BALANCES. */
-const REDUCING = new Set<Balance['key']>(['credit_card', 'mortgage']);
-
-/**
- * Which total a line feeds: a built-in expense key, or the one the user chose. Mirror of
- * linked_balance().
- *
- * A money-in line always feeds the total of the account it was paid into, and never Savings: the
- * Savings expense leaving the account that pays it *is* the month's saving, and the money-in lines
- * only say how that money was then split up, so letting one feed Savings as well would count the
- * same money twice. An older line that still names a total is ignored for the same reason. (New
- * money-in lines can no longer be added — see the account cards' template — but an older one still
- * feeds its total exactly as it always did, for whichever month it was saved against.)
- *
- * A Deposit line feeds the same total, on the one account it is possible for: a savings or
- * investments account funded from another — the only money in such an account can take now that
- * the UI no longer offers adding a money-in line to one. `linked` needs the account's current kind
- * to tell this apart from an ordinary transfer, which is why this takes `accounts` and the other
- * two mirrors of it (`carriesToNextMonth`, the backend's `linked_balance`) do not need to.
- */
-export function linkedBalance(entry: Linkable, accounts: Pick<Account, 'id' | 'kind'>[] = []): Balance['key'] | null {
-  if (entry.kind === 'deposit') return depositBalanceKey(entry.accountId);
-  if (entry.kind === 'transfer') {
-    // A savings or investments account has no other way left to feed its own total (see
-    // syncDepositBalances and the account cards' template), so its one Deposit line now does the
-    // job a money-in line used to: `accounts` is how this looks up what kind the entry's account
-    // currently is, since the entry itself does not say.
-    const account = accounts.find((a) => a.id === entry.accountId);
-    return account && DEPOSIT_ACCOUNT_KINDS.has(account.kind) ? depositBalanceKey(entry.accountId) : null;
-  }
-  const builtIn = entry.kind === 'expense' ? LINKED_EXPENSES[entry.key] : undefined;
-  return builtIn ?? entry.countsToward ?? null;
+/** A pot its lines pay off (a credit card, a mortgage) instead of growing. Mirror of `is_reducing_balance`. */
+export function isReducingBalance(key: Balance['key'], accounts: AccountLike[] = []): boolean {
+  if (LEGACY_REDUCING_KEYS.has(key)) return true;
+  const kind = accountKindFor(key, accounts);
+  return kind === 'credit' || kind === 'mortgage';
 }
 
 /**
- * Give every account that should have a total of its own one, and take away the ones no account
- * needs any more. Answers whether anything changed.
+ * Which pot a line feeds: whatever it names in `countsToward`, with one exception. Mirror of
+ * `linked_balance()`.
  *
- * An account whose kind is there to hold money put aside — savings or investments — always has
- * one, from the moment it is added and before anything has been paid in: holding a balance is what
- * the account is for, so the page shows it at zero and "Edit start" can seed it with whatever the
- * account already holds. Any other kind gets one only while it has money-in lines or a figure to
- * carry, so a total never vanishes because a kind was changed under it, and a pot with no lines, no
- * money and no reason to exist is dropped.
+ * A money-in line always feeds the total of the account it was paid into, and never anything a
+ * line's own `countsToward` might still name: that money has already been counted once, as the
+ * expense that moved it, so feeding a pot here too would count it twice. (New money-in lines can
+ * no longer be added — see the account cards' template — but an older one still feeds its
+ * account's total exactly as it always did, for whichever month it was saved against.)
  *
- * The total is an ordinary pot: it starts where last month's finished, the user may type a starting
- * figure instead, and this month's money-in lines add to it — so what is put aside in that account
- * builds up month after month rather than reading as this month's split alone. Its label follows
- * the account's name, since that is what the page calls the total.
+ * An expense, income or transfer ("Deposit") line all resolve the same way: `countsToward` names
+ * the pot directly, whether that pot belongs to an account (made automatically, or with the
+ * Deposit row's own "Create a pot") or to the expense itself. Nothing here needs to know account
+ * kinds any more — see `isReducingBalance` and `isInterestBearing` for where that still matters.
+ */
+export function linkedBalance(entry: Linkable): Balance['key'] | null {
+  if (entry.kind === 'deposit') return depositBalanceKey(entry.accountId);
+  return entry.countsToward ?? null;
+}
+
+/**
+ * Keep an account's pot labelled after its account, and drop a pot whose account is gone.
+ * Answers whether anything changed, mirroring `syncCustomPotBalances`.
+ *
+ * This never creates a pot just because an account exists or has the right kind — only
+ * `ensureAccountPot` does that, once, as a default rather than a standing rule. Deleting a pot
+ * with × in Monthly total pots is final unless the user re-triggers that default (funding the
+ * account for the first time, or changing its kind into a money-holding one).
  */
 export function syncDepositBalances(state: MonthState): boolean {
-  const wanted = new Set<string>();
   let changed = false;
-  for (const account of state.accounts) {
-    const key = depositBalanceKey(account.id);
-    const existing = state.balances.find((b) => b.key === key);
-    const carries = existing !== undefined && (toSignedPence(existing.base) !== 0 || existing.baseManual);
-    const hasLines = state.entries.some((e) => e.kind === 'deposit' && e.accountId === account.id);
-    if (!DEPOSIT_ACCOUNT_KINDS.has(account.kind) && !hasLines && !carries) continue;
-    wanted.add(key);
-    if (existing === undefined) {
-      state.balances.push({ key, label: account.name, base: 0, baseManual: false, annualRate: 0 });
+  const kept = state.balances.filter((b) => {
+    if (!isDepositBalance(b.key)) return true;
+    const account = state.accounts.find((a) => depositBalanceKey(a.id) === b.key);
+    if (!account) {
       changed = true;
-    } else if (existing.label !== account.name) {
-      existing.label = account.name;
+      return false;
+    }
+    if (b.label !== account.name) {
+      b.label = account.name;
       changed = true;
     }
-  }
-  const kept = state.balances.filter((b) => !isDepositBalance(b.key) || wanted.has(b.key));
-  if (kept.length !== state.balances.length) {
-    state.balances = kept;
-    changed = true;
-  }
+    return true;
+  });
+  if (kept.length !== state.balances.length) state.balances = kept;
   return changed;
 }
 
 /**
- * Give every funded account exactly one "Deposit" line, and take away the one belonging to an
- * account no longer funded by another. Answers whether anything changed, mirroring
- * `syncDepositBalances`.
+ * The one-shot default behind "each custom account creates a pot of its own": called when an
+ * account becomes a money-holding kind (`POT_ACCOUNT_KINDS`) for the first time — either by being
+ * funded (its "Deposit" row appears) or by its kind changing. Creates the pot if it does not
+ * already exist, and links the account's transfer entry to it; does nothing otherwise, so calling
+ * it again after the user deleted the pot with × does not bring it back on its own.
  *
- * The line is typed in directly rather than derived, so there is nothing to seed it with beyond
- * zero; an existing figure is left alone. Its account is what decides who it is added to — see
- * `calculateMonth` — so changing "Funded from" simply redirects the same figure to the new funder
- * without this needing to do anything about it.
+ * A spending account (`SPENDING_POT_KINDS`) is not usually funded by another account — it gets its
+ * pot straight away, with nothing to link a Deposit to.
+ *
+ * Every Deposit line already sitting on the account gets linked here, not just one — an account
+ * can carry several (each naming its own source), and all of them need to count toward the pot
+ * being created, e.g. a month saved before this function linked every line, or a kind change made
+ * on an account that already had more than one.
  */
-export function syncTransferEntries(state: MonthState): boolean {
-  const wanted = new Set<string>();
-  let changed = false;
+export function ensureAccountPot(state: MonthState, account: Account): void {
+  const selfFunded = SPENDING_POT_KINDS.has(account.kind);
+  if (!POT_ACCOUNT_KINDS.has(account.kind) && !selfFunded) return;
+  const key = depositBalanceKey(account.id);
+  if (state.balances.some((b) => b.key === key)) return; // already exists: leave it exactly as it is
+  // Nothing to link to yet — wait until the account is actually funded. Being a money-holding
+  // kind with no Deposit row creates no pot in anticipation of one; the two are created together,
+  // whichever of "funded" and "the right kind" happens second. A self-funded kind skips this wait.
+  const transfers = state.entries.filter((e) => e.kind === 'transfer' && e.accountId === account.id);
+  if (transfers.length === 0 && !selfFunded) return;
+  const annualRate = account.kind === 'mortgage' ? MORTGAGE_DEFAULT_RATE : 0;
+  state.balances.push({ key, label: account.name, base: 0, baseManual: true, annualRate });
+  for (const transfer of transfers) transfer.countsToward = key;
+}
+
+/**
+ * Where a brand new expense on `account` should link by default: nothing, for a spending account
+ * (its expenses are real spending, or build their own pot with "Create a pot"); otherwise the
+ * account's own pot, in the direction *opposite* a Deposit — spending on a credit card or mortgage
+ * grows what is owed, where a Deposit pays it down, and spending straight out of a savings or
+ * investments account shrinks it, where a Deposit builds it up. The direction is set explicitly
+ * rather than left to default, because the no-override default in `balanceDirection` resolves to
+ * the *Deposit's* direction (`isReducingBalance(key) ? -1 : 1`), not its opposite.
+ */
+export function defaultExpenseLink(account: AccountLike): Pick<Entry, 'countsToward' | 'countsTowardDirection'> {
+  if (!POT_ACCOUNT_KINDS.has(account.kind)) return { countsToward: null, countsTowardDirection: null };
+  const key = depositBalanceKey(account.id);
+  const direction: BalanceDirection = isReducingBalance(key, [account]) ? 'add' : 'subtract';
+  return { countsToward: key, countsTowardDirection: direction };
+}
+
+/**
+ * Keep every expense sitting directly on a savings, investments, credit or mortgage account linked
+ * to that account's own pot, per `defaultExpenseLink` — unlike `ensureAccountPot`, this is not a
+ * one-shot default: it must stay true for every expense the account ever has, including one added
+ * before this rule existed (and so still carries `countsToward: null`) or added through some other
+ * path than `addEntry`. Run every pass, the same as `syncDepositBalances`/`syncCustomPotBalances`.
+ *
+ * An expense already pointed somewhere (not null) is left alone — the same caution
+ * `ensureAccountPot` takes with a pot the user has deleted, applied here to a link instead.
+ */
+export function syncExpensePotLinks(state: MonthState): void {
   for (const account of state.accounts) {
-    if (!account.fundedBy) continue;
-    const key = transferEntryKey(account.id);
-    wanted.add(key);
-    if (!state.entries.some((e) => e.kind === 'transfer' && e.key === key)) {
-      state.entries.push({
-        kind: 'transfer',
-        key,
-        label: 'Deposit',
-        amount: 0,
-        accountId: account.id,
-        isCustom: false,
-        countsToward: null,
-        countsTowardDirection: null,
-      });
-      changed = true;
+    if (!POT_ACCOUNT_KINDS.has(account.kind)) continue;
+    const link = defaultExpenseLink(account);
+    for (const entry of state.entries) {
+      if (entry.kind !== 'expense' || entry.accountId !== account.id || entry.countsToward !== null) continue;
+      entry.countsToward = link.countsToward;
+      entry.countsTowardDirection = link.countsTowardDirection;
     }
   }
-  const kept = state.entries.filter((e) => e.kind !== 'transfer' || wanted.has(e.key));
-  if (kept.length !== state.entries.length) {
-    state.entries = kept;
-    changed = true;
-  }
-  return changed;
 }
 
 /**
@@ -186,39 +221,48 @@ export function syncCustomPotBalances(state: MonthState): boolean {
 }
 
 /**
- * Walking up the funding chain from `sourceId`, do we arrive back at `accountId`?
+ * Walking backward from `sourceId` through every Deposit line already in `entries` — the account
+ * each one names as its own source, and that account's sources, and so on — do we ever arrive back
+ * at `accountId`?
  *
- * Funding may be chained — the current account tops the card up, the card tops the savings pot up
- * — with each link's own "Deposit" figure typed in independently. A loop is the one shape
- * that cannot work, where funding never bottoms out at an account that pays for itself, so it is
- * the only one refused. The visited set also stops a loop already present in the data from
- * spinning here. Mirror of the check in the backend's schema.
+ * An account may hold several Deposit lines, each naming its own source (added with "+ Deposit"),
+ * and a chain is fine — the current account tops the card up, which tops the savings pot up, each
+ * line's own figure typed in independently. The one shape that cannot work is a loop, where funding
+ * never bottoms out at an account that pays for itself, so it is the only one refused. The visited
+ * set also stops a loop already present in the data from spinning here. Mirror of the check in the
+ * backend's schema.
  */
-export function fundingWouldLoop(accounts: Account[], accountId: string, sourceId: string): boolean {
-  const sourceOf = new Map(accounts.map((a) => [a.id, a.fundedBy]));
+export function fundingWouldLoop(entries: Entry[], accountId: string, sourceId: string): boolean {
+  if (accountId === sourceId) return true;
+  const sourcesOf = new Map<string, Set<string>>();
+  for (const e of entries) {
+    if (e.kind !== 'transfer' || !e.sourceAccountId) continue;
+    (sourcesOf.get(e.accountId) ?? sourcesOf.set(e.accountId, new Set()).get(e.accountId)!).add(e.sourceAccountId);
+  }
   const seen = new Set<string>();
-  let node: string | null | undefined = sourceId;
-  while (node) {
+  const stack = [sourceId];
+  while (stack.length) {
+    const node = stack.pop()!;
     if (node === accountId) return true;
-    if (seen.has(node)) return false; // a loop that does not pass through `accountId`
+    if (seen.has(node)) continue;
     seen.add(node);
-    node = sourceOf.get(node);
+    for (const parent of sourcesOf.get(node) ?? []) stack.push(parent);
   }
   return false;
 }
 
-/** The accounts `account` may be funded from: every other one that would not make a loop. */
-export function fundingSources(accounts: Account[], account: Account): Account[] {
-  return accounts.filter((a) => a.id !== account.id && !fundingWouldLoop(accounts, account.id, a.id));
+/** The accounts a Deposit line into `accountId` may name as its source: every other account that would not make a loop. */
+export function fundingSources(accounts: Account[], entries: Entry[], accountId: string): Account[] {
+  return accounts.filter((a) => a.id !== accountId && !fundingWouldLoop(entries, accountId, a.id));
 }
 
 /**
  * +1 when the line grows the total, -1 when it pays it off. The line may say which way it goes,
  * which is how an income box chooses; otherwise the total decides. Mirror of balance_direction().
  */
-export function balanceDirection(entry: Linkable, key: Balance['key']): 1 | -1 {
+export function balanceDirection(entry: Linkable, key: Balance['key'], accounts: AccountLike[] = []): 1 | -1 {
   if (entry.countsTowardDirection) return entry.countsTowardDirection === 'subtract' ? -1 : 1;
-  return REDUCING.has(key) ? -1 : 1;
+  return isReducingBalance(key, accounts) ? -1 : 1;
 }
 
 /**
@@ -274,8 +318,11 @@ export function toSignedPence(pounds: number | null | undefined): number {
  * a lender bills it. Nothing is charged on a total with no rate, nor on one that is not in debt
  * (an overpaid card sits below zero and is owed nothing).
  */
-export function monthlyInterestPence(balance: Pick<Balance, 'key' | 'base' | 'annualRate'>): number {
-  if (!INTEREST_BEARING.has(balance.key)) return 0;
+export function monthlyInterestPence(
+  balance: Pick<Balance, 'key' | 'base' | 'annualRate'>,
+  accounts: AccountLike[] = [],
+): number {
+  if (!isInterestBearing(balance.key, accounts)) return 0;
   const rate = Number(balance.annualRate);
   if (!Number.isFinite(rate) || rate <= 0) return 0;
   return Math.round((Math.max(0, toSignedPence(balance.base)) * rate) / 1200);
@@ -288,27 +335,20 @@ export function calculateMonth(state: MonthState): MonthTotals {
   // t: moved in by this account's own "Deposit" line
   const perAccount: Record<string, { i: number; o: number; e: number; t: number }> = {};
   const bucket = (id: string) => (perAccount[id] ??= { i: 0, o: 0, e: 0, t: 0 });
-  // The built-ins always show a movement, even of zero; an account's own total is
-  // only here when the month has one.
-  const balancesDeltaPence: Record<string, number> = { savings: 0, tax_saved: 0, holidays: 0, credit_card: 0, mortgage: 0 };
+  // A pot is only here when the month has one — there are no fixed built-ins any more.
+  const balancesDeltaPence: Record<string, number> = {};
   for (const balance of state.balances) balancesDeltaPence[balance.key] ??= 0;
   // Every account has a row, so one with no lines of its own still shows what it was sent.
   for (const account of state.accounts) bucket(account.id);
-  // Who funds whom, and what kind each account currently is — a transfer entry needs both, to
-  // decide whether it also belongs on its funder's Out (see the 'transfer' branch below).
-  const fundedBy: Record<string, string> = {};
-  const accountKindOf: Record<string, Account['kind']> = {};
-  for (const account of state.accounts) {
-    if (account.fundedBy) fundedBy[account.id] = account.fundedBy;
-    accountKindOf[account.id] = account.kind;
-  }
+  const kindOf: Record<string, AccountKind> = {};
+  for (const account of state.accounts) kindOf[account.id] = account.kind;
   // Totals this month put something against: only those are charged their month of interest, so a
   // month left empty does not quietly grow the mortgage before its payment has been entered.
   const paid = new Set<string>();
 
   for (const entry of state.entries) {
     const pence = toPence(entry.amount);
-    const linked = linkedBalance(entry, state.accounts);
+    const linked = linkedBalance(entry);
     if (entry.kind === 'income') {
       income += pence;
       bucket(entry.accountId).i += pence;
@@ -320,31 +360,29 @@ export function calculateMonth(state: MonthState): MonthTotals {
         bucket(entry.accountId).e += pence;
       }
     } else if (entry.kind === 'expense') {
-      outgoing += pence;
       bucket(entry.accountId).o += pence;
+      // An expense sitting directly on a savings, investments, credit or mortgage account is that
+      // account's own pot building or paying itself down — whether or not it is itself tied to a
+      // pot with "In a pot". The one place that already leaves pocket money for such an account is
+      // the Deposit that funds it (see the 'transfer' branch below); counting this too would take
+      // the same money off twice. Only a spending account's own expense is real spending now.
+      if (SPENDING_POT_KINDS.has(kindOf[entry.accountId])) outgoing += pence;
     } else if (entry.kind === 'transfer') {
-      // Always shows as In on the account it was moved to. Whether it also shows as Out on the
-      // account funding it depends on what it actually is:
-      //
-      // On a savings or investments account it is a split of money a real expense already took
-      // off the funding account once — the same reason a deposit touches no account's in or out —
-      // so it must not be subtracted a second time there. Splitting the same saving across two
-      // such accounts, both funded from the same place, costs that place nothing extra either.
-      //
-      // Anywhere else it is itself the real expense: nothing else on the funding account already
-      // accounted for this money leaving, so it has to be the thing that does.
+      // Always shows as In on the account it was moved to, and as Out on the account named in its
+      // own `sourceAccountId` — a Deposit is a real expense of whichever account funds it.
       bucket(entry.accountId).t += pence;
-      const funder = fundedBy[entry.accountId];
-      if (funder && !DEPOSIT_ACCOUNT_KINDS.has(accountKindOf[entry.accountId])) {
-        bucket(funder).o += pence;
-      }
+      if (entry.sourceAccountId) bucket(entry.sourceAccountId).o += pence;
+      // Money parked in savings or investments, or paid off a credit card or mortgage, is this
+      // month's spending exactly like any other expense, so it also leaves pocket money. A
+      // transfer between two spending accounts (current or cash) does not: that money is still
+      // sitting somewhere spendable, just moved.
+      if (POT_ACCOUNT_KINDS.has(kindOf[entry.accountId])) outgoing += pence;
     }
-    // Money in on a savings account is in neither: it says how what was already saved has been
-    // split up, and the Savings expense that moved the money has been counted once already, so
-    // counting it here would take it off the month twice. All it does is build up the account's
-    // own total, which `linked` names.
+    // A legacy money-in line is in neither In nor Out: it says how money already counted once,
+    // when the expense that moved it was paid, has since been split up. All it does is build up
+    // the account's own total, which `linked` names.
     if (linked) {
-      balancesDeltaPence[linked] = (balancesDeltaPence[linked] ?? 0) + balanceDirection(entry, linked) * pence;
+      balancesDeltaPence[linked] = (balancesDeltaPence[linked] ?? 0) + balanceDirection(entry, linked, state.accounts) * pence;
       // An empty box is a line waiting to be filled in, not a payment, so it charges no interest.
       if (pence > 0) paid.add(linked);
     }
@@ -356,16 +394,50 @@ export function calculateMonth(state: MonthState): MonthTotals {
   const balancesInterestPence: Record<string, number> = {};
   const balancesFinalPence: Record<string, number> = {};
   for (const balance of state.balances) {
-    const interest = paid.has(balance.key) ? monthlyInterestPence(balance) : 0;
+    const interest = paid.has(balance.key) ? monthlyInterestPence(balance, state.accounts) : 0;
     balancesInterestPence[balance.key] = interest;
     balancesDeltaPence[balance.key] = (balancesDeltaPence[balance.key] ?? 0) + interest;
     balancesFinalPence[balance.key] = toSignedPence(balance.base) + balancesDeltaPence[balance.key];
   }
 
+  // A current or cash account's pot is the account itself, unlike a savings or investments pot,
+  // which only its Deposit line feeds: every one of its own lines moves its running total, linked
+  // to it or not, the same way they already move In, Out and Remaining on the card. Its starting
+  // balance is real money already sitting in the account, so it joins them too — both here and in
+  // Remaining, which is folded in below — and the pot shown in Monthly total pots is made to equal
+  // that same Remaining; otherwise the two would disagree, one counting only what was explicitly
+  // linked and the other counting every expense on the account.
+  for (const account of state.accounts) {
+    if (!SPENDING_POT_KINDS.has(account.kind)) continue;
+    const key = depositBalanceKey(account.id);
+    const balance = state.balances.find((b) => b.key === key);
+    if (!balance) continue;
+    const base = toSignedPence(balance.base);
+    const v = bucket(account.id);
+    const legacyDepositPence = state.entries
+      .filter((e) => e.kind === 'deposit' && e.accountId === account.id)
+      .reduce((sum, e) => sum + toPence(e.amount), 0);
+    balancesFinalPence[key] = base + v.i + legacyDepositPence + v.t - v.o - v.e;
+    balancesDeltaPence[key] = balancesFinalPence[key] - base;
+    v.i += base; // folds into In, and so into Remaining, shown on the account card
+  }
+
+  // Pocket money is what is actually left to spend right now, not this month's flow: the sum of
+  // every spending account's own Remaining, starting balance included (just folded into `v.i`
+  // above for an account with a pot; unfolded, the same as its card would show, for one without).
+  // That means it generally will NOT equal `incomePence - outgoingPence` — a spending account that
+  // did not start the month at zero carries that gap, and this figure is meant to carry it too.
+  let remaining = 0;
+  for (const account of state.accounts) {
+    if (!SPENDING_POT_KINDS.has(account.kind)) continue;
+    const v = bucket(account.id);
+    remaining += v.i + v.t - v.o - v.e;
+  }
+
   return {
     incomePence: income,
     outgoingPence: outgoing,
-    remainingPence: income - outgoing,
+    remainingPence: remaining,
     balancesDeltaPence,
     balancesInterestPence,
     balancesFinalPence,
@@ -389,12 +461,21 @@ export function calculateMonth(state: MonthState): MonthTotals {
  * additive, so a starting balance set by hand with "Edit amount" survives.
  */
 export function shiftLaterMonths(later: MonthState[], before: MonthState, after: MonthState): void {
+  seedNewPots(later, before, after);
   const was = calculateMonth(before).balancesFinalPence;
   const now = calculateMonth(after).balancesFinalPence;
   const deltas: Record<string, number> = {};
   for (const [key, finalPence] of Object.entries(now)) {
     const delta = finalPence - (was[key] ?? finalPence);
     if (delta !== 0) deltas[key] = delta;
+  }
+  // The rate a debt charges belongs to the debt, not to one month, so a changed rate is written
+  // into every later month's own row — not additive like the balance, and it moves even for a
+  // month whose starting balance was typed by hand, since the rate was never that figure's to keep.
+  const rateChanges: Record<string, number> = {};
+  for (const balance of after.balances) {
+    const was_ = before.balances.find((b) => b.key === balance.key);
+    if (was_ && was_.annualRate !== balance.annualRate) rateChanges[balance.key] = balance.annualRate;
   }
   let previous = after;
   for (const month of [...later].sort((x, y) => x.month.localeCompare(y.month))) {
@@ -404,10 +485,22 @@ export function shiftLaterMonths(later: MonthState[], before: MonthState, after:
     // total would be the one figure that went stale when an earlier month was edited.
     const seeded = month.month === shiftMonth(previous.month, 1) ? seedDepositTotals(month, previous) : new Set<string>();
     previous = month;
+    for (const [key, rate] of Object.entries(rateChanges)) {
+      const balance = month.balances.find((b) => b.key === key);
+      if (balance) balance.annualRate = rate;
+    }
     for (const key of Object.keys(deltas)) {
       if (seeded.has(key)) continue;
       const balance = month.balances.find((b) => b.key === key);
       if (!balance) continue;
+      // A spending account's own pot never carries a shift either — see rebaseFromPreviousMonths.
+      const account = month.accounts.find((a) => depositBalanceKey(a.id) === key);
+      if (account && SPENDING_POT_KINDS.has(account.kind)) {
+        balance.base = 0;
+        balance.baseManual = true;
+        delete deltas[key];
+        continue;
+      }
       if (balance.baseManual) {
         // This month starts from a figure the user typed, so nothing after it moves either.
         delete deltas[key];
@@ -419,16 +512,85 @@ export function shiftLaterMonths(later: MonthState[], before: MonthState, after:
 }
 
 /**
+ * Any pot — an account's own, or one made with "Create a pot" — keeps building month after month
+ * like every other one, even into a month that already exists, unlike a plain expense or
+ * transfer line, which stays each month's own business (see `carriesToNextMonth`). Brand new here
+ * means the key was not part of `before` at all, so no month after `after` can have it either. It
+ * is seeded into every later month in order, chained the same way any other pot is: starting at
+ * whatever the month before it finishes at. Whichever line feeds it travels too — linked to a
+ * line that month already has, if one shares its key, or added fresh at a zero amount otherwise —
+ * so the pot always has something to belong to.
+ */
+function seedNewPots(later: MonthState[], before: MonthState, after: MonthState): void {
+  const newKeys = after.balances
+    .map((b) => b.key)
+    .filter((key) => !before.balances.some((x) => x.key === key));
+  if (newKeys.length === 0) return;
+  // A transfer wins over another candidate, since it is the one line an account's own pot is
+  // normally fed by (see `ensureAccountPot`).
+  const ownerOf = new Map<Balance['key'], Entry>();
+  for (const candidate of after.entries) {
+    const key = linkedBalance(candidate);
+    if (key === null) continue;
+    if (!ownerOf.has(key) || candidate.kind === 'transfer') ownerOf.set(key, candidate);
+  }
+  let previousFinals = calculateMonth(after).balancesFinalPence;
+  for (const month of [...later].sort((x, y) => x.month.localeCompare(y.month))) {
+    let touched = false;
+    for (const key of newKeys) {
+      if (month.balances.some((b) => b.key === key)) continue;
+      const ownerEntry = ownerOf.get(key);
+      if (!ownerEntry) continue;
+      const pot = after.balances.find((b) => b.key === key)!;
+      const existingLine = month.entries.find((e) => e.key === ownerEntry.key);
+      if (existingLine) {
+        // Already here, carrying its own amount: only its link to the pot is new.
+        existingLine.countsToward = ownerEntry.countsToward;
+        existingLine.countsTowardDirection = ownerEntry.countsTowardDirection;
+      } else {
+        month.entries.push({ ...ownerEntry, amount: 0 });
+      }
+      // A spending account's pot is its own starting balance, typed by hand each month — it never
+      // carries forward (see `seedDepositTotals`), so a chain that only now discovers the pot gives
+      // it the same zero start rather than backfilling what the account "would have" carried.
+      const owningAccount = isDepositBalance(key) ? after.accounts.find((a) => depositBalanceKey(a.id) === key) : undefined;
+      const selfFunded = !!owningAccount && SPENDING_POT_KINDS.has(owningAccount.kind);
+      month.balances.push({
+        key,
+        label: pot.label,
+        base: selfFunded ? 0 : (previousFinals[key] ?? 0) / 100,
+        baseManual: selfFunded,
+        annualRate: pot.annualRate,
+      });
+      touched = true;
+    }
+    if (touched) previousFinals = calculateMonth(month).balancesFinalPence;
+  }
+}
+
+/**
  * Give `month` any per-account total that `previous` has and it lacks, starting at what `previous`
  * finishes at. Answers which keys were added, since those need no shifting afterwards.
+ *
+ * A spending account's pot is the exception: it is the account's own starting balance, typed by
+ * hand each month (see the account card's "Starting balance" field), never money carried in from
+ * what it happened to finish the month before at — so it is seeded at zero and manual instead.
  */
 function seedDepositTotals(month: MonthState, previous: MonthState): Set<string> {
   const added = new Set<string>();
   const finals = calculateMonth(previous).balancesFinalPence;
   for (const pot of previous.balances) {
     if (!isDepositBalance(pot.key) || month.balances.some((b) => b.key === pot.key)) continue;
-    if (!month.accounts.some((a) => depositBalanceKey(a.id) === pot.key)) continue;
-    month.balances.push({ key: pot.key, label: pot.label, base: (finals[pot.key] ?? 0) / 100, baseManual: false, annualRate: 0 });
+    const account = month.accounts.find((a) => depositBalanceKey(a.id) === pot.key);
+    if (!account) continue;
+    const selfFunded = SPENDING_POT_KINDS.has(account.kind);
+    month.balances.push({
+      key: pot.key,
+      label: pot.label,
+      base: selfFunded ? 0 : (finals[pot.key] ?? 0) / 100,
+      baseManual: selfFunded,
+      annualRate: pot.annualRate,
+    });
     added.add(pot.key);
   }
   return added;
@@ -494,6 +656,15 @@ export function rebaseFromPreviousMonths(months: MonthState[]): void {
     // chain as every other pot does.
     seedDepositTotals(month, previous);
     for (const balance of month.balances) {
+      // A spending account's own pot never carries in from the month before it, no matter what
+      // `baseManual` says here — a month saved before that rule existed may still say `false`, and
+      // that stale flag must not keep re-deriving a carried figure every time this runs.
+      const account = month.accounts.find((a) => depositBalanceKey(a.id) === balance.key);
+      if (account && SPENDING_POT_KINDS.has(account.kind)) {
+        balance.base = 0;
+        balance.baseManual = true;
+        continue;
+      }
       const final = finals[balance.key];
       if (!balance.baseManual && final !== undefined) balance.base = final / 100;
     }
@@ -541,9 +712,9 @@ export function moveExpense(
 /**
  * Move an account to a new place in the list: before `beforeId`, or last when that is null.
  * Nothing about the account changes, only where it sits — its name, lines and totals, and any
- * other account's `fundedBy` pointing at it, all travel with it. Order is what the payload sends
- * as `position`, so a move survives a save. Answers whether anything actually moved, mirroring
- * `moveExpense`.
+ * Deposit line elsewhere naming it as a source, all travel with it. Order is what the payload
+ * sends as `position`, so a move survives a save. Answers whether anything actually moved,
+ * mirroring `moveExpense`.
  */
 export function moveAccount(state: MonthState, accountId: string, beforeId: string | null): boolean {
   if (accountId === beforeId) return false;

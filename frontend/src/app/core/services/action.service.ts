@@ -2,7 +2,8 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { Account, AccountKind, BUILT_IN_BALANCE_KEYS, Balance, BalanceDirection, BuiltInBalanceKey, CustomPotKey, Entry, EntryKind, MonthState, createEmptyMonth, isCustomPotBalance, isDepositBalance, newId } from '../../month/month.model';
+import { Account, AccountKind, Balance, BalanceDirection, CustomPotKey, DepositBalanceKey, Entry, EntryKind, LegacyBalanceKey, MonthState, createEmptyMonth, isCustomPotBalance, isDepositBalance, newId } from '../../month/month.model';
+import { LEGACY_BALANCE_KEYS } from '../../month/month-calc';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
 
@@ -16,8 +17,17 @@ interface ServerMonth {
   month: string;
   status: 'draft' | 'saved';
   revision: number;
-  accounts: { id: string; name: string; kind: AccountKind; fundedByAccountId: string | null }[];
-  entries: { kind: EntryKind; key: string; label: string; amountPence: number; accountId: string; isCustom: boolean; meta?: Record<string, unknown> }[];
+  accounts: { id: string; name: string; kind: AccountKind }[];
+  entries: {
+    kind: EntryKind;
+    key: string;
+    label: string;
+    amountPence: number;
+    accountId: string;
+    isCustom: boolean;
+    meta?: Record<string, unknown>;
+    sourceAccountId: string | null;
+  }[];
   balances: { key: string; label: string; basePence: number; baseIsManual?: boolean; annualRateBp?: number }[];
   fields: { kind: EntryKind; key: string; label: string; accountId: string | null }[];
 }
@@ -135,7 +145,7 @@ export class ActionService {
 }
 
 function toMonthState(server: ServerMonth): MonthState {
-  const accounts: Account[] = server.accounts.map(({ id, name, kind, fundedByAccountId }) => ({ id, name, kind, fundedBy: fundedByAccountId }));
+  const accounts: Account[] = server.accounts.map(({ id, name, kind }) => ({ id, name, kind }));
   const fallbackAccount = accounts[0]?.id ?? newId();
 
   // Fallback for a draft stored before carry-forward wrote its lines: rebuild them from the catalogue.
@@ -153,6 +163,7 @@ function toMonthState(server: ServerMonth): MonthState {
         // save. The totals ignore it either way (see linkedBalance).
         countsToward: e.kind === 'deposit' ? null : asCountsToward(e.meta?.['countsToward']),
         countsTowardDirection: e.kind === 'deposit' ? null : asDirection(e.meta?.['countsTowardDirection']),
+        sourceAccountId: e.sourceAccountId,
       }))
     : server.fields.map((f) => ({
         kind: f.kind,
@@ -163,22 +174,14 @@ function toMonthState(server: ServerMonth): MonthState {
         isCustom: f.key.startsWith('c_'),
         countsToward: null,
         countsTowardDirection: null,
+        sourceAccountId: null,
       }));
 
+  // There are no fixed built-in pots any more: every balance the server holds is either an
+  // account's own pot or one a user made with "Create a pot" — `syncDepositBalances` /
+  // `syncCustomPotBalances` drop any whose account or expense has since gone.
+  const balances: Balance[] = server.balances.map(toBalance);
   const template = createEmptyMonth(server.month);
-  const balances: Balance[] = [
-    // The built-ins always exist: the template supplies any the server has never stored.
-    ...template.balances.map((b) => {
-      const found = server.balances.find((s) => s.key === b.key);
-      return found ? toBalance(found) : { ...b };
-    }),
-    // An account's own total: one per account, so there is none of it in the template.
-    // It is taken as it comes, and `syncDepositBalances` drops any whose account has gone.
-    ...server.balances.filter((b) => isDepositBalance(b.key)).map(toBalance),
-    // A pot a user made with "Accumulate in Month totals": one per expense, same reasoning.
-    // `syncCustomPotBalances` drops any whose expense has gone.
-    ...server.balances.filter((b) => isCustomPotBalance(b.key)).map(toBalance),
-  ];
 
   return { month: server.month, revision: server.revision, accounts: accounts.length ? accounts : template.accounts, entries, balances };
 }
@@ -195,13 +198,15 @@ function toBalance(wire: ServerMonth['balances'][number]): Balance {
 }
 
 /**
- * What a line's `countsToward` may name: a built-in total, or a pot it made for itself with
- * "Accumulate in Month totals". An account's own total is never one of these — it is fed by its
- * own money-in lines, not chosen by a line elsewhere.
+ * What a line's `countsToward` may name: an account's pot, one a custom expense made for itself,
+ * or — a month saved before either existed — one of the old fixed totals.
  */
-function asCountsToward(value: unknown): BuiltInBalanceKey | CustomPotKey | null {
-  if (typeof value === 'string' && isCustomPotBalance(value)) return value;
-  return BUILT_IN_BALANCE_KEYS.find((key) => key === value) ?? null;
+function asCountsToward(value: unknown): DepositBalanceKey | CustomPotKey | LegacyBalanceKey | null {
+  if (typeof value !== 'string') return null;
+  if (isCustomPotBalance(value)) return value;
+  if (isDepositBalance(value)) return value;
+  if (LEGACY_BALANCE_KEYS.has(value as LegacyBalanceKey)) return value as LegacyBalanceKey;
+  return null;
 }
 
 function asDirection(value: unknown): BalanceDirection | null {

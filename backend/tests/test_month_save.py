@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.jobs import JOBS
 from app.jobs.runner import Disposition, process_message
@@ -18,7 +18,7 @@ from app.services.month_save import (
     submit_month_save,
 )
 from app.services.summary import custom_pot_key, deposit_balance_key
-from tests.conftest import CARD, MAIN, month_payload
+from tests.conftest import CREDIT, CREDIT_POT, MAIN, SAVINGS_POT, TAX_POT, month_payload
 
 
 def make_user(db, email="a@example.com") -> uuid.UUID:
@@ -78,7 +78,7 @@ def test_apply_saves_month_entries_custom_field_and_totals(db) -> None:
         117000,
     )
     custom = db.scalar(select(MonthEntry).where(MonthEntry.key == "c_massage"))
-    assert custom.is_custom and custom.account_id == CARD
+    assert custom.is_custom and custom.account_id == CREDIT
     assert {f.key for f in db.scalars(select(UserField))} >= {"c_massage", "rent"}
     assert db.get(Command, key).status == "succeeded"
     assert count(db, Account) == 2
@@ -99,7 +99,7 @@ def test_carry_forward_creates_next_month_draft_with_final_balances(db) -> None:
         b.key: b.base_pence
         for b in db.scalars(select(MonthBalance).where(MonthBalance.month_id == draft.id))
     }
-    assert bases == {"savings": 70000, "tax_saved": 18000, "credit_card": 60000}
+    assert bases == {SAVINGS_POT: 70000, TAX_POT: 18000, CREDIT_POT: 60000}
 
 
 def test_same_message_twice_applies_once(db) -> None:
@@ -167,7 +167,7 @@ def test_saved_next_month_is_never_rewritten_by_carry_forward(db) -> None:
     assert dec_row is not None
     base = db.scalar(
         select(MonthBalance.base_pence).where(
-            MonthBalance.month_id == dec_row.id, MonthBalance.key == "savings"
+            MonthBalance.month_id == dec_row.id, MonthBalance.key == SAVINGS_POT
         )
     )
     assert base == 999
@@ -238,39 +238,50 @@ def test_overpaid_card_carries_a_negative_balance_and_keeps_account_order(db) ->
 
     draft = db.scalar(select(Month).where(Month.status == "draft"))
     assert draft is not None
-    card = db.get(MonthBalance, (draft.id, "credit_card"))
+    card = db.get(MonthBalance, (draft.id, CREDIT_POT))
     assert card is not None and card.base_pence == -30000
-    assert db.get(Account, CARD).position == 0
+    assert db.get(Account, CREDIT).position == 0
 
 
 def test_funding_account_is_persisted_and_totals_unchanged(db) -> None:
     user_id = make_user(db)
     payload = month_payload()
-    payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
+    payload["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_credit",
+            "label": "Deposit",
+            "amountPence": 0,
+            "accountId": str(CREDIT),
+            "sourceAccountId": str(MAIN),
+        }
+    )
     key = submit_and_apply(db, user_id, payload)
     apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
     db.commit()
 
-    assert db.get(Account, CARD).funded_by_account_id == MAIN
+    saved = db.scalar(select(MonthEntry).where(MonthEntry.key == "transfer_credit"))
+    assert saved is not None and saved.source_account_id == MAIN
     month = db.scalar(select(Month).where(Month.status == "saved"))
     assert (month.total_outgoing_pence, month.remaining_pence) == (183000, 117000)
 
 
-def test_transfer_entry_on_a_non_deposit_account_touches_no_total_and_does_not_carry(db) -> None:
+def test_transfer_entry_on_a_credit_card_account_counts_as_spending_but_feeds_no_pot(db) -> None:
     """A "Deposit" line is typed by the user, not derived; the backend just stores it like any
-    other entry. CARD here is a credit card, not a savings or investments account, so it feeds no
-    total — the per-account math that adds it to the funding account's own outgoing lives in the
-    frontend only — and, like an expense, does not carry its amount into next month's draft."""
+    other entry. CREDIT here is a credit card, so paying it down is this month's spending and
+    reduces pocket money, even though this particular transfer names no total of its own to feed
+    (no `countsToward`) — and, like an expense, it does not carry its amount into next month's
+    draft."""
     user_id = make_user(db)
     payload = month_payload()
-    payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
     payload["entries"].append(
         {
             "kind": "transfer",
             "key": "transfer_card",
             "label": "Deposit",
             "amountPence": 194900,
-            "accountId": str(CARD),
+            "accountId": str(CREDIT),
+            "sourceAccountId": str(MAIN),
         }
     )
     key = submit_and_apply(db, user_id, payload)
@@ -280,8 +291,8 @@ def test_transfer_entry_on_a_non_deposit_account_touches_no_total_and_does_not_c
     saved = db.scalar(select(MonthEntry).where(MonthEntry.key == "transfer_card"))
     assert saved is not None and (saved.kind, saved.amount_pence) == ("transfer", 194900)
     month = db.scalar(select(Month).where(Month.status == "saved"))
-    # Unaffected by the transfer entry: the backend has no notion of who it is "funding".
-    assert (month.total_outgoing_pence, month.remaining_pence) == (183000, 117000)
+    # A credit card is a reducing-kind account, so paying it down leaves pocket money too.
+    assert (month.total_outgoing_pence, month.remaining_pence) == (183000 + 194900, 117000 - 194900)
 
     draft = db.scalar(select(Month).where(Month.status == "draft"))
     carried = db.scalar(
@@ -298,9 +309,7 @@ def test_transfer_entry_on_a_savings_or_investments_account_feeds_its_total(db, 
     user_id = make_user(db)
     pot = uuid.uuid4()
     payload = month_payload()
-    payload["accounts"].append(
-        {"id": str(pot), "name": "Trading 212", "kind": kind, "fundedByAccountId": str(MAIN)}
-    )
+    payload["accounts"].append({"id": str(pot), "name": "Trading 212", "kind": kind})
     payload["entries"].append(
         {
             "kind": "transfer",
@@ -308,6 +317,8 @@ def test_transfer_entry_on_a_savings_or_investments_account_feeds_its_total(db, 
             "label": "Deposit",
             "amountPence": 30000,
             "accountId": str(pot),
+            "sourceAccountId": str(MAIN),
+            "meta": {"countsToward": deposit_balance_key(pot)},
         }
     )
     payload["balances"].append(
@@ -321,13 +332,14 @@ def test_transfer_entry_on_a_savings_or_investments_account_feeds_its_total(db, 
     total = db.get(MonthBalance, (month.id, deposit_balance_key(pot)))
     assert total is not None
     assert (total.base_pence, total.delta_pence, total.final_pence) == (50000, 30000, 80000)
-    # Still untouched: a transfer is never real spending, whatever account it lands on.
-    assert month.total_outgoing_pence == 183000
+    # Putting money into savings or investments is this month's spending too, same as paying
+    # down a card or a mortgage: it leaves pocket money even though nothing was "spent" outright.
+    assert month.total_outgoing_pence == 183000 + 30000
 
 
 def test_swapping_two_accounts_names_does_not_collide_on_the_unique_constraint(db) -> None:
     """Renaming is in two passes precisely so this works: setting each account's new name in turn
-    would try to give MAIN the name CARD still holds before CARD has been renamed away from it."""
+    would try to give MAIN the name CREDIT still holds before CREDIT has been renamed away from it."""
     user_id = make_user(db)
     first = month_payload()
     key = submit_and_apply(db, user_id, first)
@@ -342,19 +354,84 @@ def test_swapping_two_accounts_names_does_not_collide_on_the_unique_constraint(d
     db.commit()
 
     assert db.get(Account, MAIN).name == "Credit card"
-    assert db.get(Account, CARD).name == "Main account"
+    assert db.get(Account, CREDIT).name == "Main account"
+
+
+def test_removing_an_account_frees_its_name_for_reuse(db) -> None:
+    """The reported bug: a dropped account's row lived on forever, so a later save that gave a
+    new account the same name failed outright with a unique-constraint error."""
+    user_id = make_user(db)
+    first = month_payload()
+    first["accounts"].append({"id": str(uuid.uuid4()), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, first)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=first)
+    db.commit()
+    assert db.scalar(select(Account).where(Account.name == "Monzo")) is not None
+
+    # Monzo is removed from the layout (the app's ×) — its entries go with it, same as the UI
+    # does — and a new account reuses the name.
+    without_monzo = month_payload(revision=2)
+    new_id = uuid.uuid4()
+    without_monzo["accounts"].append({"id": str(new_id), "name": "Monzo", "kind": "savings"})
+    key = submit_and_apply(db, user_id, without_monzo)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=without_monzo)
+    db.commit()
+
+    monzo = db.scalar(select(Account).where(Account.name == "Monzo"))
+    assert monzo is not None and monzo.id == new_id  # the old row is gone, not just renamed
+
+
+def test_removing_an_account_still_used_by_an_earlier_month_keeps_its_row(db) -> None:
+    """An account with real history is never silently deleted, even once dropped from the
+    layout — that would orphan the line or pot an earlier month still has pointing at it."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+    first = month_payload()
+    first["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    first["entries"].append(
+        {
+            "kind": "expense",
+            "key": "c_monzo_spend",
+            "label": "Monzo spend",
+            "amountPence": 500,
+            "accountId": str(monzo_id),
+            "isCustom": True,
+        }
+    )
+    key = submit_and_apply(db, user_id, first)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=first)
+    db.commit()
+
+    # December drops Monzo from its own layout entirely.
+    dec = month_payload(month="2026-12-01", revision=1)
+    key = submit_and_apply(db, user_id, dec)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
+    db.commit()
+
+    assert db.get(Account, monzo_id) is not None  # November's history still needs it
+
+
+def _deposit(key: str, account: uuid.UUID, source: uuid.UUID, pence: int = 0) -> dict:
+    return {
+        "kind": "transfer",
+        "key": key,
+        "label": "Deposit",
+        "amountPence": pence,
+        "accountId": str(account),
+        "sourceAccountId": str(source),
+    }
 
 
 @pytest.mark.parametrize(
-    "funding",
+    "source",
     [
-        {"fundedByAccountId": str(CARD)},  # funds itself (applied to CARD below)
-        {"fundedByAccountId": str(uuid.uuid4())},  # unknown source
+        CREDIT,  # funds itself
+        uuid.uuid4(),  # unknown source
     ],
 )
-def test_invalid_funding_is_rejected(funding) -> None:
+def test_invalid_funding_is_rejected(source) -> None:
     payload = month_payload()
-    payload["accounts"][1].update(funding)
+    payload["entries"].append(_deposit("transfer_credit", CREDIT, source))
     with pytest.raises(ValidationError):
         MonthSavePayload.model_validate(payload)
 
@@ -362,8 +439,8 @@ def test_invalid_funding_is_rejected(funding) -> None:
 def test_funding_in_a_loop_is_rejected() -> None:
     """Two accounts funding each other: neither transfer can be worked out without the other."""
     payload = month_payload()
-    payload["accounts"][0]["fundedByAccountId"] = str(CARD)
-    payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
+    payload["entries"].append(_deposit("transfer_main", MAIN, CREDIT))
+    payload["entries"].append(_deposit("transfer_credit", CREDIT, MAIN))
     with pytest.raises(ValidationError):
         MonthSavePayload.model_validate(payload)
 
@@ -374,15 +451,15 @@ def test_chained_funding_is_accepted(db) -> None:
     pot = uuid.uuid4()
     payload = month_payload()
     payload["accounts"].append({"id": str(pot), "name": "Trading 212", "kind": "savings"})
-    payload["accounts"][1]["fundedByAccountId"] = str(MAIN)
-    payload["accounts"][2]["fundedByAccountId"] = str(CARD)
+    payload["entries"].append(_deposit("transfer_credit", CREDIT, MAIN))
+    payload["entries"].append(_deposit("transfer_pot", pot, CREDIT))
 
     key = submit_and_apply(db, user_id, payload)
     apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
     db.commit()
 
-    assert db.get(Account, CARD).funded_by_account_id == MAIN
-    assert db.get(Account, pot).funded_by_account_id == CARD
+    assert db.scalar(select(MonthEntry).where(MonthEntry.key == "transfer_credit")).source_account_id == MAIN
+    assert db.scalar(select(MonthEntry).where(MonthEntry.key == "transfer_pot")).source_account_id == CREDIT
 
 
 def _with_money_in(
@@ -436,7 +513,7 @@ def test_money_in_is_saved_and_changes_no_month_total(db) -> None:
     month = db.scalar(select(Month).where(Month.status == "saved"))
     assert (month.total_outgoing_pence, month.remaining_pence) == (183000, 117000)
     # Savings is 50,000 carried in plus the 20,000 expense, and not the split on top of it.
-    savings = db.get(MonthBalance, (month.id, "savings"))
+    savings = db.get(MonthBalance, (month.id, SAVINGS_POT))
     assert savings is not None and savings.final_pence == 70000
 
 
@@ -471,7 +548,7 @@ def test_the_account_total_carries_into_next_month_but_the_amount_does_not(db) -
     )
     # The line comes across so next month can be split the same way, with the amount cleared.
     assert carried is not None and carried.amount_pence == 0
-    assert db.get(MonthBalance, (draft.id, "savings")).base_pence == 70000
+    assert db.get(MonthBalance, (draft.id, SAVINGS_POT)).base_pence == 70000
     total = db.get(MonthBalance, (draft.id, deposit_balance_key(pot)))
     assert total is not None and (total.base_pence, total.final_pence) == (50000, 50000)
 
@@ -591,14 +668,14 @@ def test_editing_an_earlier_saved_month_shifts_later_saved_months_and_the_draft(
     _save(db, user_id, "2026-12-01", 1, savings=17000, base=70000)  # final 87,000
     _save(db, user_id, "2027-01-01", 1, savings=10000, base=87000)  # final 97,000
 
-    assert _balance(db, "2027-01-01", "savings").base_pence == 87000
+    assert _balance(db, "2027-01-01", SAVINGS_POT).base_pence == 87000
 
     # December is edited afterwards: savings 17,000 -> 20,000, so its total goes 87,000 -> 90,000
     _save(db, user_id, "2026-12-01", 2, savings=20000, base=70000)
 
-    jan = _balance(db, "2027-01-01", "savings")
+    jan = _balance(db, "2027-01-01", SAVINGS_POT)
     assert (jan.base_pence, jan.delta_pence, jan.final_pence) == (90000, 10000, 100000)
-    feb = _balance(db, "2027-02-01", "savings")  # the draft after January
+    feb = _balance(db, "2027-02-01", SAVINGS_POT)  # the draft after January
     assert (feb.base_pence, feb.final_pence) == (100000, 100000)
     # nothing else about January was rewritten
     jan_month = db.scalar(select(Month).where(Month.month == date(2027, 1, 1)))
@@ -623,19 +700,19 @@ def test_shift_keeps_a_hand_edited_starting_balance_and_handles_the_card(db) -> 
     # Nov changes: savings +5,000 and the card payment +10,000 (so the card total is 10,000 lower)
     _save(db, user_id, "2026-11-01", 2, savings=25000, base=50000, card=40000, card_base=90000)
 
-    jan_savings = _balance(db, "2027-01-01", "savings")
+    jan_savings = _balance(db, "2027-01-01", SAVINGS_POT)
     assert jan_savings.base_pence == 123456 + 5000  # hand-set figure kept, shifted by the change
-    jan_card = _balance(db, "2027-01-01", "credit_card")
+    jan_card = _balance(db, "2027-01-01", CREDIT_POT)
     assert jan_card.base_pence == 30000 - 10000  # a reducing balance shifts the other way
 
 
 def test_first_save_of_a_month_does_not_shift_anything(db) -> None:
     user_id = make_user(db)
     _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000)
-    draft_before = _balance(db, "2026-12-01", "savings").base_pence
+    draft_before = _balance(db, "2026-12-01", SAVINGS_POT).base_pence
     assert draft_before == 70000
     _save(db, user_id, "2026-12-01", 1, savings=20000, base=70000)  # first time December is saved
-    assert _balance(db, "2027-01-01", "savings").base_pence == 90000  # plain carry-forward only
+    assert _balance(db, "2027-01-01", SAVINGS_POT).base_pence == 90000  # plain carry-forward only
 
 
 def test_resaving_without_a_change_shifts_nothing(db) -> None:
@@ -643,7 +720,7 @@ def test_resaving_without_a_change_shifts_nothing(db) -> None:
     _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000)
     _save(db, user_id, "2026-12-01", 1, savings=20000, base=70000)
     _save(db, user_id, "2026-11-01", 2, savings=20000, base=50000)
-    assert _balance(db, "2026-12-01", "savings").base_pence == 70000
+    assert _balance(db, "2026-12-01", SAVINGS_POT).base_pence == 70000
 
 
 def test_counts_toward_is_validated() -> None:
@@ -656,19 +733,19 @@ def test_counts_toward_is_validated() -> None:
 def test_custom_expense_counting_toward_the_card_reduces_it_and_is_saved(db) -> None:
     user_id = make_user(db)
     payload = month_payload()
-    payload["entries"][3]["meta"] = {"countsToward": "credit_card"}  # the 5,000 Massage line
+    payload["entries"][3]["meta"] = {"countsToward": CREDIT_POT}  # the 5,000 Massage line
     payload["balances"][2]["basePence"] = 52700
-    payload["entries"] = [e for e in payload["entries"] if e["key"] != "credit_card"]  # no built-in
+    payload["entries"] = [e for e in payload["entries"] if e["key"] != "credit_card"]  # no clash
     key = submit_and_apply(db, user_id, payload)
     apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
     db.commit()
 
     nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
-    card = db.get(MonthBalance, (nov.id, "credit_card"))
+    card = db.get(MonthBalance, (nov.id, CREDIT_POT))
     # The movement is stored signed: the payment takes 5,000 off the card.
     assert (card.base_pence, card.delta_pence, card.final_pence) == (52700, -5000, 47700)
     custom = db.scalar(select(MonthEntry).where(MonthEntry.key == "c_massage"))
-    assert custom.meta == {"countsToward": "credit_card"}
+    assert custom.meta == {"countsToward": CREDIT_POT}
 
 
 def test_counts_toward_accepts_a_pot_made_for_the_entry_itself() -> None:
@@ -710,7 +787,122 @@ def test_accumulating_expense_builds_its_own_pot_and_it_carries_forward(db) -> N
     assert draft_pot.base_pence == 15000  # carries forward like any other pot
 
 
-def _save_card(db, user_id, month, revision, *, base, manual=False, card=0):
+def test_a_pot_made_in_an_earlier_month_reaches_an_already_saved_later_month(db) -> None:
+    """The reported bug: a pot created after December was already saved never reached it."""
+    user_id = make_user(db)
+    nov = month_payload(revision=1)  # November, no pot yet
+    key = submit_and_apply(db, user_id, nov)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
+    db.commit()
+
+    dec = month_payload(month="2026-12-01", revision=1)  # December, saved for real
+    key = submit_and_apply(db, user_id, dec)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
+    db.commit()
+
+    # Back in November: the Massage line becomes its own pot, and November is saved again.
+    pot = custom_pot_key("c_massage")
+    edited = month_payload(revision=2)
+    edited["entries"][3]["meta"] = {"countsToward": pot}  # the 5,000 Massage line
+    edited["balances"].append({"key": pot, "label": "Massage", "basePence": 0})
+    key = submit_and_apply(db, user_id, edited)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=edited)
+    db.commit()
+
+    dec = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    dec_pot = db.get(MonthBalance, (dec.id, pot))
+    assert dec_pot is not None
+    # December already had its own 5,000 Massage line; now it also counts toward the pot, on top
+    # of the 5,000 November finished with.
+    assert (dec_pot.base_pence, dec_pot.delta_pence, dec_pot.final_pence) == (5000, 5000, 10000)
+    dec_line = db.scalar(
+        select(MonthEntry).where(MonthEntry.month_id == dec.id, MonthEntry.key == "c_massage")
+    )
+    assert dec_line is not None
+    assert dec_line.amount_pence == 5000  # December's own amount is left exactly as it was
+    assert dec_line.meta == {"countsToward": pot}
+
+    # December's revision and its own lines are untouched otherwise.
+    assert dec.revision == 1
+
+
+def test_a_brand_new_account_pot_also_reaches_an_already_saved_later_month(db) -> None:
+    """The same gap, but for an account's own pot rather than a custom one."""
+    user_id = make_user(db)
+    nov = month_payload(revision=1)  # no ISA account yet
+    key = submit_and_apply(db, user_id, nov)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
+    db.commit()
+
+    dec = month_payload(month="2026-12-01", revision=1)  # December, saved before ISA existed
+    key = submit_and_apply(db, user_id, dec)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
+    db.commit()
+
+    # Back in November: a new savings account is funded from MAIN, giving it its own pot.
+    isa = uuid.UUID("00000000-0000-0000-0000-0000000000a9")
+    isa_pot = deposit_balance_key(isa)
+    edited = month_payload(revision=2)
+    edited["accounts"].append({"id": str(isa), "name": "ISA", "kind": "savings"})
+    edited["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_" + isa.hex,
+            "label": "Deposit",
+            "amountPence": 30000,
+            "accountId": str(isa),
+            "isCustom": False,
+            "meta": {"countsToward": isa_pot},
+        }
+    )
+    edited["balances"].append({"key": isa_pot, "label": "ISA", "basePence": 0})
+    key = submit_and_apply(db, user_id, edited)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=edited)
+    db.commit()
+
+    dec_month = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    dec_pot = db.get(MonthBalance, (dec_month.id, isa_pot))
+    assert dec_pot is not None
+    assert (dec_pot.base_pence, dec_pot.delta_pence, dec_pot.final_pence) == (30000, 0, 30000)
+    dec_transfer = db.scalar(
+        select(MonthEntry).where(
+            MonthEntry.month_id == dec_month.id, MonthEntry.key == "transfer_" + isa.hex
+        )
+    )
+    assert dec_transfer is not None
+    assert dec_transfer.amount_pence == 0  # a carried transfer starts fresh, like any other month
+
+
+def test_resaving_repairs_a_later_month_a_past_bug_left_without_the_pot(db) -> None:
+    """Not just a brand new pot: a plain resave also heals a gap left over from before this
+    reconciling pass existed, since it does not require the key to be new to *this* save."""
+    user_id = make_user(db)
+    pot = custom_pot_key("c_massage")
+    nov = month_payload(revision=1)
+    nov["entries"][3]["meta"] = {"countsToward": pot}
+    nov["balances"].append({"key": pot, "label": "Massage", "basePence": 0})
+    key = submit_and_apply(db, user_id, nov)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
+    db.commit()
+
+    # December exists (carried forward with the pot), but a past bug (or a hiccup) left it
+    # without one — simulated here by deleting the row directly, bypassing the app entirely.
+    dec_month = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    db.execute(delete(MonthBalance).where(MonthBalance.month_id == dec_month.id, MonthBalance.key == pot))
+    dec_month.status = "saved"  # make December a real saved month, not just the carried draft
+    db.commit()
+    assert db.get(MonthBalance, (dec_month.id, pot)) is None
+
+    # November is resaved with nothing new — the pot already existed before this very save.
+    nov["revision"] = 2
+    key = submit_and_apply(db, user_id, nov)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
+    db.commit()
+
+    assert db.get(MonthBalance, (dec_month.id, pot)) is not None
+
+
+def _save_card(db, user_id, month, revision, *, base, manual=False, card=0, rate=0):
     payload = month_payload(month=month, revision=revision)
     payload["entries"] = [
         e for e in payload["entries"] if e["key"] not in ("savings", "tax", "credit_card")
@@ -722,14 +914,17 @@ def _save_card(db, user_id, month, revision, *, base, manual=False, card=0):
             "label": "Credit card",
             "amountPence": card,
             "accountId": str(MAIN),
+            "isCustom": True,
+            "meta": {"countsToward": CREDIT_POT},
         }
     )
     payload["balances"] = [
         {
-            "key": "credit_card",
+            "key": CREDIT_POT,
             "label": "Credit card remaining",
             "basePence": base,
             "baseIsManual": manual,
+            "annualRateBp": rate,
         }
     ]
     key = submit_and_apply(db, user_id, payload)
@@ -739,7 +934,7 @@ def _save_card(db, user_id, month, revision, *, base, manual=False, card=0):
 
 def _card(db, month_iso):
     row = db.scalar(select(Month).where(Month.month == date.fromisoformat(month_iso)))
-    return db.get(MonthBalance, (row.id, "credit_card"))
+    return db.get(MonthBalance, (row.id, CREDIT_POT))
 
 
 def test_a_typed_starting_balance_is_saved_and_flagged(db) -> None:
@@ -775,6 +970,23 @@ def test_shift_stops_at_a_month_whose_start_was_typed(db) -> None:
     assert _card(db, "2027-02-01").base_pence == 70000  # starts from January, so unchanged
 
 
+def test_a_changed_rate_reaches_every_already_saved_later_month(db) -> None:
+    """The reported bug: a debt's new rate never reached a month already saved further ahead."""
+    user_id = make_user(db)
+    _save_card(db, user_id, "2026-11-01", 1, base=50000, card=0, rate=291)
+    _save_card(db, user_id, "2026-12-01", 1, base=50000, card=0, rate=291)
+    # January's rate was typed differently by hand — a base can be typed and stay untouched by a
+    # shift, but the rate is the debt's own property, so the change reaches it regardless.
+    _save_card(db, user_id, "2027-01-01", 1, base=50000, manual=True, card=0, rate=350)
+
+    # November is resaved with a new rate, nothing else about it changes.
+    _save_card(db, user_id, "2026-11-01", 2, base=50000, card=0, rate=450)
+
+    assert _card(db, "2026-11-01").annual_rate_bp == 450
+    assert _card(db, "2026-12-01").annual_rate_bp == 450  # follows November
+    assert _card(db, "2027-01-01").annual_rate_bp == 450  # the rate moves even where the base did not
+
+
 # --- layout follows the user into every later month --------------------------------------------
 SAVINGS_ACCOUNT = uuid.UUID("00000000-0000-0000-0000-0000000000a3")
 
@@ -807,7 +1019,7 @@ def test_moving_a_line_leaves_the_months_after_it_alone(db) -> None:
         if entry["key"] == "savings":
             entry["accountId"] = str(SAVINGS_ACCOUNT)
         elif entry["key"] == "credit_card":
-            entry["accountId"] = str(CARD)
+            entry["accountId"] = str(CREDIT)
     _save_payload(db, user_id, moved)
 
     # November moved its own lines, and nothing else did.
@@ -846,7 +1058,7 @@ def test_a_line_added_to_an_earlier_month_is_not_forced_on_later_months(db) -> N
             "key": "c_dentist",
             "label": "Dentist",
             "amountPence": 9000,
-            "accountId": str(CARD),
+            "accountId": str(CREDIT),
             "isCustom": True,
         }
     )
@@ -866,11 +1078,13 @@ def test_deleting_a_line_leaves_the_later_months_and_their_totals_alone(db) -> N
     _save(db, user_id, "2026-11-01", 1, savings=20000, base=50000)  # final 70,000
     _save(db, user_id, "2026-12-01", 1, savings=20000, base=70000)  # final 90,000
     _save(db, user_id, "2027-01-01", 1, savings=20000, base=90000)  # final 110,000
-    assert _balance(db, "2027-02-01", "savings").base_pence == 110000
+    assert _balance(db, "2027-02-01", SAVINGS_POT).base_pence == 110000
 
-    # November drops the Savings line, so no month pays into savings any more.
+    # November drops the Savings line, and its pot along with it — a custom pot always goes with
+    # the expense that made it, so there is nothing left of November's to shift forward.
     dropped = month_payload(revision=2)
     dropped["entries"] = [e for e in dropped["entries"] if e["key"] != "savings"]
+    dropped["balances"] = [b for b in dropped["balances"] if b["key"] != SAVINGS_POT]
     _save_payload(db, user_id, dropped)
 
     december = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
@@ -879,16 +1093,16 @@ def test_deleting_a_line_leaves_the_later_months_and_their_totals_alone(db) -> N
     assert december.total_outgoing_pence == 183000
     assert december.remaining_pence == 300000 - 183000
 
-    # The balances still follow: November now adds nothing, so every later month starts 20,000
-    # lower and keeps paying its own 20,000 in on top of that.
-    dec_savings = _balance(db, "2026-12-01", "savings")
+    # The pot is gone from November entirely now, not merely fed nothing, so there is no figure
+    # of November's left to shift forward: every later month stands exactly as it already saved.
+    dec_savings = _balance(db, "2026-12-01", SAVINGS_POT)
     assert (dec_savings.base_pence, dec_savings.delta_pence, dec_savings.final_pence) == (
-        50000,
-        20000,
         70000,
+        20000,
+        90000,
     )
-    assert _balance(db, "2027-01-01", "savings").base_pence == 70000
-    assert _balance(db, "2027-02-01", "savings").base_pence == 90000
+    assert _balance(db, "2027-01-01", SAVINGS_POT).base_pence == 90000
+    assert _balance(db, "2027-02-01", SAVINGS_POT).base_pence == 110000
 
 
 def test_a_box_added_to_december_survives_saving_november(db) -> None:
@@ -935,6 +1149,7 @@ def test_layout_never_reaches_backwards(db) -> None:
 
     dropped = month_payload(month="2027-01-01", revision=2)
     dropped["entries"] = [e for e in dropped["entries"] if e["key"] != "savings"]
+    dropped["balances"] = [b for b in dropped["balances"] if b["key"] != SAVINGS_POT]
     _save_payload(db, user_id, dropped)
 
     assert "savings" in _entries(db, "2026-11-01")
@@ -974,7 +1189,7 @@ def test_the_next_month_draft_carries_income_but_no_expense_amounts(db) -> None:
         "credit_card": 0,
     }
     # The lines still sit where November put them, and the draft's own totals agree with them.
-    assert draft["c_massage"].account_id == CARD
+    assert draft["c_massage"].account_id == CREDIT
     row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
     assert (row.total_income_pence, row.total_outgoing_pence, row.remaining_pence) == (
         300000,
@@ -982,7 +1197,7 @@ def test_the_next_month_draft_carries_income_but_no_expense_amounts(db) -> None:
         300000,
     )
     # Nothing is paid into the pots yet, so each one still stands at what it carried in.
-    savings = _balance(db, "2026-12-01", "savings")
+    savings = _balance(db, "2026-12-01", SAVINGS_POT)
     assert (savings.base_pence, savings.delta_pence, savings.final_pence) == (70000, 0, 70000)
 
 
@@ -997,7 +1212,7 @@ def test_resaving_a_month_refreshes_its_draft_but_not_a_saved_next_month(db) -> 
             "key": "c_dentist",
             "label": "Dentist",
             "amountPence": 9000,
-            "accountId": str(CARD),
+            "accountId": str(CREDIT),
             "isCustom": True,
         }
     )
@@ -1025,21 +1240,21 @@ def test_an_income_box_paying_the_card_down_is_saved_with_its_direction(db) -> N
             "amountPence": 19500,
             "accountId": str(MAIN),
             "isCustom": True,
-            "meta": {"countsToward": "credit_card", "countsTowardDirection": "subtract"},
+            "meta": {"countsToward": CREDIT_POT, "countsTowardDirection": "subtract"},
         }
     )
     payload["balances"][2]["basePence"] = 67600
     _save_payload(db, user_id, payload)
 
     nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
-    card = db.get(MonthBalance, (nov.id, "credit_card"))
+    card = db.get(MonthBalance, (nov.id, CREDIT_POT))
     assert (card.base_pence, card.delta_pence, card.final_pence) == (67600, -19500, 48100)
     # Earmarked for the card: counted as income, and out again, so it leaves pocket money alone.
     assert nov.total_income_pence == 300000 + 19500
     assert nov.total_outgoing_pence == (183000 - 30000) + 19500
     assert nov.remaining_pence == 300000 - (183000 - 30000)
     refunds = db.scalar(select(MonthEntry).where(MonthEntry.key == "c_refunds"))
-    assert refunds.meta == {"countsToward": "credit_card", "countsTowardDirection": "subtract"}
+    assert refunds.meta == {"countsToward": CREDIT_POT, "countsTowardDirection": "subtract"}
 
 
 def test_income_that_paid_the_card_down_does_not_pay_it_down_again_next_month(db) -> None:
@@ -1058,46 +1273,53 @@ def test_income_that_paid_the_card_down_does_not_pay_it_down_again_next_month(db
             "amountPence": 19500,
             "accountId": str(MAIN),
             "isCustom": True,
-            "meta": {"countsToward": "credit_card", "countsTowardDirection": "subtract"},
+            "meta": {"countsToward": CREDIT_POT, "countsTowardDirection": "subtract"},
         }
     )
     _save_payload(db, user_id, payload)
 
     # November: 90,000 carried in, 30,000 paid and 19,500 refunded.
-    assert _balance(db, "2026-11-01", "credit_card").final_pence == 40500
+    assert _balance(db, "2026-11-01", CREDIT_POT).final_pence == 40500
 
     december = _entries(db, "2026-12-01")
     assert december["c_refunds"].amount_pence == 0
     assert december["c_refunds"].meta == {
-        "countsToward": "credit_card",
+        "countsToward": CREDIT_POT,
         "countsTowardDirection": "subtract",
     }
     assert december["main_income"].amount_pence == 300000  # a salary turns up again
-    card = _balance(db, "2026-12-01", "credit_card")
+    card = _balance(db, "2026-12-01", CREDIT_POT)
     assert (card.base_pence, card.delta_pence, card.final_pence) == (40500, 0, 40500)
 
 
-def test_a_mortgage_total_is_carried_forward_and_paid_down(db) -> None:
+def test_a_mortgage_account_pot_is_carried_forward_and_paid_down(db) -> None:
+    """A mortgage-kind account's Deposit is the monthly payment, paying down its own pot — same
+    mechanism as a credit card, just the new account kind."""
     user_id = make_user(db)
+    mortgage_account = uuid.uuid4()
+    mortgage_pot = deposit_balance_key(mortgage_account)
     payload = month_payload()
+    payload["accounts"].append(
+        {"id": str(mortgage_account), "name": "Mortgage", "kind": "mortgage"}
+    )
     payload["entries"].append(
         {
-            "kind": "expense",
-            "key": "c_mortgage",
-            "label": "Mortgage",
+            "kind": "transfer",
+            "key": f"transfer_{mortgage_account.hex}",
+            "label": "Deposit",
             "amountPence": 90000,
-            "accountId": str(MAIN),
-            "isCustom": True,
-            "meta": {"countsToward": "mortgage"},
+            "accountId": str(mortgage_account),
+            "sourceAccountId": str(MAIN),
+            "meta": {"countsToward": mortgage_pot},
         }
     )
     payload["balances"].append(
-        {"key": "mortgage", "label": "Mortgage remaining", "basePence": 25000000}
+        {"key": mortgage_pot, "label": "Mortgage", "basePence": 25000000}
     )
     _save_payload(db, user_id, payload)
 
     nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
-    mortgage = db.get(MonthBalance, (nov.id, "mortgage"))
+    mortgage = db.get(MonthBalance, (nov.id, mortgage_pot))
     assert (mortgage.delta_pence, mortgage.final_pence) == (-90000, 24910000)
     # December starts where November left off, as every other total does.
-    assert _balance(db, "2026-12-01", "mortgage").base_pence == 24910000
+    assert _balance(db, "2026-12-01", mortgage_pot).base_pence == 24910000
