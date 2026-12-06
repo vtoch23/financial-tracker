@@ -313,6 +313,16 @@ resource "azurerm_container_app_environment" "jobs" {
   # private DNS zone. infrastructure_subnet_id forces replacement — can't be added to an
   # existing environment — so this recreates the environment and everything under it.
   infrastructure_subnet_id = azurerm_subnet.container_apps.id
+
+  # Azure always provisions the implicit Consumption profile on a profile-less environment;
+  # declaring it explicitly (rather than omitting it) keeps `terraform plan` matching reality
+  # instead of trying to null it out on every plan.
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+    minimum_count         = 0
+    maximum_count         = 0
+  }
 }
 
 locals {
@@ -325,6 +335,7 @@ resource "azurerm_container_app_job" "actions" {
   location                     = var.location
   resource_group_name          = azurerm_resource_group.main.name
   container_app_environment_id = azurerm_container_app_environment.jobs.id
+  workload_profile_name        = "Consumption"
 
   replica_timeout_in_seconds = 300
   replica_retry_limit        = 3
@@ -421,8 +432,16 @@ resource "azurerm_container_app" "api" {
   container_app_environment_id = azurerm_container_app_environment.jobs.id
   resource_group_name          = azurerm_resource_group.main.name
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
 
   depends_on = [time_sleep.workers_rbac_propagation]
+
+  # deploy.yml rolls the API onto a commit-SHA-tagged image directly via `az containerapp
+  # update` after CI passes, bypassing Terraform so a plain `terraform apply` can't accidentally
+  # redeploy stale code. Terraform still owns everything else about this resource.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
+  }
 
   identity {
     type         = "UserAssigned"
@@ -458,6 +477,12 @@ resource "azurerm_container_app" "api" {
   }
 
   template {
+    # Without an explicit min, Azure defaults to 0 and the API scales down after 5 minutes
+    # idle (cooldownPeriod) — the next request then pays a full cold start (image pull +
+    # FastAPI boot) instead of just hitting a warm replica.
+    min_replicas = 1
+    max_replicas = 10
+
     container {
       name   = "api"
       image  = var.worker_image
@@ -496,8 +521,14 @@ resource "azurerm_container_app" "frontend" {
   container_app_environment_id = azurerm_container_app_environment.jobs.id
   resource_group_name          = azurerm_resource_group.main.name
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
 
   depends_on = [time_sleep.workers_rbac_propagation]
+
+  # Same out-of-band SHA-pinned rollout as the api app — see its lifecycle block.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
+  }
 
   identity {
     type         = "UserAssigned"
@@ -539,6 +570,7 @@ resource "azurerm_container_app_job" "relay" {
   location                     = var.location
   resource_group_name          = azurerm_resource_group.main.name
   container_app_environment_id = azurerm_container_app_environment.jobs.id
+  workload_profile_name        = "Consumption"
 
   replica_timeout_in_seconds = 120
   replica_retry_limit        = 3
