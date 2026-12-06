@@ -7,7 +7,7 @@ on:
       - develop
   pull_request:
   workflow_dispatch:
-  workflow_call:
+  workflow_call: # deploy.yml call this as a gate before building/deploying images
 
 jobs:
   backend-lint:

@@ -51,13 +51,126 @@ make lint && make check-pyright && make check-frontend
 
 ## Verification status
 
-Verified: backend tests on SQLite and Postgres, Alembic migrations (`alembic check` clean), frontend build and unit tests, and a browser run of register, edit, save (202, pending), job handler, reload from DB, carry-forward to the next month.
+Verified: backend tests on SQLite and Postgres, Alembic migrations (`alembic check` clean), frontend build and unit tests, a browser run of register, edit, save (202, pending), job handler, reload from DB, carry-forward to the next month, and a live deploy to Azure (API, frontend, Postgres, Service Bus jobs and relay all running and smoke-tested end to end).
 
-**Not yet verified:** the Service Bus sender/receiver (`app/messaging/servicebus.py`, `app/jobs/runner.py::run_job`) has not been run against the emulator or Azure; the job handler was exercised directly. Terraform, App Configuration flags, Key Vault and CI deploy are not built yet (flags are env vars for now).
+**Not yet verified:** App Configuration-backed feature flags (still env vars for now).
 
 ## Layout
 
 - `backend/`: FastAPI app, models, `services/`, `jobs/` (Container App Job entry points), `migrations/`, `tests/`
 - `frontend/`: Angular app (`src/app/month/` is the monthly workspace)
-- `infra/`: Terraform (placeholder, to be rebuilt for the new plan)
+- `infra/`: Terraform for the Azure deployment (see "Deploy to Azure" below)
+- `.github/workflows/`: `ci.yml` (lint/type-check/tests/frontend build) and `deploy.yml` (builds images, deploys to Azure)
 - `docker-compose.yml`: Postgres, Service Bus emulator, API, and jobs (profile `jobs`)
+
+## Deploy to Azure
+
+Everything below targets the `dev` environment (`infra/envs/dev.tfvars`); the same steps apply to other environments by pointing at a different `.tfvars` file.
+
+### What's in Terraform vs. created by hand
+
+Almost everything is Terraform-managed: resource group, Service Bus namespace/topic/subscriptions, Key Vault, Postgres Flexible Server (VNet-private — see below), the Container Apps environment, the API, the 3 action jobs (`month-save`, `user-register`, `user-login`), the relay job, and the frontend. Two things are deliberately left out of Terraform and referenced read-only (`data` sources in `infra/main.tf`):
+
+- **Azure Container Registry** (`acrfinancetrackerdev`) — created once by hand (`az acr create`).
+- **The Service Bus `job-trigger` authorization rule** — created once by hand, since it's just a connection string the action jobs use to trigger on new messages:
+  ```bash
+  az servicebus namespace authorization-rule create \
+    --resource-group rg-finance-tracker-dev \
+    --namespace-name sb-finance-tracker-dev \
+    --name job-trigger --rights Listen
+  ```
+
+### Prerequisites
+
+```bash
+az login                              # Azure CLI, needs access to the subscription
+brew install hashicorp/tap/terraform  # NOT `brew install terraform` — dropped from core (BUSL)
+brew install gh && gh auth login      # only needed to trigger/inspect GitHub Actions from a terminal
+```
+
+Docker is only needed for the local fallback image-build path below — the normal path (GitHub Actions) builds on GitHub's own runners, so your machine's disk/Docker health is never a dependency for deploying.
+
+### Applying Terraform
+
+The Service Bus trigger connection string is a required variable with no default (kept out of any committed `.tfvars` on purpose) — supply it via an environment variable:
+
+```bash
+export TF_VAR_servicebus_trigger_connection_string=$(az servicebus namespace authorization-rule keys list \
+  --resource-group rg-finance-tracker-dev --namespace-name sb-finance-tracker-dev \
+  --name job-trigger --query primaryConnectionString -o tsv)
+
+cd infra
+terraform init
+terraform plan -var-file=envs/dev.tfvars -out=tfplan
+terraform apply tfplan
+```
+
+Get the live URLs afterward:
+
+```bash
+terraform output api_url
+terraform output frontend_url
+```
+
+### Building and pushing images
+
+**Normal path — GitHub Actions** (`.github/workflows/deploy.yml`): pushes to the active branch run the full CI suite first (`ci.yml`, called as a reusable workflow), and only build/push images and roll the Container Apps if CI passes. Each image is tagged with the commit SHA (not just `:latest`) so the API container app always picks up a new revision — pushing a new `:latest` alone does **not** make a running Container App re-pull it.
+
+One-time setup for the workflow to authenticate to Azure:
+
+```bash
+az ad sp create-for-rbac --name "gh-actions-finance-tracker" --role Contributor \
+  --scopes /subscriptions/<subscription-id>/resourceGroups/rg-finance-tracker-dev
+# prints { appId, password, tenant } — use those for the 4 secrets below
+
+gh secret set AZURE_CLIENT_ID --body "<appId>"
+gh secret set AZURE_CLIENT_SECRET --body "<password>"
+gh secret set AZURE_TENANT_ID --body "<tenant>"
+gh secret set AZURE_SUBSCRIPTION_ID --body "<subscription-id>"
+```
+
+Trigger a deploy manually instead of waiting for a push:
+
+```bash
+gh workflow run deploy.yml --ref <branch> -f target=backend   # or frontend / both
+```
+
+**Fallback — build locally** (only if GitHub Actions isn't an option; `az acr build`/ACR Tasks is disabled on this subscription, so this is genuinely local `docker build`, not a cloud build):
+
+```bash
+az acr login --name acrfinancetrackerdev
+
+docker buildx build --platform linux/amd64 \
+  -t acrfinancetrackerdev.azurecr.io/finance-tracker-backend:latest --push backend
+
+docker buildx build --platform linux/amd64 -f frontend/Dockerfile.prod \
+  -t acrfinancetrackerdev.azurecr.io/finance-tracker-frontend:latest --push frontend
+
+# :latest alone won't restart a running Container App — force it to re-pull:
+az containerapp update --name ca-finance-tracker-api-dev --resource-group rg-finance-tracker-dev \
+  --image acrfinancetrackerdev.azurecr.io/finance-tracker-backend:latest
+```
+
+### Running migrations
+
+Postgres is VNet-private (see below) — there's no direct `psql`/network access from a laptop. Run migrations as a one-off Container App Job execution instead:
+
+```bash
+az containerapp job start \
+  --name caj-month-save-dev --resource-group rg-finance-tracker-dev \
+  --image acrfinancetrackerdev.azurecr.io/finance-tracker-backend:latest \
+  --command "alembic" --args "upgrade" "head" \
+  --env-vars "DATABASE_URL=secretref:database-url"
+```
+
+Two things that bite here: dash-prefixed tokens in `--command` get mis-parsed (that's why it's `--command "alembic"` + `--args "upgrade" "head"`, not `--command "python" "-m" "alembic" ...`), and overriding `--image`/`--command` replaces the whole container template including its env vars — hence re-passing `DATABASE_URL` explicitly. Check it ran:
+
+```bash
+az containerapp job execution list --name caj-month-save-dev --resource-group rg-finance-tracker-dev -o table
+```
+
+### Networking
+
+Postgres has `public_network_access_enabled = false` and is injected into a dedicated VNet subnet (`delegated_subnet_id` + a private DNS zone) — only the Container Apps environment (API, action jobs, relay), which shares that VNet, can reach it. The API itself still has public ingress (it's meant to be reachable); only the database is locked down.
+
+CORS on the API is controlled by `ALLOWED_ORIGINS` (`backend/app/config.py`), a comma-separated list — Terraform sets it to the frontend Container App's own URL in Azure; local dev defaults to `http://localhost:4200`.
