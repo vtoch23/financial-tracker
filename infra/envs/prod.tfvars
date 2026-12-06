@@ -1,2 +1,2 @@
-location    = "eastus"
+location    = "uksouth"
 environment = "prod"

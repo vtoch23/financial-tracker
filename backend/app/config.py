@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     app_name: str = "finance-tracker-backend"
     environment: str = "local"
 
+    # Comma-separated; split where used rather than parsed here to avoid JSON-in-env-var footguns.
+    allowed_origins: str = "http://localhost:4200"
+
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/finance_tracker"
     jwt_secret: str = "replace-with-secure-secret-32-chars-minimum-1234"
     jwt_algorithm: str = "HS256"
