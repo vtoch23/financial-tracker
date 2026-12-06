@@ -3,6 +3,12 @@ name: Deploy to Azure
 # Builds run on GitHub's own runners and push straight to ACR — local machine disk/Docker
 # health is never a factor. Push-triggered on this branch only, while it's still the active
 # work branch for FIT-14; move this to main once the branch merges.
+#
+# Both deploy jobs `needs: [ci]`, which calls ci.yml as a reusable workflow — deploy only
+# starts once the whole CI suite (lint, type-check, backend tests, frontend build) has
+# passed. Using workflow_call (not a separate workflow_run-triggered workflow) so the gate
+# works on this feature branch too; workflow_run only fires off the default branch's copy
+# of the workflow file, which would silently never trigger here.
 on:
   push:
     branches:
@@ -24,8 +30,13 @@ env:
   RESOURCE_GROUP: rg-finance-tracker-dev
 
 jobs:
+  ci:
+    name: "run CI checks"
+    uses: ./.github/workflows/ci.yml
+
   deploy-backend:
     if: ${{ github.event_name == 'push' || inputs.target == 'backend' || inputs.target == 'both' }}
+    needs: [ci]
     name: "deploy backend"
     runs-on: ubuntu-latest
     steps:
@@ -35,7 +46,10 @@ jobs:
       - name: Azure login
         uses: azure/login@v2
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
 
       - name: Build and push backend image
         run: |
@@ -58,6 +72,7 @@ jobs:
 
   deploy-frontend:
     if: ${{ github.event_name == 'push' || inputs.target == 'frontend' || inputs.target == 'both' }}
+    needs: [ci]
     name: "deploy frontend"
     runs-on: ubuntu-latest
     steps:
@@ -67,7 +82,10 @@ jobs:
       - name: Azure login
         uses: azure/login@v2
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
 
       - name: Build and push frontend image
         run: |
