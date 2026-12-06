@@ -1,0 +1,89 @@
+name: Deploy to Azure
+
+# Builds run on GitHub's own runners and push straight to ACR — local machine disk/Docker
+# health is never a factor. Manual trigger only: deploys are an explicit action, not something
+# that should fire on every push while this is still being set up.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "What to build and deploy"
+        required: true
+        default: both
+        type: choice
+        options:
+          - backend
+          - frontend
+          - both
+
+env:
+  REGISTRY: acrfinancetrackerdev.azurecr.io
+  RESOURCE_GROUP: rg-finance-tracker-dev
+
+jobs:
+  deploy-backend:
+    if: ${{ inputs.target == 'backend' || inputs.target == 'both' }}
+    name: "deploy backend"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+
+      - name: Build and push backend image
+        run: |
+          az acr login --name acrfinancetrackerdev
+          docker build -t $REGISTRY/finance-tracker-backend:${{ github.sha }} \
+                       -t $REGISTRY/finance-tracker-backend:latest \
+                       backend
+          docker push $REGISTRY/finance-tracker-backend:${{ github.sha }}
+          docker push $REGISTRY/finance-tracker-backend:latest
+
+      # Tagging with the commit SHA (not just :latest) guarantees this always rolls a new
+      # revision — pushing a new :latest alone doesn't make the API re-pull it. The 3 action
+      # jobs and the relay job use the same image but re-pull :latest fresh on every execution,
+      # so they don't need an explicit update here.
+      - name: Roll the API onto the new image
+        run: |
+          az containerapp update --name ca-finance-tracker-api-dev \
+            --resource-group $RESOURCE_GROUP \
+            --image $REGISTRY/finance-tracker-backend:${{ github.sha }}
+
+  deploy-frontend:
+    if: ${{ inputs.target == 'frontend' || inputs.target == 'both' }}
+    name: "deploy frontend"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+
+      - name: Build and push frontend image
+        run: |
+          az acr login --name acrfinancetrackerdev
+          docker build -f frontend/Dockerfile.prod \
+                       -t $REGISTRY/finance-tracker-frontend:${{ github.sha }} \
+                       -t $REGISTRY/finance-tracker-frontend:latest \
+                       frontend
+          docker push $REGISTRY/finance-tracker-frontend:${{ github.sha }}
+          docker push $REGISTRY/finance-tracker-frontend:latest
+
+      - name: Roll the frontend onto the new image
+        run: |
+          az containerapp update --name ca-finance-tracker-frontend-dev \
+            --resource-group $RESOURCE_GROUP \
+            --image $REGISTRY/finance-tracker-frontend:${{ github.sha }}
