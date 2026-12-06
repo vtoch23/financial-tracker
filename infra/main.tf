@@ -471,6 +471,53 @@ resource "azurerm_container_app" "api" {
         name  = "MESSAGING_MODE"
         value = "servicebus"
       }
+      env {
+        name  = "ALLOWED_ORIGINS"
+        value = "https://${azurerm_container_app.frontend.ingress[0].fqdn}"
+      }
+    }
+  }
+}
+
+# --- The frontend: nginx serving the built Angular app, same environment as the API so it
+# shares its default domain suffix. No secrets/DB access needed — the API URL is baked in at
+# build time (frontend/src/environments/environment.prod.ts), not injected at runtime.
+
+resource "azurerm_container_app" "frontend" {
+  name                         = "ca-finance-tracker-frontend-${var.environment}"
+  container_app_environment_id = azurerm_container_app_environment.jobs.id
+  resource_group_name          = azurerm_resource_group.main.name
+  revision_mode                = "Single"
+
+  depends_on = [time_sleep.workers_rbac_propagation]
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.workers.id]
+  }
+
+  registry {
+    server   = data.azurerm_container_registry.main.login_server
+    identity = azurerm_user_assigned_identity.workers.id
+  }
+
+  ingress {
+    external_enabled = true
+    target_port      = 80
+    transport        = "auto"
+
+    traffic_weight {
+      latest_revision = true
+      percentage      = 100
+    }
+  }
+
+  template {
+    container {
+      name   = "frontend"
+      image  = var.frontend_image
+      cpu    = 0.25
+      memory = "0.5Gi"
     }
   }
 }

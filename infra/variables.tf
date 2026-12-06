@@ -16,6 +16,12 @@ variable "worker_image" {
   default     = "mcr.microsoft.com/azuredocs/containerapps-helloworld:latest"
 }
 
+variable "frontend_image" {
+  description = "Frontend (nginx + built Angular app) container image"
+  type        = string
+  default     = "mcr.microsoft.com/azuredocs/containerapps-helloworld:latest"
+}
+
 variable "container_registry_name" {
   description = "Name of the existing Azure Container Registry holding the worker image"
   type        = string
