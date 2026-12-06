@@ -42,23 +42,105 @@ resource "azurerm_servicebus_topic" "actions" {
   namespace_id = azurerm_servicebus_namespace.main.id
 }
 
-# Both created out-of-band (ACR via `az acr build`, Key Vault via the portal) — referenced
-# read-only here rather than imported, so Terraform doesn't take over their lifecycle.
+# Created out-of-band (`az acr build`) — referenced read-only here rather than imported, so
+# Terraform doesn't take over its lifecycle.
 data "azurerm_container_registry" "main" {
   name                = var.container_registry_name
   resource_group_name = azurerm_resource_group.main.name
 }
 
-data "azurerm_key_vault" "main" {
-  name                = var.key_vault_name
+data "azurerm_client_config" "current" {}
+
+# Previously a hand-created Key Vault left in eastus while everything else is in uksouth.
+# Key Vault location can't be changed in place, so this is now Terraform-managed from scratch
+# in the right region — the old one must be deleted+purged first (see infra/README/commands).
+resource "azurerm_key_vault" "main" {
+  name                       = var.key_vault_name
+  location                   = var.location
+  resource_group_name        = azurerm_resource_group.main.name
+  tenant_id                  = data.azurerm_client_config.current.tenant_id
+  sku_name                   = "standard"
+  rbac_authorization_enabled = false
+  soft_delete_retention_days = 7
+}
+
+# Lets whichever identity runs `terraform apply` manage secrets below — mirrors the `workers`
+# access policy further down, but with write access instead of read-only.
+resource "azurerm_key_vault_access_policy" "deployer" {
+  key_vault_id = azurerm_key_vault.main.id
+  tenant_id    = data.azurerm_client_config.current.tenant_id
+  object_id    = data.azurerm_client_config.current.object_id
+
+  secret_permissions = ["Get", "List", "Set", "Delete", "Purge"]
+}
+
+# Previously a hand-set secret Terraform only read; now fully managed so there's no untracked
+# value sitting in the vault. The connection string itself can't be derived from anything else
+# in this config (it's an auth rule created by hand against the pre-existing namespace), so it
+# comes in via TF_VAR_servicebus_trigger_connection_string at apply time.
+resource "azurerm_key_vault_secret" "servicebus_trigger" {
+  name         = "servicebus-trigger-connection"
+  key_vault_id = azurerm_key_vault.main.id
+  value        = var.servicebus_trigger_connection_string
+  depends_on   = [azurerm_key_vault_access_policy.deployer]
+}
+
+# --- Networking: Postgres is only reachable from inside this VNet. The Container Apps
+# environment is injected into it (see infrastructure_subnet_id below), so only the app's
+# own compute — not the public internet, not other Azure services — can reach the database. ---
+
+resource "azurerm_virtual_network" "main" {
+  name                = "vnet-finance-tracker-${var.environment}"
+  location            = var.location
+  resource_group_name = azurerm_resource_group.main.name
+  address_space       = ["10.20.0.0/16"]
+}
+
+# Must be delegated solely to Postgres Flexible Server — Azure requires the subnet be
+# dedicated, nothing else can share it.
+resource "azurerm_subnet" "postgres" {
+  name                 = "snet-postgres"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = ["10.20.1.0/24"]
+
+  delegation {
+    name = "postgres-flexible-server"
+    service_delegation {
+      name    = "Microsoft.DBforPostgreSQL/flexibleServers"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
+# /23 is comfortably over Azure's minimum for a Container Apps environment's infrastructure
+# subnet. Must be delegated to Microsoft.App/environments — Azure rejects the environment
+# create otherwise.
+resource "azurerm_subnet" "container_apps" {
+  name                 = "snet-container-apps"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = ["10.20.2.0/23"]
+
+  delegation {
+    name = "container-apps-environment"
+    service_delegation {
+      name    = "Microsoft.App/environments"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
+resource "azurerm_private_dns_zone" "postgres" {
+  name                = "privatelink.postgres.database.azure.com"
   resource_group_name = azurerm_resource_group.main.name
 }
 
-# Created by hand: `az servicebus namespace authorization-rule create ... --name job-trigger`
-# then `az keyvault secret set --name servicebus-trigger-connection`. Must exist before `plan`.
-data "azurerm_key_vault_secret" "servicebus_trigger" {
-  name         = "servicebus-trigger-connection"
-  key_vault_id = data.azurerm_key_vault.main.id
+resource "azurerm_private_dns_zone_virtual_network_link" "postgres" {
+  name                  = "pdnslink-postgres"
+  resource_group_name   = azurerm_resource_group.main.name
+  private_dns_zone_name = azurerm_private_dns_zone.postgres.name
+  virtual_network_id    = azurerm_virtual_network.main.id
 }
 
 # --- Database: the actual store for Month/MonthEntry/MonthBalance/Account/User data ---
@@ -80,17 +162,13 @@ resource "azurerm_postgresql_flexible_server" "main" {
   backup_retention_days  = 7
   zone                   = "1" # Azure auto-assigned this; pinned so plan doesn't try to clear it
 
-  public_network_access_enabled = true
-}
+  # Must be explicit: Azure rejects the create if this is left at its implicit default
+  # while delegated_subnet_id/private_dns_zone_id are also set.
+  public_network_access_enabled = false
+  delegated_subnet_id           = azurerm_subnet.postgres.id
+  private_dns_zone_id           = azurerm_private_dns_zone.postgres.id
 
-# The special 0.0.0.0-0.0.0.0 range is Azure's documented toggle for "allow any Azure service
-# (e.g. Container Apps) to reach this server" without opening it to the public internet at
-# large. Tighten with VNet integration/a private endpoint as part of the encryption follow-up.
-resource "azurerm_postgresql_flexible_server_firewall_rule" "azure_services" {
-  name             = "AllowAzureServices"
-  server_id        = azurerm_postgresql_flexible_server.main.id
-  start_ip_address = "0.0.0.0"
-  end_ip_address   = "0.0.0.0"
+  depends_on = [azurerm_private_dns_zone_virtual_network_link.postgres]
 }
 
 resource "azurerm_postgresql_flexible_server_database" "main" {
@@ -102,8 +180,9 @@ resource "azurerm_postgresql_flexible_server_database" "main" {
 
 resource "azurerm_key_vault_secret" "database_url" {
   name         = "database-url"
-  key_vault_id = data.azurerm_key_vault.main.id
+  key_vault_id = azurerm_key_vault.main.id
   value        = "postgresql+psycopg://${azurerm_postgresql_flexible_server.main.administrator_login}:${random_password.postgres_admin.result}@${azurerm_postgresql_flexible_server.main.fqdn}:5432/${azurerm_postgresql_flexible_server_database.main.name}?sslmode=require"
+  depends_on   = [azurerm_key_vault_access_policy.deployer]
 }
 
 resource "random_password" "jwt_secret" {
@@ -113,8 +192,9 @@ resource "random_password" "jwt_secret" {
 
 resource "azurerm_key_vault_secret" "jwt_secret" {
   name         = "jwt-secret"
-  key_vault_id = data.azurerm_key_vault.main.id
+  key_vault_id = azurerm_key_vault.main.id
   value        = random_password.jwt_secret.result
+  depends_on   = [azurerm_key_vault_access_policy.deployer]
 }
 
 # --- Shared identity for all compute (API + jobs + relay) ---
@@ -139,7 +219,7 @@ resource "azurerm_role_assignment" "workers_acr_pull" {
 
 # Key Vault is in access-policy mode (enableRbacAuthorization = false), not Azure RBAC.
 resource "azurerm_key_vault_access_policy" "workers_secrets" {
-  key_vault_id = data.azurerm_key_vault.main.id
+  key_vault_id = azurerm_key_vault.main.id
   tenant_id    = azurerm_user_assigned_identity.workers.tenant_id
   object_id    = azurerm_user_assigned_identity.workers.principal_id
 
@@ -220,6 +300,11 @@ resource "azurerm_container_app_environment" "jobs" {
   location                   = var.location
   resource_group_name        = azurerm_resource_group.main.name
   log_analytics_workspace_id = azurerm_log_analytics_workspace.jobs.id
+
+  # Puts the API/jobs/relay inside the VNet so they can resolve and reach Postgres over its
+  # private DNS zone. infrastructure_subnet_id forces replacement — can't be added to an
+  # existing environment — so this recreates the environment and everything under it.
+  infrastructure_subnet_id = azurerm_subnet.container_apps.id
 }
 
 locals {
@@ -273,7 +358,7 @@ resource "azurerm_container_app_job" "actions" {
 
   secret {
     name                = "servicebus-connection"
-    key_vault_secret_id = data.azurerm_key_vault_secret.servicebus_trigger.id
+    key_vault_secret_id = azurerm_key_vault_secret.servicebus_trigger.id
     identity            = azurerm_user_assigned_identity.workers.id
   }
 

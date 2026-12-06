@@ -43,3 +43,11 @@ variable "enabled_jobs" {
     user-login    = true
   }
 }
+
+# No default on purpose: this must be supplied via TF_VAR_servicebus_trigger_connection_string
+# at apply time, never written into a committed .tfvars file.
+variable "servicebus_trigger_connection_string" {
+  description = "Connection string for the Service Bus 'job-trigger' auth rule, stored into Key Vault as the servicebus-trigger-connection secret the action jobs scale on."
+  type        = string
+  sensitive   = true
+}
