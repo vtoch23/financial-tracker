@@ -1,7 +1,7 @@
 variable "location" {
   description = "Azure region for resources"
   type        = string
-  default     = "eastus"
+  default     = "uksouth"
 }
 
 variable "environment" {
@@ -26,11 +26,8 @@ variable "enabled_jobs" {
   description = "Per-subscription Container App Job feature flags"
   type        = map(bool)
   default = {
-    user-register       = true
-    user-login          = true
-    budget-save         = true
-    bill-add            = true
-    credit-card-payment = true
-    savings-add         = true
+    month-save    = true
+    user-register = true
+    user-login    = true
   }
 }

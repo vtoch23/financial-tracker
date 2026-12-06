@@ -30,42 +30,21 @@ resource "azurerm_servicebus_topic" "actions" {
   namespace_id = azurerm_servicebus_namespace.main.id
 }
 
-resource "azurerm_servicebus_queue" "replies" {
-  name         = "finance-replies"
-  namespace_id = azurerm_servicebus_namespace.main.id
-}
-
 locals {
+  # Keys here are JobSpec.subscription (backend/app/jobs/__init__.py's JOBS dict) — the
+  # subscription name AND the Container App Job name both derive from this key, so it must match.
   action_jobs = {
+    month-save = {
+      action      = "month.save"
+      feature_env = "FEATURE_MONTH_SAVE_ENABLED"
+    }
     user-register = {
-      action       = "user.registered"
-      entry_module = "app.jobs.user_register"
-      feature_env  = "FEATURE_USER_REGISTER_ENABLED"
+      action      = "user.registered"
+      feature_env = "FEATURE_USER_REGISTERED_ENABLED"
     }
     user-login = {
-      action       = "user.logged_in"
-      entry_module = "app.jobs.user_login"
-      feature_env  = "FEATURE_USER_LOGIN_ENABLED"
-    }
-    budget-save = {
-      action       = "budget.save"
-      entry_module = "app.jobs.budget_save"
-      feature_env  = "FEATURE_BUDGET_SAVE_ENABLED"
-    }
-    bill-add = {
-      action       = "bill.add"
-      entry_module = "app.jobs.bill_add"
-      feature_env  = "FEATURE_BILL_ADD_ENABLED"
-    }
-    credit-card-payment = {
-      action       = "creditcard.payment"
-      entry_module = "app.jobs.credit_card_payment"
-      feature_env  = "FEATURE_CREDIT_CARD_PAYMENT_ENABLED"
-    }
-    savings-add = {
-      action       = "savings.add"
-      entry_module = "app.jobs.savings_add"
-      feature_env  = "FEATURE_SAVINGS_ADD_ENABLED"
+      action      = "user.logged_in"
+      feature_env = "FEATURE_USER_LOGGED_IN_ENABLED"
     }
   }
 }
@@ -129,7 +108,7 @@ resource "azurerm_container_app_job" "actions" {
     container {
       name    = "worker-${each.key}"
       image   = var.worker_image
-      command = ["python", "-m", local.action_jobs[each.key].entry_module]
+      command = ["python", "-m", "app.jobs", local.action_jobs[each.key].action]
       cpu     = 0.25
       memory  = "0.5Gi"
 
@@ -140,10 +119,6 @@ resource "azurerm_container_app_job" "actions" {
       env {
         name  = "ACTION_TOPIC"
         value = azurerm_servicebus_topic.actions.name
-      }
-      env {
-        name  = "REPLY_QUEUE"
-        value = azurerm_servicebus_queue.replies.name
       }
       env {
         name  = "FEATURE_JOB_EXECUTION_ENABLED"

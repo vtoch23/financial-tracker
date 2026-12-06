@@ -9,7 +9,3 @@ output "servicebus_namespace_name" {
 output "action_topic_name" {
   value = azurerm_servicebus_topic.actions.name
 }
-
-output "reply_queue_name" {
-  value = azurerm_servicebus_queue.replies.name
-}
