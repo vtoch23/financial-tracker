@@ -255,27 +255,35 @@ locals {
   # Keys here are JobSpec.subscription (backend/app/jobs/__init__.py's JOBS dict) — the
   # subscription name AND the Container App Job name both derive from this key, so it must match.
   action_jobs = {
+    # requires_session must match app.jobs.JobSpec.sessions (backend/app/jobs/__init__.py) —
+    # month.save is the one job that needs per-account ordering, so it's the one subscription
+    # that must be created with session support. A session-enabled receive against a
+    # subscription where this is false (or vice versa) fails outright, it isn't a soft mismatch.
     month-save = {
-      action      = "month.save"
-      feature_env = "FEATURE_MONTH_SAVE_ENABLED"
+      action           = "month.save"
+      feature_env      = "FEATURE_MONTH_SAVE_ENABLED"
+      requires_session = true
     }
     user-register = {
-      action      = "user.registered"
-      feature_env = "FEATURE_USER_REGISTERED_ENABLED"
+      action           = "user.registered"
+      feature_env      = "FEATURE_USER_REGISTERED_ENABLED"
+      requires_session = false
     }
     user-login = {
-      action      = "user.logged_in"
-      feature_env = "FEATURE_USER_LOGGED_IN_ENABLED"
+      action           = "user.logged_in"
+      feature_env      = "FEATURE_USER_LOGGED_IN_ENABLED"
+      requires_session = false
     }
   }
 }
 
 resource "azurerm_servicebus_subscription" "actions" {
-  for_each                              = local.action_jobs
-  name                                  = each.key
-  topic_id                              = azurerm_servicebus_topic.actions.id
-  max_delivery_count                    = 10
+  for_each                             = local.action_jobs
+  name                                 = each.key
+  topic_id                             = azurerm_servicebus_topic.actions.id
+  max_delivery_count                   = 10
   dead_lettering_on_message_expiration = true
+  requires_session                     = each.value.requires_session
 }
 
 # SQL filters live on a separate rule resource, not inline on the subscription itself.
@@ -549,8 +557,8 @@ resource "azurerm_container_app_job" "relay" {
 
   schedule_trigger_config {
     cron_expression          = "*/1 * * * *"
-    parallelism               = 1
-    replica_completion_count  = 1
+    parallelism              = 1
+    replica_completion_count = 1
   }
 
   secret {
