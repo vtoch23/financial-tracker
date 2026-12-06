@@ -16,6 +16,18 @@ variable "worker_image" {
   default     = "mcr.microsoft.com/azuredocs/containerapps-helloworld:latest"
 }
 
+variable "container_registry_name" {
+  description = "Name of the existing Azure Container Registry holding the worker image"
+  type        = string
+  default     = "acrfinancetrackerdev"
+}
+
+variable "key_vault_name" {
+  description = "Name of the existing Key Vault holding deployment secrets"
+  type        = string
+  default     = "kv-finance-tracker-dev"
+}
+
 variable "feature_job_execution_enabled" {
   description = "Global job execution kill switch"
   type        = bool
