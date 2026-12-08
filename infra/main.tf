@@ -414,6 +414,13 @@ resource "azurerm_container_app_job" "actions" {
         value = "${azurerm_servicebus_namespace.main.name}.servicebus.windows.net"
       }
       env {
+        # Without this, DefaultAzureCredential's ManagedIdentityCredential step can't
+        # disambiguate which identity to use for a *user-assigned* identity and fails
+        # ("invalid_scope") instead of authenticating as azurerm_user_assigned_identity.workers.
+        name  = "AZURE_CLIENT_ID"
+        value = azurerm_user_assigned_identity.workers.client_id
+      }
+      env {
         name  = "FEATURE_JOB_EXECUTION_ENABLED"
         value = tostring(var.feature_job_execution_enabled)
       }
@@ -675,6 +682,11 @@ resource "azurerm_container_app_job" "relay" {
       env {
         name  = "SERVICEBUS_FULLY_QUALIFIED_NAMESPACE"
         value = "${azurerm_servicebus_namespace.main.name}.servicebus.windows.net"
+      }
+      env {
+        # See the matching env block on azurerm_container_app_job.actions above.
+        name  = "AZURE_CLIENT_ID"
+        value = azurerm_user_assigned_identity.workers.client_id
       }
     }
   }

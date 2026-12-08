@@ -25,6 +25,10 @@ class Settings(BaseSettings):
         "SharedAccessKey=replace-me;UseDevelopmentEmulator=true"
     )
     servicebus_fully_qualified_namespace: str | None = None
+    # Container Apps' managed-identity endpoint is ambiguous for a *user-assigned* identity
+    # without this: DefaultAzureCredential's ManagedIdentityCredential step fails outright
+    # ("invalid_scope") rather than picking the one identity attached to the container.
+    azure_client_id: str | None = None
     action_topic: str = "finance-actions"
     # "servicebus": a relay publishes the outbox and Container App Jobs consume it (Azure).
     # "inprocess": the API hands outbox rows straight to the same job handlers after responding,

@@ -16,7 +16,10 @@ def build_client() -> ServiceBusClient:
         from azure.identity import DefaultAzureCredential
 
         return ServiceBusClient(
-            settings.servicebus_fully_qualified_namespace, credential=DefaultAzureCredential()
+            settings.servicebus_fully_qualified_namespace,
+            credential=DefaultAzureCredential(
+                managed_identity_client_id=settings.azure_client_id
+            ),
         )
     return ServiceBusClient.from_connection_string(settings.servicebus_connection_string)
 
