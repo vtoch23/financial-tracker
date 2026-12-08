@@ -40,6 +40,12 @@ const EMAIL_KEY = 'ft.email';
 export class ActionService {
   readonly email = signal<string | null>(this.read(EMAIL_KEY));
 
+  // The most recent save started for each month, keyed by `YYYY-MM`. A save in flight compares
+  // its own number against this on every poll: if a later save for the same month has since
+  // started, the server's eventual answer to the earlier one is stale and must not win — only
+  // the newest save's outcome may ever set the UI's success/failure state.
+  private readonly latestSaveToken = new Map<string, number>();
+
   get signedIn(): boolean {
     return this.read(TOKEN_KEY) !== null;
   }
@@ -58,15 +64,23 @@ export class ActionService {
     this.email.set(null);
   }
 
-  /** Command: the gateway answers 202 immediately; a job persists it; we poll the status table. */
+  /**
+   * Command: the gateway answers 202 immediately; a job persists it; we poll the status table.
+   * Starting this bumps the month's save token, so an earlier call still polling for the same
+   * month immediately knows its own answer is stale once it next checks (see `waitForCommand`).
+   */
   async saveMonth(payload: MonthSavePayload, idempotencyKey: string = crypto.randomUUID()): Promise<CommandResult> {
+    const monthKey = payload.month.slice(0, 7);
+    const token = (this.latestSaveToken.get(monthKey) ?? 0) + 1;
+    this.latestSaveToken.set(monthKey, token);
+
     const accepted = await this.request<{ commandId: string; status: CommandStatus }>(
       'POST',
-      `/api/months/${payload.month.slice(0, 7)}/save`,
+      `/api/months/${monthKey}/save`,
       payload,
       { 'Idempotency-Key': idempotencyKey },
     );
-    return this.waitForCommand(accepted.commandId);
+    return this.waitForCommand(accepted.commandId, monthKey, token);
   }
 
   async loadMonths(): Promise<MonthState[]> {
@@ -75,15 +89,24 @@ export class ActionService {
     return months.map(toMonthState);
   }
 
-  private async waitForCommand(commandId: string): Promise<CommandResult> {
+  /**
+   * `token` is this call's own save number for `monthKey`; `superseded` below means "a newer save
+   * for this month has started since", not the server's own idempotency-conflict status of the
+   * same name — either way, this call's result is stale and must not be allowed to set the UI's
+   * state, so it is returned early rather than left to keep polling for an answer nothing uses.
+   */
+  private async waitForCommand(commandId: string, monthKey: string, token: number): Promise<CommandResult> {
     for (let attempt = 0; attempt < 10; attempt++) {
+      if (this.latestSaveToken.get(monthKey) !== token) return { commandId, status: 'superseded' };
       const result = await this.request<CommandResult>('GET', `/api/commands/${commandId}`);
-      if (result.status !== 'pending') return result;
+      if (result.status !== 'pending') {
+        return this.latestSaveToken.get(monthKey) === token ? result : { commandId, status: 'superseded' };
+      }
       // A month is usually applied within a few milliseconds of the response, so the first wait is
       // short and saving feels immediate; the rest are a second apart, as a slow one deserves.
       await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 150 : 1000));
     }
-    return { commandId, status: 'pending' };
+    return this.latestSaveToken.get(monthKey) === token ? { commandId, status: 'pending' } : { commandId, status: 'superseded' };
   }
 
   private async authenticate(path: string, email: string, password: string): Promise<void> {

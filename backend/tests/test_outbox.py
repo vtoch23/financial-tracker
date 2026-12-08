@@ -23,7 +23,7 @@ class FakeSender:
         )
 
 
-def seed(db) -> uuid.UUID:
+def seed(db, *, month: str = "2026-11-01") -> tuple[uuid.UUID, uuid.UUID]:
     user = register_user(db, "relay@example.com", "StrongPass123!")["user"]
     assert isinstance(user, dict)
     user_id = uuid.UUID(user["id"])
@@ -32,14 +32,14 @@ def seed(db) -> uuid.UUID:
         db,
         user_id=user_id,
         idempotency_key=key,
-        payload=MonthSavePayload.model_validate(month_payload()),
+        payload=MonthSavePayload.model_validate(month_payload(month=month)),
     )
     db.commit()
-    return key
+    return key, user_id
 
 
 def test_relay_publishes_once_and_marks_rows_published(db) -> None:
-    key = seed(db)  # user.registered + month.save
+    key, user_id = seed(db)  # user.registered + month.save
     sender = FakeSender()
 
     assert relay_outbox(db, sender) == 2
@@ -47,8 +47,31 @@ def test_relay_publishes_once_and_marks_rows_published(db) -> None:
 
     month_save = next(m for m in sender.sent if m["subject"] == "month.save")
     assert month_save["message_id"] == str(key)  # topic duplicate detection keys on this
-    assert month_save["session_id"].endswith(":2026-11-01")  # per user+month ordering
+    assert month_save["session_id"] == str(user_id)  # per-user ordering, not per-month
     assert "password" not in month_save["body"]
+
+
+def test_relay_uses_same_session_for_different_months_of_one_user(db) -> None:
+    """Session id must be user-only: `_upsert_accounts` mutates account rows shared across all
+    of a user's months, so two different-month saves for the same user must still serialize.
+    """
+    key, user_id = seed(db, month="2026-11-01")
+    key2 = uuid.uuid4()
+    submit_month_save(
+        db,
+        user_id=user_id,
+        idempotency_key=key2,
+        payload=MonthSavePayload.model_validate(month_payload(month="2026-12-01")),
+    )
+    db.commit()
+
+    sender = FakeSender()
+    relay_outbox(db, sender, batch_size=10)
+
+    month_saves = [m for m in sender.sent if m["subject"] == "month.save"]
+    assert len(month_saves) == 2
+    assert {m["message_id"] for m in month_saves} == {str(key), str(key2)}
+    assert month_saves[0]["session_id"] == month_saves[1]["session_id"] == str(user_id)
 
 
 def test_relay_keeps_rows_pending_when_service_bus_is_down(db) -> None:
