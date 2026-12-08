@@ -1,18 +1,16 @@
 name: Deploy to Azure
 
 # Builds run on GitHub's own runners and push straight to ACR — local machine disk/Docker
-# health is never a factor. Push-triggered on this branch only, while it's still the active
-# work branch for FIT-14; move this to main once the branch merges.
+# health is never a factor. Push-triggered on every branch, so whatever branch you're actively
+# working on deploys without a manual workflow_dispatch.
 #
 # Both deploy jobs `needs: [ci]`, which calls ci.yml as a reusable workflow — deploy only
 # starts once the whole CI suite (lint, type-check, backend tests, frontend build) has
 # passed. Using workflow_call (not a separate workflow_run-triggered workflow) so the gate
-# works on this feature branch too; workflow_run only fires off the default branch's copy
-# of the workflow file, which would silently never trigger here.
+# works on any branch; workflow_run only fires off the default branch's copy of the workflow
+# file, which would silently never trigger here.
 on:
-  push:
-    branches:
-      - fix/FIT-14-Azure-infrastructure
+  push: {}
   workflow_dispatch:
     inputs:
       target:
