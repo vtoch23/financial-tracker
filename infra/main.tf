@@ -313,6 +313,16 @@ resource "azurerm_container_app_environment" "jobs" {
   # private DNS zone. infrastructure_subnet_id forces replacement — can't be added to an
   # existing environment — so this recreates the environment and everything under it.
   infrastructure_subnet_id = azurerm_subnet.container_apps.id
+
+  # Azure always provisions the implicit Consumption profile on a profile-less environment;
+  # declaring it explicitly (rather than omitting it) keeps `terraform plan` matching reality
+  # instead of trying to null it out on every plan.
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+    minimum_count         = 0
+    maximum_count         = 0
+  }
 }
 
 locals {
@@ -325,6 +335,7 @@ resource "azurerm_container_app_job" "actions" {
   location                     = var.location
   resource_group_name          = azurerm_resource_group.main.name
   container_app_environment_id = azurerm_container_app_environment.jobs.id
+  workload_profile_name        = "Consumption"
 
   replica_timeout_in_seconds = 300
   replica_retry_limit        = 3
@@ -403,6 +414,13 @@ resource "azurerm_container_app_job" "actions" {
         value = "${azurerm_servicebus_namespace.main.name}.servicebus.windows.net"
       }
       env {
+        # Without this, DefaultAzureCredential's ManagedIdentityCredential step can't
+        # disambiguate which identity to use for a *user-assigned* identity and fails
+        # ("invalid_scope") instead of authenticating as azurerm_user_assigned_identity.workers.
+        name  = "AZURE_CLIENT_ID"
+        value = azurerm_user_assigned_identity.workers.client_id
+      }
+      env {
         name  = "FEATURE_JOB_EXECUTION_ENABLED"
         value = tostring(var.feature_job_execution_enabled)
       }
@@ -421,8 +439,16 @@ resource "azurerm_container_app" "api" {
   container_app_environment_id = azurerm_container_app_environment.jobs.id
   resource_group_name          = azurerm_resource_group.main.name
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
 
   depends_on = [time_sleep.workers_rbac_propagation]
+
+  # deploy.yml rolls the API onto a commit-SHA-tagged image directly via `az containerapp
+  # update` after CI passes, bypassing Terraform so a plain `terraform apply` can't accidentally
+  # redeploy stale code. Terraform still owns everything else about this resource.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
+  }
 
   identity {
     type         = "UserAssigned"
@@ -458,6 +484,12 @@ resource "azurerm_container_app" "api" {
   }
 
   template {
+    # Without an explicit min, Azure defaults to 0 and the API scales down after 5 minutes
+    # idle (cooldownPeriod) — the next request then pays a full cold start (image pull +
+    # FastAPI boot) instead of just hitting a warm replica.
+    min_replicas = 1
+    max_replicas = 10
+
     container {
       name   = "api"
       image  = var.worker_image
@@ -496,8 +528,14 @@ resource "azurerm_container_app" "frontend" {
   container_app_environment_id = azurerm_container_app_environment.jobs.id
   resource_group_name          = azurerm_resource_group.main.name
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
 
   depends_on = [time_sleep.workers_rbac_propagation]
+
+  # Same out-of-band SHA-pinned rollout as the api app — see its lifecycle block.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
+  }
 
   identity {
     type         = "UserAssigned"
@@ -530,6 +568,63 @@ resource "azurerm_container_app" "frontend" {
   }
 }
 
+# --- Migrations: deploy.yml triggers this manually after pushing a new backend image and before
+# rolling the API onto it, so schema changes land before the code that depends on them starts.
+# Has to run as a job inside this environment (same as the api/action-job/relay containers above)
+# rather than from the CI runner directly — the Postgres flexible server has no public network
+# access, only the VNet the Container Apps environment is injected into can reach it.
+
+resource "azurerm_container_app_job" "migrate" {
+  name                         = "caj-migrate-${var.environment}"
+  location                     = var.location
+  resource_group_name          = azurerm_resource_group.main.name
+  container_app_environment_id = azurerm_container_app_environment.jobs.id
+  workload_profile_name        = "Consumption"
+
+  replica_timeout_in_seconds = 120
+  # Unlike the action jobs/relay, no automatic retry: a failed migration retried blindly could
+  # mask a real schema problem rather than surfacing it to the deploy.
+  replica_retry_limit = 0
+
+  depends_on = [time_sleep.workers_rbac_propagation]
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.workers.id]
+  }
+
+  registry {
+    server   = data.azurerm_container_registry.main.login_server
+    identity = azurerm_user_assigned_identity.workers.id
+  }
+
+  manual_trigger_config {
+    parallelism              = 1
+    replica_completion_count = 1
+  }
+
+  secret {
+    name                = "database-url"
+    key_vault_secret_id = azurerm_key_vault_secret.database_url.id
+    identity            = azurerm_user_assigned_identity.workers.id
+  }
+
+  template {
+    container {
+      name    = "migrate"
+      image   = var.worker_image
+      command = ["python", "-m", "alembic", "upgrade", "head"]
+      cpu     = 0.25
+      memory  = "0.5Gi"
+
+      env {
+        name        = "DATABASE_URL"
+        secret_name = "database-url"
+      }
+    }
+  }
+}
+
 # --- The relay: publishes committed outbox rows to the topic (ARCHITECTURE.md's "relay" step).
 # Schedule-triggered rather than Service-Bus-triggered, since it's what feeds the topic rather
 # than consuming from it.
@@ -539,6 +634,7 @@ resource "azurerm_container_app_job" "relay" {
   location                     = var.location
   resource_group_name          = azurerm_resource_group.main.name
   container_app_environment_id = azurerm_container_app_environment.jobs.id
+  workload_profile_name        = "Consumption"
 
   replica_timeout_in_seconds = 120
   replica_retry_limit        = 3
@@ -586,6 +682,11 @@ resource "azurerm_container_app_job" "relay" {
       env {
         name  = "SERVICEBUS_FULLY_QUALIFIED_NAMESPACE"
         value = "${azurerm_servicebus_namespace.main.name}.servicebus.windows.net"
+      }
+      env {
+        # See the matching env block on azurerm_container_app_job.actions above.
+        name  = "AZURE_CLIENT_ID"
+        value = azurerm_user_assigned_identity.workers.client_id
       }
     }
   }

@@ -546,6 +546,10 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected saveState: SaveState = 'idle';
   protected saveMessage = '';
   protected blockedMessage = '';
+  /** Bumped at the start of every `saveMonth()` call, so one started while an earlier one is
+   *  still awaiting its server confirmation can tell, once it resolves, that it is no longer the
+   *  latest — and skip touching `state`/`saveState` rather than clobbering a newer save in flight. */
+  private saveSeq = 0;
   /** The total being typed into, and whether it is its starting amount or its interest rate. */
   protected editingKey: Balance['key'] | null = null;
   protected draft = 0;
@@ -1784,11 +1788,16 @@ export class MonthWorkspaceComponent implements DoCheck {
     state.revision += 1;
     this.saveState = 'saving';
     this.saveMessage = 'Saving…';
+    const mySeq = ++this.saveSeq;
 
     let message = 'Saved locally. Sign in to keep it.';
     if (this.api.signedIn) {
       try {
         const result = await this.api.saveMonth(buildMonthPayload(state));
+        // A newer saveMonth() call has started since this one was sent: that call owns the UI's
+        // save state now, so whatever this one heard back from the server must be ignored rather
+        // than applied on top of it.
+        if (mySeq !== this.saveSeq) return;
         if (result.status === 'failed') throw new Error(result.error ?? 'The server rejected this month');
         // Still pending once the polling is over means the server took the month but never
         // confirmed it. It is not saved, and saying otherwise would leave the month looking
@@ -1800,12 +1809,14 @@ export class MonthWorkspaceComponent implements DoCheck {
         }
         message = result.status === 'superseded' ? 'A newer save already exists for this month.' : 'Saved.';
       } catch (err) {
+        if (mySeq !== this.saveSeq) return;
         this.saveState = 'error';
         this.saveMessage = err instanceof Error ? err.message : 'Could not save. Your changes are kept.';
         return;
       }
     }
 
+    if (mySeq !== this.saveSeq) return;
     this.state = state;
     this.commitSaved(state);
     this.dirty = false;

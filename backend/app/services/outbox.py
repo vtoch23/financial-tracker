@@ -74,12 +74,11 @@ def relay_outbox(db: Session, sender: MessageSender, *, batch_size: int = 50) ->
                 body=json.dumps(envelope),
                 # month.save is keyed by the client's Idempotency-Key, so retries deduplicate.
                 message_id=envelope["correlationId"] if is_month_save else str(row.id),
-                # Session = user:month so one user's saves for a month are processed in order.
-                session_id=(
-                    f"{envelope['userId']}:{envelope['payload']['month']}"
-                    if is_month_save
-                    else None
-                ),
+                # Session = user id so ALL of a user's month.save saves are serialized, not just
+                # same-month ones: _upsert_accounts mutates Account rows shared across a user's
+                # whole account list (uq_accounts_user_name is per-user, not per-user-per-month),
+                # so two different months saving concurrently can still collide on account names.
+                session_id=envelope["userId"] if is_month_save else None,
             )
         except Exception:
             logger.exception("outbox_publish_failed", outbox_id=str(row.id), type=row.type)

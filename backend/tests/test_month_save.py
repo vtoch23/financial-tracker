@@ -12,6 +12,7 @@ from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry,
 from app.schemas.month import MonthSavePayload
 from app.services.auth import register_user
 from app.services.month_save import (
+    AccountNameConflictError,
     AccountOwnershipError,
     Outcome,
     apply_month_save,
@@ -409,6 +410,101 @@ def test_removing_an_account_still_used_by_an_earlier_month_keeps_its_row(db) ->
     db.commit()
 
     assert db.get(Account, monzo_id) is not None  # November's history still needs it
+
+
+def test_reusing_an_orphaned_accounts_name_for_a_different_account_fails_cleanly(db) -> None:
+    """The production bug: an account kept alive by an earlier month's history (see the test
+    above) is invisible in every current layout, but its name is still permanently taken — nothing
+    is allowed to delete or rename that row out from under real history. A later save that hands a
+    *different* account that same name must fail with a clear domain error instead of crashing on
+    Postgres's own `uq_accounts_user_name` violation mid-flush, which left the job's whole Service
+    Bus session stuck replaying the same crash forever."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+    first = month_payload()
+    first["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    first["entries"].append(
+        {
+            "kind": "expense",
+            "key": "c_monzo_spend",
+            "label": "Monzo spend",
+            "amountPence": 500,
+            "accountId": str(monzo_id),
+            "isCustom": True,
+        }
+    )
+    key = submit_and_apply(db, user_id, first)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=first)
+    db.commit()
+
+    # December drops Monzo from its own layout; November's history keeps its row (and name) alive.
+    dec = month_payload(month="2026-12-01", revision=1)
+    key = submit_and_apply(db, user_id, dec)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
+    db.commit()
+    assert db.get(Account, monzo_id) is not None
+
+    # January opens a brand new, unrelated account that happens to reuse the same name.
+    new_monzo_id = uuid.uuid4()
+    jan = month_payload(month="2027-01-01", revision=1)
+    jan["accounts"].append({"id": str(new_monzo_id), "name": "Monzo", "kind": "savings"})
+    key = submit_and_apply(db, user_id, jan)
+    with pytest.raises(AccountNameConflictError):
+        apply_month_save(db, message_id=key, user_id=user_id, payload=jan)
+
+
+def test_job_dead_letters_an_account_name_conflict_without_leaving_the_command_pending(
+    session_factory,
+) -> None:
+    """The other half of the same bug: `IntegrityError` (or, before this fix, the
+    `AccountNameConflictError` that now replaces it) was not among the exceptions `process_message`
+    caught, so it propagated past the job entirely and `run_job` just abandoned the message for
+    Service Bus to redeliver — the `Command` row was never marked failed and the frontend's poll
+    never resolved. Any exception apart from a transient `OperationalError` must now dead-letter
+    the message and mark the command "failed"."""
+    with session_factory() as db:
+        user_id = make_user(db)
+        monzo_id = uuid.uuid4()
+        first = month_payload()
+        first["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+        first["entries"].append(
+            {
+                "kind": "expense",
+                "key": "c_monzo_spend",
+                "label": "Monzo spend",
+                "amountPence": 500,
+                "accountId": str(monzo_id),
+                "isCustom": True,
+            }
+        )
+        key = submit_and_apply(db, user_id, first)
+        apply_month_save(db, message_id=key, user_id=user_id, payload=first)
+        db.commit()
+
+        dec = month_payload(month="2026-12-01", revision=1)
+        key = submit_and_apply(db, user_id, dec)
+        apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
+        db.commit()
+
+        new_monzo_id = uuid.uuid4()
+        jan = month_payload(month="2027-01-01", revision=1)
+        jan["accounts"].append({"id": str(new_monzo_id), "name": "Monzo", "kind": "savings"})
+        conflict_key = uuid.uuid4()
+        db.add(Command(id=conflict_key, user_id=user_id, type="month.save"))
+        db.commit()
+
+    spec = JOBS["month.save"]
+    body = (
+        '{"action":"month.save","correlationId":"%s","userId":"%s","payload":%s,'
+        '"version":1,"timestamp":"2026-11-01T00:00:00Z"}'
+    ) % (conflict_key, user_id, json.dumps(jan))
+
+    assert process_message(session_factory, spec, body) is Disposition.DEAD_LETTER
+    with session_factory() as db:
+        command = db.get(Command, conflict_key)
+        assert command.status == "failed"
+        assert command.error == "AccountNameConflictError"
+        assert db.scalar(select(Account).where(Account.id == new_monzo_id)) is None
 
 
 def test_removing_an_account_a_custom_field_still_defaults_to_does_not_crash_a_later_save(

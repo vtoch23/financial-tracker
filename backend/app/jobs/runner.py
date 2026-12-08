@@ -17,7 +17,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
-from app.services.month_save import AccountOwnershipError, finish_command
+from app.services.month_save import AccountNameConflictError, AccountOwnershipError, finish_command
 from app.services.outbox import ENVELOPE_VERSION
 
 logger = structlog.get_logger()
@@ -82,10 +82,25 @@ def process_message(
         except OperationalError:
             db.rollback()
             raise  # transient: Service Bus redelivers, the inbox keeps it safe
-        except (ValidationError, AccountOwnershipError) as exc:
+        except (ValidationError, AccountOwnershipError, AccountNameConflictError) as exc:
             db.rollback()
             logger.warning(
                 "poison_message", action=envelope.action, correlation_id=str(envelope.correlationId)
+            )
+            finish_command(db, envelope.correlationId, "failed", error=type(exc).__name__)
+            db.commit()
+            return Disposition.DEAD_LETTER
+        except Exception as exc:
+            # Anything else is unexpected, but it still must not be allowed to crash-loop forever:
+            # with no `except` here, `run_job` only abandons the message (lock released, redelivered
+            # unchanged) and never touches `Command`, so the frontend's poll never resolves and the
+            # message, if it's genuinely unretriable, redelivers until it's silently dead-lettered
+            # with the command stuck "pending" forever. Treat it the same as a known poison message.
+            db.rollback()
+            logger.exception(
+                "unexpected_apply_failure",
+                action=envelope.action,
+                correlation_id=str(envelope.correlationId),
             )
             finish_command(db, envelope.correlationId, "failed", error=type(exc).__name__)
             db.commit()
@@ -95,6 +110,7 @@ def process_message(
 def run_job(spec: JobSpec) -> int:
     """Receive and process available messages, then exit (scale-to-zero friendly)."""
     from azure.servicebus import NEXT_AVAILABLE_SESSION
+    from azure.servicebus.exceptions import OperationTimeoutError
 
     from app.db import SessionLocal
     from app.messaging.servicebus import build_client
@@ -107,12 +123,22 @@ def run_job(spec: JobSpec) -> int:
     logger.info("job_started", action=spec.action, subscription=spec.subscription)
     with build_client() as client:
         while True:
-            receiver = client.get_subscription_receiver(
-                settings.action_topic,
-                spec.subscription,
-                session_id=NEXT_AVAILABLE_SESSION if spec.sessions else None,
-                max_wait_time=5,
-            )
+            try:
+                receiver = client.get_subscription_receiver(
+                    settings.action_topic,
+                    spec.subscription,
+                    session_id=NEXT_AVAILABLE_SESSION if spec.sessions else None,
+                    max_wait_time=30,
+                )
+            except OperationTimeoutError:
+                # Only reachable for session-enabled subscriptions: no session was available to
+                # lock within the wait window, which is the normal "nothing to do yet" case for a
+                # scale-to-zero job, not a failure. The non-session path (session_id=None) doesn't
+                # acquire a session lock here, so it can't time out this way.
+                if not spec.sessions:
+                    raise
+                logger.info("job_idle_exit", action=spec.action)
+                return 0
             with receiver:
                 messages = receiver.receive_messages(max_message_count=20, max_wait_time=5)
                 if not messages:

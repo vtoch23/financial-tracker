@@ -1,18 +1,16 @@
 name: Deploy to Azure
 
 # Builds run on GitHub's own runners and push straight to ACR — local machine disk/Docker
-# health is never a factor. Push-triggered on this branch only, while it's still the active
-# work branch for FIT-14; move this to main once the branch merges.
+# health is never a factor. Push-triggered on every branch, so whatever branch you're actively
+# working on deploys without a manual workflow_dispatch.
 #
 # Both deploy jobs `needs: [ci]`, which calls ci.yml as a reusable workflow — deploy only
 # starts once the whole CI suite (lint, type-check, backend tests, frontend build) has
 # passed. Using workflow_call (not a separate workflow_run-triggered workflow) so the gate
-# works on this feature branch too; workflow_run only fires off the default branch's copy
-# of the workflow file, which would silently never trigger here.
+# works on any branch; workflow_run only fires off the default branch's copy of the workflow
+# file, which would silently never trigger here.
 on:
-  push:
-    branches:
-      - fix/FIT-14-Azure-infrastructure
+  push: {}
   workflow_dispatch:
     inputs:
       target:
@@ -62,6 +60,30 @@ jobs:
                        backend
           docker push $REGISTRY/finance-tracker-backend:${{ github.sha }}
           docker push $REGISTRY/finance-tracker-backend:latest
+
+      # caj-migrate-dev (infra/main.tf) also re-pulls :latest fresh on every manually triggered
+      # execution, same as the action jobs/relay — so the :latest push above is enough to make
+      # this run against the code we just built, no image update needed first. Runs before the
+      # API is rolled so schema changes are in place before the new code that depends on them
+      # starts serving traffic.
+      - name: Run database migrations
+        run: |
+          az containerapp job start --name caj-migrate-dev --resource-group $RESOURCE_GROUP
+
+          for i in $(seq 1 30); do
+            status=$(az containerapp job execution list --name caj-migrate-dev \
+              --resource-group $RESOURCE_GROUP --query "[0].properties.status" -o tsv)
+            if [ "$status" = "Succeeded" ]; then
+              echo "Migration succeeded"
+              exit 0
+            elif [ "$status" = "Failed" ]; then
+              echo "Migration failed"
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "Timed out waiting for migration job to finish"
+          exit 1
 
       # Tagging with the commit SHA (not just :latest) guarantees this always rolls a new
       # revision — pushing a new :latest alone doesn't make the API re-pull it. The 3 action
