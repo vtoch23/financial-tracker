@@ -17,7 +17,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
-from app.services.month_save import AccountOwnershipError, finish_command
+from app.services.month_save import AccountNameConflictError, AccountOwnershipError, finish_command
 from app.services.outbox import ENVELOPE_VERSION
 
 logger = structlog.get_logger()
@@ -82,10 +82,25 @@ def process_message(
         except OperationalError:
             db.rollback()
             raise  # transient: Service Bus redelivers, the inbox keeps it safe
-        except (ValidationError, AccountOwnershipError) as exc:
+        except (ValidationError, AccountOwnershipError, AccountNameConflictError) as exc:
             db.rollback()
             logger.warning(
                 "poison_message", action=envelope.action, correlation_id=str(envelope.correlationId)
+            )
+            finish_command(db, envelope.correlationId, "failed", error=type(exc).__name__)
+            db.commit()
+            return Disposition.DEAD_LETTER
+        except Exception as exc:
+            # Anything else is unexpected, but it still must not be allowed to crash-loop forever:
+            # with no `except` here, `run_job` only abandons the message (lock released, redelivered
+            # unchanged) and never touches `Command`, so the frontend's poll never resolves and the
+            # message, if it's genuinely unretriable, redelivers until it's silently dead-lettered
+            # with the command stuck "pending" forever. Treat it the same as a known poison message.
+            db.rollback()
+            logger.exception(
+                "unexpected_apply_failure",
+                action=envelope.action,
+                correlation_id=str(envelope.correlationId),
             )
             finish_command(db, envelope.correlationId, "failed", error=type(exc).__name__)
             db.commit()

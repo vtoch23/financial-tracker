@@ -43,6 +43,17 @@ class AccountOwnershipError(Exception):
     """A payload tried to use an account id that belongs to another user."""
 
 
+class AccountNameConflictError(Exception):
+    """A payload wants a name an existing, different account of the same user already holds.
+
+    Only reachable for an account `_delete_unreferenced_accounts` chose to keep around — i.e. one
+    still tied to real month history, however long ago, and invisible in every current month's
+    layout. Deleting or silently renaming that row to make room would either orphan history or
+    quietly steal a name that may still mean something to it, so the command fails outright
+    instead of racing Postgres's own unique-constraint violation at flush time.
+    """
+
+
 # --------------------------------------------------------------------------- API side
 
 
@@ -268,7 +279,21 @@ def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload)
     with, and flushes so the database has seen it; the second pass then gives every row its real
     name, by which point nothing still holds a name this payload wants to reuse.
     """
-    _delete_unreferenced_accounts(db, user_id, {incoming.id for incoming in command.accounts})
+    keep_ids = {incoming.id for incoming in command.accounts}
+    _delete_unreferenced_accounts(db, user_id, keep_ids)
+
+    # A name this command wants may already belong to a different account that the deletion above
+    # just chose to keep (real history still points at it) — Postgres would catch this too, but
+    # only as a bare `uq_accounts_user_name` violation with no indication of which name or why.
+    survivor_names = {
+        a.name for a in db.scalars(
+            select(Account).where(Account.user_id == user_id, Account.id.notin_(keep_ids))
+        )
+    }
+    conflicts = sorted({i.name for i in command.accounts} & survivor_names)
+    if conflicts:
+        raise AccountNameConflictError(", ".join(conflicts))
+
     accounts: dict[uuid.UUID, Account] = {}
     for incoming in command.accounts:
         account = db.get(Account, incoming.id)
