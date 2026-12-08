@@ -561,6 +561,63 @@ resource "azurerm_container_app" "frontend" {
   }
 }
 
+# --- Migrations: deploy.yml triggers this manually after pushing a new backend image and before
+# rolling the API onto it, so schema changes land before the code that depends on them starts.
+# Has to run as a job inside this environment (same as the api/action-job/relay containers above)
+# rather than from the CI runner directly — the Postgres flexible server has no public network
+# access, only the VNet the Container Apps environment is injected into can reach it.
+
+resource "azurerm_container_app_job" "migrate" {
+  name                         = "caj-migrate-${var.environment}"
+  location                     = var.location
+  resource_group_name          = azurerm_resource_group.main.name
+  container_app_environment_id = azurerm_container_app_environment.jobs.id
+  workload_profile_name        = "Consumption"
+
+  replica_timeout_in_seconds = 120
+  # Unlike the action jobs/relay, no automatic retry: a failed migration retried blindly could
+  # mask a real schema problem rather than surfacing it to the deploy.
+  replica_retry_limit = 0
+
+  depends_on = [time_sleep.workers_rbac_propagation]
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.workers.id]
+  }
+
+  registry {
+    server   = data.azurerm_container_registry.main.login_server
+    identity = azurerm_user_assigned_identity.workers.id
+  }
+
+  manual_trigger_config {
+    parallelism              = 1
+    replica_completion_count = 1
+  }
+
+  secret {
+    name                = "database-url"
+    key_vault_secret_id = azurerm_key_vault_secret.database_url.id
+    identity            = azurerm_user_assigned_identity.workers.id
+  }
+
+  template {
+    container {
+      name    = "migrate"
+      image   = var.worker_image
+      command = ["python", "-m", "alembic", "upgrade", "head"]
+      cpu     = 0.25
+      memory  = "0.5Gi"
+
+      env {
+        name        = "DATABASE_URL"
+        secret_name = "database-url"
+      }
+    }
+  }
+}
+
 # --- The relay: publishes committed outbox rows to the topic (ARCHITECTURE.md's "relay" step).
 # Schedule-triggered rather than Service-Bus-triggered, since it's what feeds the topic rather
 # than consuming from it.
