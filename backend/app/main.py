@@ -14,6 +14,7 @@ from app.config import settings
 from app.core.logging import configure_logging
 from app.db import SessionLocal, get_db
 from app.jobs import JOBS
+from app.messaging.servicebus import TopicSender
 from app.models import Account, Command, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import MonthSavePayload
 from app.services.auth import (
@@ -24,6 +25,7 @@ from app.services.auth import (
 )
 from app.services.local_transport import deliver_pending
 from app.services.month_save import submit_month_save
+from app.services.outbox import relay_outbox
 
 configure_logging()
 logger = structlog.get_logger()
@@ -71,10 +73,29 @@ def current_user_id(
     return user_id
 
 
+def _relay_outbox_eagerly() -> None:
+    """Nudge the relay immediately after responding, instead of waiting up to a minute for its
+    cron. This is a latency fix only: the cron keeps running as a safety net for whatever this
+    attempt misses (e.g. the container restarting before this task gets to run).
+    """
+    db = SessionLocal()
+    try:
+        relay_outbox(db, TopicSender())
+    except Exception:
+        logger.exception("eager_relay_failed")
+    finally:
+        db.close()
+
+
 def _deliver_locally(background: BackgroundTasks) -> None:
-    """Local dev only: process outbox rows after the response, in place of relay + jobs."""
+    """Local dev: process outbox rows after the response, in place of relay + jobs.
+
+    Azure: eagerly publish the outbox after responding (see `_relay_outbox_eagerly`).
+    """
     if settings.messaging_mode == "inprocess":
         background.add_task(deliver_pending, SessionLocal)
+    elif settings.messaging_mode == "servicebus" and settings.relay_eagerly_enabled:
+        background.add_task(_relay_outbox_eagerly)
 
 
 def _parse_month(month: str) -> date:

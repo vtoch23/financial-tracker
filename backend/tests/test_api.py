@@ -1,5 +1,6 @@
 import uuid
 
+from app.config import settings
 from tests.conftest import month_payload
 
 CREDS = {"email": "api@example.com", "password": "StrongPass123!"}
@@ -46,6 +47,31 @@ def test_save_month_returns_202_and_command_is_pollable(client) -> None:
     assert again.status_code == 202
 
     assert client.get(f"/api/commands/{key}", headers=headers).json()["status"] == "pending"
+
+
+def test_save_month_eagerly_relays_the_outbox_in_servicebus_mode(
+    client, monkeypatch
+) -> None:
+    """The background task added for latency (FIT-15) must fire relay_outbox itself, not just
+    rely on the once-a-minute cron — without touching a real Service Bus connection.
+    """
+    headers = auth(client)  # registers first, so its own eager relay doesn't count below
+
+    calls = []
+    monkeypatch.setattr(settings, "relay_eagerly_enabled", True)
+    monkeypatch.setattr("app.main.TopicSender", lambda: object())
+    monkeypatch.setattr(
+        "app.main.relay_outbox", lambda db, sender: calls.append(sender) or 0
+    )
+
+    response = client.post(
+        "/api/months/2026-11/save",
+        json=month_payload(),
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+
+    assert response.status_code == 202
+    assert len(calls) == 1  # one eager relay triggered, for the save's own outbox row
 
 
 def test_save_month_requires_auth_and_valid_payload(client) -> None:

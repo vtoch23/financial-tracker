@@ -357,9 +357,12 @@ resource "azurerm_container_app_job" "actions" {
     replica_completion_count = 1
 
     scale {
-      max_executions              = 10
-      min_executions              = var.feature_job_execution_enabled && each.value ? 0 : 0
-      polling_interval_in_seconds = 30
+      max_executions = 10
+      min_executions = var.feature_job_execution_enabled && each.value ? 0 : 0
+      # The API now kicks the relay immediately after a save (see save_month's background task
+      # in main.py), so the only thing left on this clock is KEDA noticing the message exists.
+      # 30s on top of an otherwise-instant save made every save feel slow; 5s is Azure's floor.
+      polling_interval_in_seconds = 5
 
       rules {
         name             = "servicebus-${each.key}"
@@ -514,6 +517,18 @@ resource "azurerm_container_app" "api" {
       env {
         name  = "ALLOWED_ORIGINS"
         value = "https://${azurerm_container_app.frontend.ingress[0].fqdn}"
+      }
+      env {
+        # Lets the API's post-save background task (main.py's eager relay kick) publish straight
+        # to Service Bus itself, instead of waiting for caj-relay-dev's once-a-minute cron tick.
+        # Same managed identity the relay/action jobs already use to send/receive, just reused
+        # here rather than granted separately.
+        name  = "SERVICEBUS_FULLY_QUALIFIED_NAMESPACE"
+        value = "${azurerm_servicebus_namespace.main.name}.servicebus.windows.net"
+      }
+      env {
+        name  = "AZURE_CLIENT_ID"
+        value = azurerm_user_assigned_identity.workers.client_id
       }
     }
   }
