@@ -5,7 +5,16 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 
-from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
+from app.models import (
+    Account,
+    Command,
+    Inbox,
+    Month,
+    MonthAccount,
+    MonthBalance,
+    MonthEntry,
+    UserField,
+)
 from app.schemas.month import MonthSavePayload
 from app.services.auth import register_user
 from app.services.month_save import (
@@ -350,20 +359,22 @@ def test_swapping_two_accounts_names_does_not_collide_on_the_unique_constraint(d
     assert db.get(Account, CREDIT).name == "Main account"
 
 
-def test_removing_an_account_frees_its_name_for_reuse(db) -> None:
-    """The reported bug: a dropped account's row lived on forever, so a later save that gave a
-    new account the same name failed outright with a unique-constraint error."""
+def test_removing_an_account_before_any_save_still_frees_its_name_for_reuse(db) -> None:
+    """The reported bug this guarded against still matters for an account that was never part of
+    any saved month's frozen layout: added and then removed again in the same unsaved draft (e.g.
+    added by mistake, or the app's × before the user ever hits Save), its row must not linger
+    forever just because it once briefly existed — nothing has `MonthAccount`-pinned it yet. An
+    account that *did* make it into a saved month's own layout is a different, permanent case (see
+    `test_removing_an_account_still_used_by_an_earlier_month_keeps_its_row`)."""
     user_id = make_user(db)
     first = month_payload()
     first["accounts"].append({"id": str(uuid.uuid4()), "name": "Monzo", "kind": "current"})
-    key = submit_and_apply(db, user_id, first)
-    apply_month_save(db, message_id=key, user_id=user_id, payload=first)
-    db.commit()
-    assert db.scalar(select(Account).where(Account.name == "Monzo")) is not None
+    # Never actually saved: only `_upsert_accounts`'s own validation runs, same as a save that
+    # fails later for an unrelated reason would still have done.
+    MonthSavePayload.model_validate(first)
 
-    # Monzo is removed from the layout (the app's ×) — its entries go with it, same as the UI
-    # does — and a new account reuses the name.
-    without_monzo = month_payload(revision=2)
+    # Monzo never made it into a saved layout; the first real save gives a new account the name.
+    without_monzo = month_payload(revision=1)
     new_id = uuid.uuid4()
     without_monzo["accounts"].append({"id": str(new_id), "name": "Monzo", "kind": "savings"})
     key = submit_and_apply(db, user_id, without_monzo)
@@ -371,7 +382,38 @@ def test_removing_an_account_frees_its_name_for_reuse(db) -> None:
     db.commit()
 
     monzo = db.scalar(select(Account).where(Account.name == "Monzo"))
-    assert monzo is not None and monzo.id == new_id  # the old row is gone, not just renamed
+    assert monzo is not None and monzo.id == new_id
+
+
+def test_removing_an_account_from_a_saved_months_layout_keeps_its_row_and_name(db) -> None:
+    """Once `_delete_unreferenced_accounts` also checks `MonthAccount`, an account that was part
+    of a saved month's own frozen layout is immortal even with zero entries or balances ever
+    pointing at it — the `MonthAccount` row itself is what keeps it alive, replacing the old
+    "frees its name for reuse" premise that a zero-entry account could still be deleted."""
+    user_id = make_user(db)
+    first = month_payload()
+    first["accounts"].append({"id": str(uuid.uuid4()), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, first)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=first)
+    db.commit()
+    monzo_id = db.scalar(select(Account.id).where(Account.name == "Monzo"))
+    assert monzo_id is not None
+
+    # December is saved without Monzo — a different month's layout, not a resave of November's
+    # own — and no entry or balance of Monzo's ever existed either way. Its row and name must
+    # still survive, and November's own saved layout must still name it.
+    december = month_payload(month="2026-12-01", revision=1)
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    assert db.get(Account, monzo_id) is not None
+    nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
+    assert db.scalar(
+        select(MonthAccount.id).where(
+            MonthAccount.month_id == nov.id, MonthAccount.account_id == monzo_id
+        )
+    )
 
 
 def test_removing_an_account_still_used_by_an_earlier_month_keeps_its_row(db) -> None:
@@ -402,6 +444,49 @@ def test_removing_an_account_still_used_by_an_earlier_month_keeps_its_row(db) ->
     db.commit()
 
     assert db.get(Account, monzo_id) is not None  # November's history still needs it
+
+
+def _month_account_names(db, month_id) -> set[str]:
+    return set(
+        db.scalars(select(MonthAccount.name).where(MonthAccount.month_id == month_id))
+    )
+
+
+def test_deleting_an_account_only_affects_the_month_being_saved_and_later_drafts(db) -> None:
+    """The reported bug (FIT-16): removing an account from one month's layout must only ever
+    affect the month being saved and whatever not-yet-saved draft comes after it — never a month
+    that is already saved, earlier or later. November (N) saves with Monzo; December (N+1) carries
+    it forward and is saved; December is then resaved without Monzo. November's own frozen layout
+    must still show Monzo, December's own save (which just dropped it) must not, and January
+    (N+2, the draft `_carry_forward` rewrites when December saves) must also have lost it — it is
+    December's save, not November's, that rewrites January's draft."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+    november = month_payload()
+    november["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    # December is resaved without Monzo, at a bumped revision.
+    december_without_monzo = month_payload(month="2026-12-01", revision=2)
+    key = submit_and_apply(db, user_id, december_without_monzo)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december_without_monzo)
+    db.commit()
+
+    nov_row = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    jan_row = db.scalar(select(Month).where(Month.month == date(2027, 1, 1)))
+
+    assert "Monzo" in _month_account_names(db, nov_row.id)  # November is never touched
+    assert "Monzo" not in _month_account_names(db, dec_row.id)  # December's own save removed it
+    assert "Monzo" not in _month_account_names(db, jan_row.id)  # rewritten by December's save
 
 
 def test_reusing_an_orphaned_accounts_name_for_a_different_account_fails_cleanly(db) -> None:
@@ -1445,3 +1530,88 @@ def test_a_mortgage_account_pot_is_carried_forward_and_paid_down(db) -> None:
     assert (mortgage.delta_pence, mortgage.final_pence) == (-90000, 24910000)
     # December starts where November left off, as every other total does.
     assert _balance(db, "2026-12-01", mortgage_pot).base_pence == 24910000
+
+
+def test_seeding_a_later_months_pot_uses_that_months_own_frozen_account_kind(db) -> None:
+    """The reported bug's other half (FIT-16, item 4d): `_seed_new_pots_into_later_months` used to
+    read the account's *live, current* kind when recomputing a later saved month's pot, rather
+    than that later month's own frozen layout. Here December was saved while the account was still
+    mortgage-kind (so its pot reduces and charges interest); November is later resaved after the
+    account's kind changed to "current" in the live catalogue, and a gap in December's own pot
+    (simulated, as in `test_resaving_repairs_a_later_month_a_past_bug_left_without_the_pot`) forces
+    `_seed_new_pots_into_later_months` to recompute it from scratch. December's recomputed pot
+    must still reduce and charge interest — it is December's own saved layout that said mortgage,
+    never mind what the account is called today."""
+    user_id = make_user(db)
+    mortgage_account = uuid.uuid4()
+    mortgage_pot = deposit_balance_key(mortgage_account)
+
+    def _mortgage_payload(month, revision, *, kind="mortgage", payment=5000) -> dict:
+        payload = month_payload(month=month, revision=revision)
+        payload["accounts"].append(
+            {"id": str(mortgage_account), "name": "Mortgage", "kind": kind}
+        )
+        payload["entries"].append(
+            {
+                "kind": "transfer",
+                "key": f"transfer_{mortgage_account.hex}",
+                "label": "Deposit",
+                "amountPence": payment,
+                "accountId": str(mortgage_account),
+                "sourceAccountId": str(MAIN),
+                "meta": {"countsToward": mortgage_pot},
+            }
+        )
+        payload["balances"].append(
+            {
+                "key": mortgage_pot,
+                "label": "Mortgage",
+                "basePence": 1000000,
+                "annualRateBp": 1200,  # 1% a month
+            }
+        )
+        return payload
+
+    november = _mortgage_payload("2026-11-01", 1, payment=5000)
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+    nov_row = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
+    # Interest (1% of 1,000,000 = 10,000) outweighs the 5,000 payment, so the pot grows.
+    assert db.get(MonthBalance, (nov_row.id, mortgage_pot)).final_pence == 1005000
+
+    december = _mortgage_payload("2026-12-01", 1, payment=20000)
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+
+    # Simulate a gap left by an older bug: December's own mortgage pot row goes missing, while
+    # its entry (and its own frozen MonthAccount, still kind "mortgage") stay exactly as they are.
+    db.execute(delete(MonthBalance).where(MonthBalance.month_id == dec_row.id, MonthBalance.key == mortgage_pot))
+    db.commit()
+    assert db.get(MonthBalance, (dec_row.id, mortgage_pot)) is None
+
+    # November is resaved, nothing else changed except the account's kind in the live catalogue.
+    november_recast = _mortgage_payload("2026-11-01", 2, kind="current", payment=5000)
+    key = submit_and_apply(db, user_id, november_recast)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november_recast)
+    db.commit()
+
+    assert db.get(Account, mortgage_account).kind == "current"  # the live catalogue did change
+    dec_month_account = db.scalar(
+        select(MonthAccount).where(
+            MonthAccount.month_id == dec_row.id, MonthAccount.account_id == mortgage_account
+        )
+    )
+    assert dec_month_account.kind == "mortgage"  # December's own frozen layout did not
+
+    reseeded = db.get(MonthBalance, (dec_row.id, mortgage_pot))
+    assert reseeded is not None
+    # Correct (frozen "mortgage"): base 1,005,000 reduced by the 20,000 payment, interest (1% of
+    # 1,005,000 = 10,050) added back on top of what is owed: 1,005,000 - 20,000 + 10,050.
+    assert (reseeded.base_pence, reseeded.delta_pence, reseeded.final_pence) == (
+        1005000,
+        -9950,
+        995050,
+    )

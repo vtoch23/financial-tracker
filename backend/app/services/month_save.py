@@ -28,7 +28,16 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
+from app.models import (
+    Account,
+    Command,
+    Inbox,
+    Month,
+    MonthAccount,
+    MonthBalance,
+    MonthEntry,
+    UserField,
+)
 from app.schemas.month import EntryIn, MonthSavePayload
 from app.services.summary import calculate_month, linked_balance
 
@@ -176,6 +185,21 @@ def apply_month_save(
             )
         )
 
+    # Unconditional delete-then-insert, same as the entries/balances above: this only ever writes
+    # month.id, the month actually being saved, so it is what freezes this month's own layout
+    # against a later edit anywhere else (see `MonthAccount`'s docstring).
+    db.execute(delete(MonthAccount).where(MonthAccount.month_id == month.id))
+    for incoming in command.accounts:
+        db.add(
+            MonthAccount(
+                month_id=month.id,
+                account_id=incoming.id,
+                name=incoming.name,
+                kind=incoming.kind,
+                position=incoming.position,
+            )
+        )
+
     if previous_finals is not None:
         new_rates = {b.key: b.annual_rate_bp for b in command.balances}
         _shift_later_months(
@@ -280,6 +304,11 @@ def _delete_unreferenced_accounts(
                 select(UserField.id)
                 .where(UserField.default_account_id == account.id)
                 .limit(1)
+            )
+            # A month, however long ago, that was saved with this account in its own frozen
+            # layout keeps it alive for good — that row is what a GET of that month now reads.
+            or db.scalar(
+                select(MonthAccount.id).where(MonthAccount.account_id == account.id).limit(1)
             )
         )
         if used is None:
@@ -430,14 +459,19 @@ def _seed_new_pots_into_later_months(
     )
     if not later_months:
         return
-    accounts = list(db.scalars(select(Account).where(Account.user_id == user_id)))
-    account_kinds = [_AccountKind(a.id, a.kind) for a in accounts]
     # Each key's base in the next later month is whatever it finishes this one at — starting from
     # the figure the month just saved finished with, same as any other pot picks up where the one
     # before it left off.
     running_base = dict(new_finals)
 
     for month in later_months:
+        # That later month's own frozen layout, not the live global catalogue: a kind changed
+        # since it was saved (or an account renamed/removed from a newer month's layout) must not
+        # change whether its pot here is reducing or interest-bearing — see `MonthAccount`.
+        month_accounts = list(
+            db.scalars(select(MonthAccount).where(MonthAccount.month_id == month.id))
+        )
+        account_kinds = [_AccountKind(a.account_id, a.kind) for a in month_accounts]
         month_entries = list(
             db.scalars(select(MonthEntry).where(MonthEntry.month_id == month.id))
         )
@@ -524,7 +558,9 @@ def _carry_forward(
     already saved is never rewritten.
 
     Every pot in the payload carries, an account's own total among them, so money paid into that
-    account goes on building up month after month.
+    account goes on building up month after month. The account layout itself carries too — this is
+    what makes a removed or renamed account only ever affect the month being edited and whatever
+    draft comes after it, never a month that is already saved (see `MonthAccount`'s docstring).
     """
     next_date = _next_month(command.month)
     following = db.scalar(select(Month).where(Month.user_id == user_id, Month.month == next_date))
@@ -546,6 +582,18 @@ def _carry_forward(
     # Direct DML, so the rows are gone before the replacements below are inserted.
     db.execute(delete(MonthBalance).where(MonthBalance.month_id == following.id))
     db.execute(delete(MonthEntry).where(MonthEntry.month_id == following.id))
+    db.execute(delete(MonthAccount).where(MonthAccount.month_id == following.id))
+
+    for incoming in command.accounts:
+        db.add(
+            MonthAccount(
+                month_id=following.id,
+                account_id=incoming.id,
+                name=incoming.name,
+                kind=incoming.kind,
+                position=incoming.position,
+            )
+        )
 
     lines = []
     for entry in command.entries:
