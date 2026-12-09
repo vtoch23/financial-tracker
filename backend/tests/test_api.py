@@ -1,5 +1,10 @@
+import asyncio
 import uuid
 
+import pytest
+
+from app.config import settings
+from app.main import _relay_outbox_periodically
 from tests.conftest import month_payload
 
 CREDS = {"email": "api@example.com", "password": "StrongPass123!"}
@@ -26,7 +31,9 @@ def test_register_login_and_duplicate(client) -> None:
     )
 
 
-def test_save_month_returns_202_and_command_is_pollable(client) -> None:
+def test_save_month_returns_202_and_command_is_already_resolved(client) -> None:
+    """Saving is synchronous now (FIT-15): no outbox row, no job, so the command the response
+    names is already resolved by the time the first poll of it happens."""
     headers = auth(client)
     key = str(uuid.uuid4())
 
@@ -36,16 +43,113 @@ def test_save_month_returns_202_and_command_is_pollable(client) -> None:
         headers={**headers, "Idempotency-Key": key},
     )
     assert response.status_code == 202
-    assert response.json() == {"commandId": key, "status": "pending"}
+    assert response.json() == {"commandId": key, "status": "succeeded"}
 
+    # Re-submitting the same Idempotency-Key returns the same, already-resolved command.
     again = client.post(
         "/api/months/2026-11/save",
         json=month_payload(),
         headers={**headers, "Idempotency-Key": key},
     )
     assert again.status_code == 202
+    assert again.json() == {"commandId": key, "status": "succeeded"}
 
-    assert client.get(f"/api/commands/{key}", headers=headers).json()["status"] == "pending"
+    assert client.get(f"/api/commands/{key}", headers=headers).json()["status"] == "succeeded"
+
+
+def _relay_loop_tasks() -> list[asyncio.Task]:
+    """Picks the periodic relay task out of whatever else is running, by coroutine name."""
+    return [t for t in asyncio.all_tasks() if getattr(t.get_coro(), "__name__", None) == "_relay_outbox_periodically"]
+
+
+def test_register_eagerly_relays_the_outbox_in_servicebus_mode(client, monkeypatch) -> None:
+    """The background task added for latency (FIT-15) must fire relay_outbox itself, not just
+    rely on the in-process periodic sweep (`_relay_outbox_periodically`) — without touching a
+    real Service Bus connection. month.save no longer writes to the outbox at all (it's
+    synchronous), so this is exercised through registration's own user.registered event instead.
+    """
+    calls = []
+    monkeypatch.setattr(settings, "relay_eagerly_enabled", True)
+    monkeypatch.setattr("app.main.TopicSender", lambda: object())
+    monkeypatch.setattr(
+        "app.main.relay_outbox", lambda db, sender: calls.append(sender) or 0
+    )
+
+    response = client.post("/api/auth/register", json=CREDS)
+
+    assert response.status_code == 201
+    assert len(calls) == 1  # one eager relay triggered, for registration's own outbox row
+
+
+async def test_periodic_relay_ticks_on_the_configured_interval(monkeypatch) -> None:
+    """The in-process sweep that replaces caj-relay's cron (FIT-15 follow-up) must actually call
+    `relay_outbox` once per interval, without touching a real Service Bus connection."""
+    calls = []
+    monkeypatch.setattr("app.main.TopicSender", lambda: object())
+    monkeypatch.setattr("app.main.relay_outbox", lambda db, sender: calls.append(sender) or 0)
+    monkeypatch.setattr("app.main._RELAY_SWEEP_INTERVAL_SECONDS", 0)
+
+    task = asyncio.create_task(_relay_outbox_periodically())
+    for _ in range(3):  # give the tight loop (interval patched to 0) a few scheduler turns
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(calls) >= 1
+
+
+async def test_periodic_relay_survives_a_failed_tick(monkeypatch) -> None:
+    """One bad tick (e.g. Service Bus briefly unreachable) must not kill the loop — the whole
+    point of a safety net is that the next tick, a minute later, tries again."""
+    calls = []
+
+    def _fail_once(db, sender):
+        calls.append(sender)
+        if len(calls) == 1:
+            raise RuntimeError("service bus unavailable")
+        return 0
+
+    monkeypatch.setattr("app.main.TopicSender", lambda: object())
+    monkeypatch.setattr("app.main.relay_outbox", _fail_once)
+    monkeypatch.setattr("app.main._RELAY_SWEEP_INTERVAL_SECONDS", 0)
+
+    task = asyncio.create_task(_relay_outbox_periodically())
+    for _ in range(3):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(calls) >= 2  # the failing first tick didn't stop a second one from happening
+
+
+async def test_lifespan_starts_the_relay_loop_only_in_servicebus_mode(monkeypatch) -> None:
+    """Local dev ("inprocess") delivers synchronously and has no broker to relay to; the sweep
+    must not even start there, mirroring `_deliver_locally`'s own mode-gating."""
+    from app.main import app, lifespan
+
+    monkeypatch.setattr(settings, "messaging_mode", "inprocess")
+    async with lifespan(app):
+        assert _relay_loop_tasks() == []
+
+
+async def test_lifespan_starts_and_cleanly_cancels_the_relay_loop(monkeypatch) -> None:
+    """In "servicebus" mode the sweep must start on startup and be cancelled, not leaked, when
+    the app shuts down."""
+    from app.main import app, lifespan
+
+    monkeypatch.setattr(settings, "messaging_mode", "servicebus")
+    monkeypatch.setattr("app.main.TopicSender", lambda: object())
+    monkeypatch.setattr("app.main.relay_outbox", lambda db, sender: 0)
+    monkeypatch.setattr("app.main._RELAY_SWEEP_INTERVAL_SECONDS", 0)
+
+    async with lifespan(app):
+        tasks = _relay_loop_tasks()
+        assert len(tasks) == 1
+        relay_task = tasks[0]
+
+    assert relay_task.cancelled() or relay_task.done()
 
 
 def test_save_month_requires_auth_and_valid_payload(client) -> None:

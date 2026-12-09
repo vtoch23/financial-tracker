@@ -254,16 +254,16 @@ resource "time_sleep" "workers_rbac_propagation" {
 locals {
   # Keys here are JobSpec.subscription (backend/app/jobs/__init__.py's JOBS dict) — the
   # subscription name AND the Container App Job name both derive from this key, so it must match.
+  #
+  # month.save used to be here too: it was the one job that needed a session-enabled
+  # subscription for per-account ordering. It's now applied synchronously in the API request
+  # (see services/month_save.py and main.py's save_month) and never touches Service Bus, so
+  # there is no longer a subscription, filter rule, or Container App Job for it. Service Bus is
+  # left running only for the two event jobs below.
   action_jobs = {
-    # requires_session must match app.jobs.JobSpec.sessions (backend/app/jobs/__init__.py) —
-    # month.save is the one job that needs per-account ordering, so it's the one subscription
-    # that must be created with session support. A session-enabled receive against a
-    # subscription where this is false (or vice versa) fails outright, it isn't a soft mismatch.
-    month-save = {
-      action           = "month.save"
-      feature_env      = "FEATURE_MONTH_SAVE_ENABLED"
-      requires_session = true
-    }
+    # requires_session must match app.jobs.JobSpec.sessions (backend/app/jobs/__init__.py). A
+    # session-enabled receive against a subscription where this is false (or vice versa) fails
+    # outright, it isn't a soft mismatch.
     user-register = {
       action           = "user.registered"
       feature_env      = "FEATURE_USER_REGISTERED_ENABLED"
@@ -357,9 +357,12 @@ resource "azurerm_container_app_job" "actions" {
     replica_completion_count = 1
 
     scale {
-      max_executions              = 10
-      min_executions              = var.feature_job_execution_enabled && each.value ? 0 : 0
-      polling_interval_in_seconds = 30
+      max_executions = 10
+      min_executions = var.feature_job_execution_enabled && each.value ? 0 : 0
+      # The API now kicks the relay immediately after a save (see save_month's background task
+      # in main.py), so the only thing left on this clock is KEDA noticing the message exists.
+      # 30s on top of an otherwise-instant save made every save feel slow; 5s is Azure's floor.
+      polling_interval_in_seconds = 5
 
       rules {
         name             = "servicebus-${each.key}"
@@ -505,15 +508,27 @@ resource "azurerm_container_app" "api" {
         secret_name = "jwt-secret"
       }
       env {
-        # The API only ever writes outbox rows to Postgres — the separate `relay` job is what
-        # talks to Service Bus — but "servicebus" mode must still be set so main.py doesn't try
-        # to run deliver_pending() in-process (that's the "inprocess"/local-dev-only path).
+        # "servicebus" mode is what makes main.py publish user.registered/user.logged_in for
+        # real (eagerly after the response, plus its own 60s in-process sweep) instead of
+        # running deliver_pending() in-process, which is the "inprocess"/local-dev-only path.
         name  = "MESSAGING_MODE"
         value = "servicebus"
       }
       env {
         name  = "ALLOWED_ORIGINS"
         value = "https://${azurerm_container_app.frontend.ingress[0].fqdn}"
+      }
+      env {
+        # Lets the API talk to Service Bus directly — both its eager post-response relay and its
+        # own periodic sweep (main.py) publish straight from this container; there's no separate
+        # relay job to do it instead anymore. Same managed identity the action jobs already use
+        # to send/receive, just reused here rather than granted separately.
+        name  = "SERVICEBUS_FULLY_QUALIFIED_NAMESPACE"
+        value = "${azurerm_servicebus_namespace.main.name}.servicebus.windows.net"
+      }
+      env {
+        name  = "AZURE_CLIENT_ID"
+        value = azurerm_user_assigned_identity.workers.client_id
       }
     }
   }
@@ -568,126 +583,18 @@ resource "azurerm_container_app" "frontend" {
   }
 }
 
-# --- Migrations: deploy.yml triggers this manually after pushing a new backend image and before
-# rolling the API onto it, so schema changes land before the code that depends on them starts.
-# Has to run as a job inside this environment (same as the api/action-job/relay containers above)
-# rather than from the CI runner directly — the Postgres flexible server has no public network
-# access, only the VNet the Container Apps environment is injected into can reach it.
-
-resource "azurerm_container_app_job" "migrate" {
-  name                         = "caj-migrate-${var.environment}"
-  location                     = var.location
-  resource_group_name          = azurerm_resource_group.main.name
-  container_app_environment_id = azurerm_container_app_environment.jobs.id
-  workload_profile_name        = "Consumption"
-
-  replica_timeout_in_seconds = 120
-  # Unlike the action jobs/relay, no automatic retry: a failed migration retried blindly could
-  # mask a real schema problem rather than surfacing it to the deploy.
-  replica_retry_limit = 0
-
-  depends_on = [time_sleep.workers_rbac_propagation]
-
-  identity {
-    type         = "UserAssigned"
-    identity_ids = [azurerm_user_assigned_identity.workers.id]
-  }
-
-  registry {
-    server   = data.azurerm_container_registry.main.login_server
-    identity = azurerm_user_assigned_identity.workers.id
-  }
-
-  manual_trigger_config {
-    parallelism              = 1
-    replica_completion_count = 1
-  }
-
-  secret {
-    name                = "database-url"
-    key_vault_secret_id = azurerm_key_vault_secret.database_url.id
-    identity            = azurerm_user_assigned_identity.workers.id
-  }
-
-  template {
-    container {
-      name    = "migrate"
-      image   = var.worker_image
-      command = ["python", "-m", "alembic", "upgrade", "head"]
-      cpu     = 0.25
-      memory  = "0.5Gi"
-
-      env {
-        name        = "DATABASE_URL"
-        secret_name = "database-url"
-      }
-    }
-  }
-}
-
-# --- The relay: publishes committed outbox rows to the topic (ARCHITECTURE.md's "relay" step).
-# Schedule-triggered rather than Service-Bus-triggered, since it's what feeds the topic rather
-# than consuming from it.
-
-resource "azurerm_container_app_job" "relay" {
-  name                         = "caj-relay-${var.environment}"
-  location                     = var.location
-  resource_group_name          = azurerm_resource_group.main.name
-  container_app_environment_id = azurerm_container_app_environment.jobs.id
-  workload_profile_name        = "Consumption"
-
-  replica_timeout_in_seconds = 120
-  replica_retry_limit        = 3
-
-  depends_on = [time_sleep.workers_rbac_propagation]
-
-  identity {
-    type         = "UserAssigned"
-    identity_ids = [azurerm_user_assigned_identity.workers.id]
-  }
-
-  registry {
-    server   = data.azurerm_container_registry.main.login_server
-    identity = azurerm_user_assigned_identity.workers.id
-  }
-
-  schedule_trigger_config {
-    cron_expression          = "*/1 * * * *"
-    parallelism              = 1
-    replica_completion_count = 1
-  }
-
-  secret {
-    name                = "database-url"
-    key_vault_secret_id = azurerm_key_vault_secret.database_url.id
-    identity            = azurerm_user_assigned_identity.workers.id
-  }
-
-  template {
-    container {
-      name    = "relay"
-      image   = var.worker_image
-      command = ["python", "-m", "app.jobs", "relay"]
-      cpu     = 0.25
-      memory  = "0.5Gi"
-
-      env {
-        name        = "DATABASE_URL"
-        secret_name = "database-url"
-      }
-      env {
-        name  = "ACTION_TOPIC"
-        value = azurerm_servicebus_topic.actions.name
-      }
-      env {
-        name  = "SERVICEBUS_FULLY_QUALIFIED_NAMESPACE"
-        value = "${azurerm_servicebus_namespace.main.name}.servicebus.windows.net"
-      }
-      env {
-        # See the matching env block on azurerm_container_app_job.actions above.
-        name  = "AZURE_CLIENT_ID"
-        value = azurerm_user_assigned_identity.workers.client_id
-      }
-    }
-  }
-}
+# Migrations used to run as their own manually-triggered Container App Job (caj-migrate),
+# polled from deploy.yml before rolling the API onto a new image. They now run inside the api
+# container itself on startup (backend/app/startup_migrate.py, wired into backend/Dockerfile's
+# CMD ahead of uvicorn), guarded by a Postgres advisory lock so concurrent replicas of a rolling
+# deploy don't race on DDL — the api container already runs inside this environment's VNet,
+# which is the only reason the job needed to exist (the Postgres flexible server has no public
+# network access). deploy.yml no longer has a separate migrate step: rolling the api container
+# onto the new image is enough, since the container won't start serving until its own migration
+# step finishes.
+#
+# The relay used to be a second scheduled Container App Job (caj-relay, cron */1 * * * *)
+# publishing committed outbox rows to the topic as a safety net for the api's own eager
+# post-response relay (main.py's _relay_outbox_eagerly). That safety net is now an in-process
+# periodic task in the api container's lifespan (main.py), on the same cadence, so it no longer
+# needs a separate job either.

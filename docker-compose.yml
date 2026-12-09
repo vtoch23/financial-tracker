@@ -61,21 +61,6 @@ services:
       - postgres
       - servicebus
 
-  job-month-save:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    command: ["python", "-m", "app.jobs", "month.save"]
-    profiles: ["jobs"]
-    environment:
-      <<: *job-env
-      FEATURE_MONTH_SAVE_ENABLED: ${FEATURE_MONTH_SAVE_ENABLED:-true}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      servicebus:
-        condition: service_started
-
   job-user-registered:
     build:
       context: ./backend
@@ -100,21 +85,6 @@ services:
     environment:
       <<: *job-env
       FEATURE_USER_LOGGED_IN_ENABLED: ${FEATURE_USER_LOGGED_IN_ENABLED:-true}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      servicebus:
-        condition: service_started
-
-  job-outbox-relay:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    command: ["python", "-m", "app.jobs", "relay"]
-    profiles: ["jobs"]
-    environment:
-      <<: *job-env
-      FEATURE_JOB_EXECUTION_ENABLED: ${FEATURE_JOB_EXECUTION_ENABLED:-true}
     depends_on:
       postgres:
         condition: service_healthy

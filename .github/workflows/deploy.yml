@@ -61,34 +61,15 @@ jobs:
           docker push $REGISTRY/finance-tracker-backend:${{ github.sha }}
           docker push $REGISTRY/finance-tracker-backend:latest
 
-      # caj-migrate-dev (infra/main.tf) also re-pulls :latest fresh on every manually triggered
-      # execution, same as the action jobs/relay — so the :latest push above is enough to make
-      # this run against the code we just built, no image update needed first. Runs before the
-      # API is rolled so schema changes are in place before the new code that depends on them
-      # starts serving traffic.
-      - name: Run database migrations
-        run: |
-          az containerapp job start --name caj-migrate-dev --resource-group $RESOURCE_GROUP
-
-          for i in $(seq 1 30); do
-            status=$(az containerapp job execution list --name caj-migrate-dev \
-              --resource-group $RESOURCE_GROUP --query "[0].properties.status" -o tsv)
-            if [ "$status" = "Succeeded" ]; then
-              echo "Migration succeeded"
-              exit 0
-            elif [ "$status" = "Failed" ]; then
-              echo "Migration failed"
-              exit 1
-            fi
-            sleep 10
-          done
-          echo "Timed out waiting for migration job to finish"
-          exit 1
+      # Migrations run inside the api container itself on startup now (backend/app/
+      # startup_migrate.py, see infra/main.tf's comment above the removed caj-migrate job) —
+      # the container won't bind its port and start serving until that step finishes, so
+      # rolling the image below is enough; there's no separate migrate-then-poll step anymore.
 
       # Tagging with the commit SHA (not just :latest) guarantees this always rolls a new
-      # revision — pushing a new :latest alone doesn't make the API re-pull it. The 3 action
-      # jobs and the relay job use the same image but re-pull :latest fresh on every execution,
-      # so they don't need an explicit update here.
+      # revision — pushing a new :latest alone doesn't make the API re-pull it. The remaining
+      # action jobs (user-register, user-login) use the same image but re-pull :latest fresh on
+      # every execution, so they don't need an explicit update here.
       - name: Roll the API onto the new image
         run: |
           az containerapp update --name ca-finance-tracker-api-dev \

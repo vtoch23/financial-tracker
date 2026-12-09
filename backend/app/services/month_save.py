@@ -1,9 +1,13 @@
-"""The month.save command: submit (API side) and apply (job side).
+"""The month.save command: submit (API side) calls apply (the actual save logic) inline.
+
+Saving a month is fully synchronous — no outbox, no Service Bus, no job. `submit_month_save`
+validates the Idempotency-Key, then calls `apply_month_save` in the same transaction the caller
+(the API route) already has open, and resolves the `Command` before returning.
 
 `apply_month_save` is the replay-safe handler. Everything happens in the caller's transaction:
 inbox claim, stale-revision guard, replace entries/balances, recompute totals server-side,
-carry balances into next month's draft, refresh the user's custom-field definitions, and write the
-`month.saved` outbox event. The caller commits.
+carry balances into next month's draft, refresh the user's custom-field definitions. The caller
+commits.
 
 A month that already exists is never rewritten by saving another one: its own lines stay, and only
 its carried-in balances move (see `_shift_later_months`). The next month's draft is built from this
@@ -19,13 +23,13 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 import structlog
+from pydantic import ValidationError
 from sqlalchemy import delete, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import EntryIn, MonthSavePayload
-from app.services.outbox import enqueue_event
 from app.services.summary import calculate_month, linked_balance
 
 logger = structlog.get_logger()
@@ -60,9 +64,11 @@ class AccountNameConflictError(Exception):
 def submit_month_save(
     db: Session, *, user_id: uuid.UUID, idempotency_key: uuid.UUID, payload: MonthSavePayload
 ) -> Command:
-    """Record the command and its outbox message in one transaction (the caller commits).
+    """Validate, apply and resolve the save inline, in the caller's own transaction.
 
-    Re-submitting the same Idempotency-Key returns the existing command and queues nothing.
+    Re-submitting the same Idempotency-Key returns the already-resolved command and does nothing
+    else — this early return is the whole idempotency contract now that there is no queue to
+    deduplicate through.
     """
     existing = db.get(Command, idempotency_key)
     if existing is not None:
@@ -72,23 +78,43 @@ def submit_month_save(
 
     command = Command(id=idempotency_key, user_id=user_id, type="month.save", status="pending")
     db.add(command)
-    enqueue_event(
-        db,
-        "month.save",
-        user_id=user_id,
-        correlation_id=idempotency_key,
-        payload=payload.model_dump(mode="json", by_alias=True),
-    )
+    db.flush()
+
+    try:
+        # A savepoint, not the whole transaction: on failure only what `apply_month_save` just
+        # touched unwinds, so the `Command` row above survives for `finish_command` to mark failed.
+        with db.begin_nested():
+            apply_month_save(
+                db,
+                message_id=idempotency_key,
+                user_id=user_id,
+                payload=payload.model_dump(mode="json", by_alias=True),
+            )
+    except OperationalError:
+        # Transient: let the request fail (500) rather than resolve the command wrongly. The
+        # client retries with the same Idempotency-Key, which is still "pending" at that point.
+        raise
+    except (AccountOwnershipError, AccountNameConflictError, ValidationError) as exc:
+        finish_command(db, idempotency_key, "failed", error=type(exc).__name__)
+    except Exception as exc:
+        # Anything else is unexpected, but with no queue to dead-letter to it must still resolve
+        # the command rather than leave the frontend's poll stuck on "pending" forever — mirrors
+        # `process_message`'s final `except` in `jobs/runner.py`, now inline since there's no job.
+        logger.exception("unexpected_apply_failure", correlation_id=str(idempotency_key))
+        finish_command(db, idempotency_key, "failed", error=type(exc).__name__)
+
     return command
 
 
-# --------------------------------------------------------------------------- job side
+# --------------------------------------------------------------------------- apply side
 
 
 def apply_month_save(
     db: Session, *, message_id: uuid.UUID, user_id: uuid.UUID, payload: dict
 ) -> Outcome:
-    """Idempotently persist a month. `payload` is the envelope's payload (validated here)."""
+    """Idempotently persist a month. Called inline by `submit_month_save`; `payload` is the
+    dict it dumped out, re-validated here rather than trusted as already-validated.
+    """
     command = MonthSavePayload.model_validate(payload)
 
     if not claim_inbox(db, message_id):
@@ -163,13 +189,6 @@ def apply_month_save(
     _sync_user_fields(db, user_id, command)
 
     finish_command(db, message_id, "succeeded")
-    enqueue_event(
-        db,
-        "month.saved",
-        user_id=user_id,
-        correlation_id=message_id,
-        payload={"month": command.month.isoformat(), "revision": command.revision},
-    )
     db.flush()
     return Outcome.APPLIED
 

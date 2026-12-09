@@ -10,12 +10,14 @@ It is also a small showcase of event-driven backend patterns: commands and event
 
 ```
 Angular  --POST /api/months/{YYYY-MM}/save (JWT, Idempotency-Key)-->  FastAPI
-FastAPI  --one transaction-->  commands(pending) + outbox(month.save)       --> 202 + commandId
-relay    outbox --> Service Bus topic (MessageId = key, session = user:month)
-job      subscription --> inbox claim, stale-revision guard, replace entries/balances,
-                          recompute totals, carry balances to next month, outbox(month.saved)
-Angular  polls GET /api/commands/{id}  (pending -> succeeded)
+FastAPI  --one transaction--> inbox claim, stale-revision guard, replace entries/balances,
+                              recompute totals, carry balances to next month   --> 202 + commandId
+Angular  polls GET /api/commands/{id}  (already succeeded/failed by the time the 202 lands)
 ```
+
+Saving is fully synchronous — no Service Bus, outbox, or separate job sits between the request
+and the write. Service Bus is still used, but only for the side-effect `user.registered` /
+`user.logged_in` events (see below).
 
 - **Custom fields are rows, not columns**: `month_entries` has `kind`, `key`, `label`, `is_custom`, `account_id`, `amount_pence`. Adding a field never needs a migration.
 - Money is integer pence. A saved month is never rewritten by carry-forward.
@@ -35,10 +37,10 @@ make backend                      # API on :8000
 make frontend                     # UI on :4200
 ```
 
-**Local messaging:** `.env` sets `MESSAGING_MODE=inprocess`, so the API processes saves itself with the same handlers (no broker needed). Set `servicebus` to use the relay and jobs instead.
+**Local messaging:** `.env` sets `MESSAGING_MODE=inprocess`, so `user.registered`/`user.logged_in` events are processed in-process too (no broker needed). Set `servicebus` to publish them for real and run the two event jobs below instead. Month-save never touches this setting — it's always synchronous.
 
-Jobs (need the Service Bus emulator): `docker compose --profile jobs up --build`. The same backend image runs every entry point:
-`python -m app.jobs <month.save | user.registered | user.logged_in | relay>`.
+Jobs (need the Service Bus emulator): `docker compose --profile jobs up --build`. The same backend image runs each event job:
+`python -m app.jobs <user.registered | user.logged_in>`. (`relay` is also still a valid manual/debug entry point — see `backend/app/jobs/__main__.py` — though the API now relays automatically itself, see below.)
 
 ## Tests and checks
 
@@ -51,7 +53,7 @@ make lint && make check-pyright && make check-frontend
 
 ## Verification status
 
-Verified: backend tests on SQLite and Postgres, Alembic migrations (`alembic check` clean), frontend build and unit tests, a browser run of register, edit, save (202, pending), job handler, reload from DB, carry-forward to the next month, and a live deploy to Azure (API, frontend, Postgres, Service Bus jobs and relay all running and smoke-tested end to end).
+Verified: backend tests on SQLite and Postgres, Alembic migrations (`alembic check` clean), frontend build and unit tests, a browser run of register, edit, save (202, already resolved), reload from DB, carry-forward to the next month, `startup_migrate.py`'s advisory-locked migration run twice against real Postgres (second run no-ops cleanly), and a live deploy to Azure (API, frontend, Postgres, and the two remaining Service Bus event jobs all running and smoke-tested end to end).
 
 **Not yet verified:** App Configuration-backed feature flags (still env vars for now).
 
@@ -69,7 +71,7 @@ Everything below targets the `dev` environment (`infra/envs/dev.tfvars`); the sa
 
 ### What's in Terraform vs. created by hand
 
-Almost everything is Terraform-managed: resource group, Service Bus namespace/topic/subscriptions, Key Vault, Postgres Flexible Server (VNet-private — see below), the Container Apps environment, the API, the 3 action jobs (`month-save`, `user-register`, `user-login`), the relay job, and the frontend. Two things are deliberately left out of Terraform and referenced read-only (`data` sources in `infra/main.tf`):
+Almost everything is Terraform-managed: resource group, Service Bus namespace/topic/subscriptions, Key Vault, Postgres Flexible Server (VNet-private — see below), the Container Apps environment, the API, the 2 action jobs (`user-register`, `user-login`), and the frontend. There's no migrate job or relay job anymore — both run inside the API container itself (see "Running migrations" and the request-flow section above). Two things are deliberately left out of Terraform and referenced read-only (`data` sources in `infra/main.tf`):
 
 - **Azure Container Registry** (`acrfinancetrackerdev`) — created once by hand (`az acr create`).
 - **The Service Bus `job-trigger` authorization rule** — created once by hand, since it's just a connection string the action jobs use to trigger on new messages:
@@ -153,24 +155,10 @@ az containerapp update --name ca-finance-tracker-api-dev --resource-group rg-fin
 
 ### Running migrations
 
-Postgres is VNet-private (see below) — there's no direct `psql`/network access from a laptop. Run migrations as a one-off Container App Job execution instead:
-
-```bash
-az containerapp job start \
-  --name caj-month-save-dev --resource-group rg-finance-tracker-dev \
-  --image acrfinancetrackerdev.azurecr.io/finance-tracker-backend:latest \
-  --command "alembic" --args "upgrade" "head" \
-  --env-vars "DATABASE_URL=secretref:database-url"
-```
-
-Two things that bite here: dash-prefixed tokens in `--command` get mis-parsed (that's why it's `--command "alembic"` + `--args "upgrade" "head"`, not `--command "python" "-m" "alembic" ...`), and overriding `--image`/`--command` replaces the whole container template including its env vars — hence re-passing `DATABASE_URL` explicitly. Check it ran:
-
-```bash
-az containerapp job execution list --name caj-month-save-dev --resource-group rg-finance-tracker-dev -o table
-```
+Postgres is VNet-private (see below) — there's no direct `psql`/network access from a laptop, and nothing needs one: the API container runs `alembic upgrade head` itself on boot, before it starts serving traffic (`backend/app/startup_migrate.py`, wired into `backend/Dockerfile`'s `CMD` ahead of uvicorn). A Postgres advisory lock serialises this across a rolling deploy's concurrent replicas, so rolling the API container onto a new image (the `az containerapp update` step above) is enough on its own — there's no separate migrate job to trigger or poll first. If the migration fails, the container fails to start rather than serving traffic against a stale schema; check the API revision's own logs/replica status for that, the same way you would for any other startup failure.
 
 ### Networking
 
-Postgres has `public_network_access_enabled = false` and is injected into a dedicated VNet subnet (`delegated_subnet_id` + a private DNS zone) — only the Container Apps environment (API, action jobs, relay), which shares that VNet, can reach it. The API itself still has public ingress (it's meant to be reachable); only the database is locked down.
+Postgres has `public_network_access_enabled = false` and is injected into a dedicated VNet subnet (`delegated_subnet_id` + a private DNS zone) — only the Container Apps environment (the API and the two action jobs), which shares that VNet, can reach it. The API itself still has public ingress (it's meant to be reachable); only the database is locked down.
 
 CORS on the API is controlled by `ALLOWED_ORIGINS` (`backend/app/config.py`), a comma-separated list — Terraform sets it to the frontend Container App's own URL in Azure; local dev defaults to `http://localhost:4200`.

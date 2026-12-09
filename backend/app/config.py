@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     # "inprocess": the API hands outbox rows straight to the same job handlers after responding,
     # so local development works without a broker. Same envelope, inbox and handlers either way.
     messaging_mode: str = "servicebus"
+    # In "servicebus" mode, also publish the outbox in a background task right after responding,
+    # instead of only waiting for the once-a-minute relay cron (which is what makes saves feel
+    # slow). Tests turn this off: there's no real broker/database for a background task to reach,
+    # and the cron relay path is already covered by services/outbox.py's own tests.
+    relay_eagerly_enabled: bool = True
 
     # Feature flags. Env vars are the local fallback; Azure App Configuration comes later.
     feature_job_execution_enabled: bool = True

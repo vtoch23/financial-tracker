@@ -24,6 +24,9 @@ def _hermetic_settings(monkeypatch):
     monkeypatch.setattr(settings, "messaging_mode", "servicebus")
     monkeypatch.setattr(settings, "feature_job_execution_enabled", True)
     monkeypatch.setattr(settings, "feature_month_save_enabled", True)
+    # Eager relay opens its own SessionLocal() and a Service Bus client; neither has a real
+    # broker/database to reach here. The one test exercising eager relay turns it back on itself.
+    monkeypatch.setattr(settings, "relay_eagerly_enabled", False)
 
 
 @pytest.fixture()
