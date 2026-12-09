@@ -44,7 +44,6 @@ variable "enabled_jobs" {
   description = "Per-subscription Container App Job feature flags"
   type        = map(bool)
   default = {
-    month-save    = true
     user-register = true
     user-login    = true
   }

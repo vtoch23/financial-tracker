@@ -1,7 +1,8 @@
 """Every asynchronous action, in one place: its subscription, feature flag and handler.
 
-Used by the Container App Job entry point (`python -m app.jobs <action>`), by the in-process
-local transport, and by the API's feature-flag check.
+Used by the Container App Job entry point (`python -m app.jobs <action>`) and by the in-process
+local transport. month.save is not here: it's synchronous now (see `services/month_save.py`'s
+`submit_month_save`), applied inline in the API request rather than through a job.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import structlog
 from sqlalchemy.orm import Session
 
 from app.jobs.runner import JobSpec
-from app.services.month_save import apply_month_save, claim_inbox
+from app.services.month_save import claim_inbox
 
 logger = structlog.get_logger()
 
@@ -32,7 +33,6 @@ def _record_user_event(
 JOBS: dict[str, JobSpec] = {
     spec.action: spec
     for spec in (
-        JobSpec("month.save", "month-save", "feature_month_save_enabled", apply_month_save, True),
         JobSpec(
             "user.registered",
             "user-register",

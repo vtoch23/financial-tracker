@@ -1,4 +1,3 @@
-import json
 import uuid
 from datetime import date
 
@@ -6,9 +5,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 
-from app.jobs import JOBS
-from app.jobs.runner import Disposition, process_message
-from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, Outbox, UserField
+from app.models import Account, Command, Inbox, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import MonthSavePayload
 from app.services.auth import register_user
 from app.services.month_save import (
@@ -41,6 +38,11 @@ def count_entries(db, month_iso="2026-11-01") -> int:
 
 
 def submit_and_apply(db, user_id, payload, key=None) -> uuid.UUID:
+    """Drives a save through `submit_month_save`, now the whole thing (no separate job step).
+
+    Kept under its original name since most tests below only care about the end state a save
+    produces, not which call actually did the work.
+    """
     key = key or uuid.uuid4()
     submit_month_save(
         db, user_id=user_id, idempotency_key=key, payload=MonthSavePayload.model_validate(payload)
@@ -49,28 +51,22 @@ def submit_and_apply(db, user_id, payload, key=None) -> uuid.UUID:
     return key
 
 
-def test_submit_records_command_and_one_outbox_message(db) -> None:
+def test_submit_resolves_the_command_synchronously(db) -> None:
+    """Saving is synchronous (FIT-15): no outbox row, no job — the command is already resolved
+    by the time `submit_month_save` returns."""
     user_id = make_user(db)
     key = submit_and_apply(db, user_id, month_payload())
-    # Re-submitting the same Idempotency-Key must not queue a second message.
+    # Re-submitting the same Idempotency-Key must not re-apply anything.
     submit_and_apply(db, user_id, month_payload(), key=key)
 
-    assert db.get(Command, key).status == "pending"
+    assert db.get(Command, key).status == "succeeded"
     assert count(db, Command) == 1
-    assert (
-        db.scalar(select(func.count()).select_from(Outbox).where(Outbox.type == "month.save")) == 1
-    )
+    assert count_entries(db) == 7  # not doubled by the repeat submission
 
 
 def test_apply_saves_month_entries_custom_field_and_totals(db) -> None:
     user_id = make_user(db)
     key = submit_and_apply(db, user_id, month_payload())
-
-    assert (
-        apply_month_save(db, message_id=key, user_id=user_id, payload=month_payload())
-        is Outcome.APPLIED
-    )
-    db.commit()
 
     month = db.scalar(select(Month).where(Month.user_id == user_id, Month.status == "saved"))
     assert (month.total_income_pence, month.total_outgoing_pence, month.remaining_pence) == (
@@ -83,9 +79,6 @@ def test_apply_saves_month_entries_custom_field_and_totals(db) -> None:
     assert {f.key for f in db.scalars(select(UserField))} >= {"c_massage", "rent"}
     assert db.get(Command, key).status == "succeeded"
     assert count(db, Account) == 2
-    assert (
-        db.scalar(select(func.count()).select_from(Outbox).where(Outbox.type == "month.saved")) == 1
-    )
 
 
 def test_carry_forward_creates_next_month_draft_with_final_balances(db) -> None:
@@ -104,8 +97,12 @@ def test_carry_forward_creates_next_month_draft_with_final_balances(db) -> None:
 
 
 def test_same_message_twice_applies_once(db) -> None:
+    """Unit-tests `apply_month_save`'s own idempotency guard directly: this is what makes a
+    repeat call with the same Idempotency-Key inside `submit_month_save` safe, since the early
+    return there only covers a *second request* — a call applying twice within the same request
+    never happens in production, but the guard underneath it is still worth its own test."""
     user_id = make_user(db)
-    key = submit_and_apply(db, user_id, month_payload())
+    key = uuid.uuid4()
     first = apply_month_save(db, message_id=key, user_id=user_id, payload=month_payload())
     db.commit()
     second = apply_month_save(db, message_id=key, user_id=user_id, payload=month_payload())
@@ -114,9 +111,6 @@ def test_same_message_twice_applies_once(db) -> None:
     assert (first, second) == (Outcome.APPLIED, Outcome.DUPLICATE)
     assert count_entries(db) == 7
     assert count(db, Inbox) == 1
-    assert (
-        db.scalar(select(func.count()).select_from(Outbox).where(Outbox.type == "month.saved")) == 1
-    )
 
 
 def test_stale_revision_does_not_overwrite_newer_save(db) -> None:
@@ -124,14 +118,11 @@ def test_stale_revision_does_not_overwrite_newer_save(db) -> None:
     newer = month_payload(revision=3)
     older = month_payload(revision=2)
     older["entries"][1]["amountPence"] = 1  # would clobber rent if applied
-    for payload in (newer, older):
-        key = submit_and_apply(db, user_id, payload)
-        outcome = apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
-        db.commit()
+    keys = [submit_and_apply(db, user_id, payload) for payload in (newer, older)]
 
-    assert outcome is Outcome.SUPERSEDED
+    assert db.get(Command, keys[0]).status == "succeeded"
+    assert db.get(Command, keys[1]).status == "superseded"
     assert db.scalar(select(MonthEntry.amount_pence).where(MonthEntry.key == "rent")) == 100000
-    assert db.get(Command, key).status == "superseded"
 
 
 def test_resave_replaces_entries_and_archives_removed_custom_field(db) -> None:
@@ -205,26 +196,27 @@ def test_invalid_payloads_are_rejected(mutate) -> None:
         MonthSavePayload.model_validate(payload)
 
 
-def test_job_dead_letters_poison_message_without_touching_data(session_factory) -> None:
-    with session_factory() as db:
-        user_id = make_user(db)
-        bad = month_payload()
-        bad["entries"][0]["amountPence"] = -5
-        key = uuid.uuid4()
-        db.add(Command(id=key, user_id=user_id, type="month.save"))
-        db.commit()
+def test_submit_fails_the_command_without_touching_data_on_an_unexpected_error(db) -> None:
+    """With no queue to dead-letter to any more, `submit_month_save` must still resolve the
+    command to "failed" synchronously instead of leaving it "pending" forever or letting the
+    exception 500 the request — the inline equivalent of what `process_message` used to
+    guarantee for a poison message."""
+    owner = make_user(db, "owner2@example.com")
+    attacker = make_user(db, "attacker2@example.com")
+    submit_and_apply(db, owner, month_payload())  # MAIN/CREDIT now belong to owner
 
-    spec = JOBS["month.save"]
-    body = (
-        '{"action":"month.save","correlationId":"%s","userId":"%s","payload":%s,'
-        '"version":1,"timestamp":"2026-11-01T00:00:00Z"}'
-    ) % (key, user_id, json.dumps(bad))
+    key = uuid.uuid4()
+    command = submit_month_save(
+        db,
+        user_id=attacker,
+        idempotency_key=key,
+        payload=MonthSavePayload.model_validate(month_payload()),
+    )
+    db.commit()
 
-    assert process_message(session_factory, spec, body) is Disposition.DEAD_LETTER
-    assert process_message(session_factory, spec, "not json") is Disposition.DEAD_LETTER
-    with session_factory() as db:
-        assert count(db, MonthEntry) == 0
-        assert db.get(Command, key).status == "failed"
+    assert command.status == "failed"
+    assert command.error == "AccountOwnershipError"
+    assert count_entries(db) == 7  # untouched by the attacker's failed attempt
 
 
 def test_overpaid_card_carries_a_negative_balance_and_keeps_account_order(db) -> None:
@@ -453,58 +445,47 @@ def test_reusing_an_orphaned_accounts_name_for_a_different_account_fails_cleanly
         apply_month_save(db, message_id=key, user_id=user_id, payload=jan)
 
 
-def test_job_dead_letters_an_account_name_conflict_without_leaving_the_command_pending(
-    session_factory,
+def test_submit_fails_the_command_on_an_account_name_conflict_without_leaving_it_pending(
+    db,
 ) -> None:
     """The other half of the same bug: `IntegrityError` (or, before this fix, the
-    `AccountNameConflictError` that now replaces it) was not among the exceptions `process_message`
-    caught, so it propagated past the job entirely and `run_job` just abandoned the message for
-    Service Bus to redeliver — the `Command` row was never marked failed and the frontend's poll
-    never resolved. Any exception apart from a transient `OperationalError` must now dead-letter
-    the message and mark the command "failed"."""
-    with session_factory() as db:
-        user_id = make_user(db)
-        monzo_id = uuid.uuid4()
-        first = month_payload()
-        first["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
-        first["entries"].append(
-            {
-                "kind": "expense",
-                "key": "c_monzo_spend",
-                "label": "Monzo spend",
-                "amountPence": 500,
-                "accountId": str(monzo_id),
-                "isCustom": True,
-            }
-        )
-        key = submit_and_apply(db, user_id, first)
-        apply_month_save(db, message_id=key, user_id=user_id, payload=first)
-        db.commit()
+    `AccountNameConflictError` that now replaces it) was not among the exceptions
+    `submit_month_save` caught, so it could propagate past the request entirely and the
+    `Command` row would never be marked failed — the frontend's poll would never resolve. Any
+    exception apart from a transient `OperationalError` must now resolve the command "failed"
+    within the same request, synchronous now that there is no job to dead-letter to."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+    first = month_payload()
+    first["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    first["entries"].append(
+        {
+            "kind": "expense",
+            "key": "c_monzo_spend",
+            "label": "Monzo spend",
+            "amountPence": 500,
+            "accountId": str(monzo_id),
+            "isCustom": True,
+        }
+    )
+    submit_and_apply(db, user_id, first)
 
-        dec = month_payload(month="2026-12-01", revision=1)
-        key = submit_and_apply(db, user_id, dec)
-        apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
-        db.commit()
+    dec = month_payload(month="2026-12-01", revision=1)
+    submit_and_apply(db, user_id, dec)
 
-        new_monzo_id = uuid.uuid4()
-        jan = month_payload(month="2027-01-01", revision=1)
-        jan["accounts"].append({"id": str(new_monzo_id), "name": "Monzo", "kind": "savings"})
-        conflict_key = uuid.uuid4()
-        db.add(Command(id=conflict_key, user_id=user_id, type="month.save"))
-        db.commit()
+    new_monzo_id = uuid.uuid4()
+    jan = month_payload(month="2027-01-01", revision=1)
+    jan["accounts"].append({"id": str(new_monzo_id), "name": "Monzo", "kind": "savings"})
+    conflict_key = uuid.uuid4()
 
-    spec = JOBS["month.save"]
-    body = (
-        '{"action":"month.save","correlationId":"%s","userId":"%s","payload":%s,'
-        '"version":1,"timestamp":"2026-11-01T00:00:00Z"}'
-    ) % (conflict_key, user_id, json.dumps(jan))
+    command = submit_month_save(
+        db, user_id=user_id, idempotency_key=conflict_key, payload=MonthSavePayload.model_validate(jan)
+    )
+    db.commit()
 
-    assert process_message(session_factory, spec, body) is Disposition.DEAD_LETTER
-    with session_factory() as db:
-        command = db.get(Command, conflict_key)
-        assert command.status == "failed"
-        assert command.error == "AccountNameConflictError"
-        assert db.scalar(select(Account).where(Account.id == new_monzo_id)) is None
+    assert command.status == "failed"
+    assert command.error == "AccountNameConflictError"
+    assert db.scalar(select(Account).where(Account.id == new_monzo_id)) is None
 
 
 def test_removing_an_account_a_custom_field_still_defaults_to_does_not_crash_a_later_save(

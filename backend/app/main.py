@@ -1,5 +1,6 @@
+import asyncio
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import date
 
 import structlog
@@ -13,7 +14,6 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.logging import configure_logging
 from app.db import SessionLocal, get_db
-from app.jobs import JOBS
 from app.messaging.servicebus import TopicSender
 from app.models import Account, Command, Month, MonthBalance, MonthEntry, UserField
 from app.schemas.month import MonthSavePayload
@@ -30,11 +30,47 @@ from app.services.outbox import relay_outbox
 configure_logging()
 logger = structlog.get_logger()
 
+# Matches caj-relay's old `*/1 * * * *` cron cadence, which this loop replaces (see
+# `_relay_outbox_periodically`). A plain module constant rather than a Settings field so tests can
+# monkeypatch it down to make the loop tick fast, instead of a real test waiting on a real minute.
+_RELAY_SWEEP_INTERVAL_SECONDS = 60
+
+
+async def _relay_outbox_periodically() -> None:
+    """Safety net for `_relay_outbox_eagerly`, replacing caj-relay's scheduled Container App Job.
+
+    The API already relays eagerly right after a register/login response; this sweep only exists
+    to catch the rare case where that eager attempt is lost (e.g. the container restarting mid
+    -background-task before it runs). One bad tick must not kill the loop — the next tick, a
+    minute later, is the whole point of a safety net — so exceptions are logged and swallowed,
+    mirroring `_relay_outbox_eagerly`'s own handling.
+    """
+    while True:
+        await asyncio.sleep(_RELAY_SWEEP_INTERVAL_SECONDS)
+        db = SessionLocal()
+        try:
+            relay_outbox(db, TopicSender())
+        except Exception:
+            logger.exception("periodic_relay_failed")
+        finally:
+            db.close()
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info("starting_backend", app=settings.app_name, environment=settings.environment)
+    # Local dev ("inprocess") delivers synchronously after each response and has no broker to
+    # relay to at all; only "servicebus" mode needs this sweep, same gating as `_deliver_locally`.
+    relay_task = (
+        asyncio.create_task(_relay_outbox_periodically())
+        if settings.messaging_mode == "servicebus"
+        else None
+    )
     yield
+    if relay_task is not None:
+        relay_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await relay_task
     logger.info("stopping_backend", app=settings.app_name)
 
 
@@ -156,15 +192,19 @@ def refresh(payload: RefreshPayload) -> dict:
 def save_month(
     month: str,
     payload: MonthSavePayload,
-    background: BackgroundTasks,
     idempotency_key: uuid.UUID = Header(...),
     user_id: uuid.UUID = Depends(current_user_id),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Command: validate, record it with an outbox message, return 202. A job persists it."""
+    """Command: validate, apply and resolve it in this request's own transaction, return 202.
+
+    No outbox row, no job: `submit_month_save` does the whole thing synchronously, so by the
+    time this returns the command is already resolved (succeeded or failed) for the frontend's
+    first poll of `GET /api/commands/{id}` to see.
+    """
     if payload.month != _parse_month(month):
         raise api_error(422, "path month and body month differ")
-    if not JOBS["month.save"].enabled:
+    if not settings.feature_month_save_enabled:
         raise api_error(503, "Saving months is currently disabled")
 
     try:
@@ -174,7 +214,6 @@ def save_month(
     except PermissionError as exc:
         raise api_error(409, "Idempotency key already used") from exc
     db.commit()
-    _deliver_locally(background)
     return {"commandId": str(command.id), "status": command.status}
 
 

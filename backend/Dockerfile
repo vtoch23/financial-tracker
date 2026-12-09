@@ -14,4 +14,7 @@ COPY migrations ./migrations
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Migrate (blocking, advisory-lock-guarded against concurrent replicas; see
+# app/startup_migrate.py) before uvicorn starts, so the container never serves traffic against a
+# stale schema and a failed migration fails the container instead of silently starting anyway.
+CMD ["sh", "-c", "python -m app.startup_migrate && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
