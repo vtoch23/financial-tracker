@@ -161,6 +161,37 @@ class MonthBalance(Base):
     account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"), nullable=True)
 
 
+class MonthAccount(Base):
+    """One month's own snapshot of the accounts it was saved with.
+
+    `Account` is the live, global catalogue a user picks from when building the *current* or a
+    future draft month; once a month is saved, this table is what a GET of it reads from, so a
+    later rename, reorder, or removal of the global row — any of which can happen while editing a
+    later month — can never change what an already-saved month showed. `name`/`kind` are copied in
+    rather than read live through `account_id`, the same reason `MonthBalance` keeps its own
+    `label` rather than pointing at `UserField`: the identity this row names may not mean the same
+    thing, or exist at all, by the time someone looks at this month again.
+    """
+
+    __tablename__ = "month_accounts"
+    __table_args__ = (
+        UniqueConstraint("month_id", "account_id", name="uq_month_accounts_month_account"),
+        CheckConstraint(
+            "kind IN ('current','savings','credit','cash','investments','mortgage')",
+            name="ck_month_accounts_kind",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    month_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("months.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="current")
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
 class UserField(Base):
     """The user's own field definitions, used to pre-populate new months."""
 

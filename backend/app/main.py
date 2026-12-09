@@ -15,7 +15,7 @@ from app.config import settings
 from app.core.logging import configure_logging
 from app.db import SessionLocal, get_db
 from app.messaging.servicebus import TopicSender
-from app.models import Account, Command, Month, MonthBalance, MonthEntry, UserField
+from app.models import Command, Month, MonthAccount, MonthBalance, MonthEntry, UserField
 from app.schemas.month import MonthSavePayload
 from app.services.auth import (
     authenticate_user,
@@ -260,7 +260,9 @@ def get_month(
     )
     balances = db.scalars(select(MonthBalance).where(MonthBalance.month_id == row.id))
     accounts = db.scalars(
-        select(Account).where(Account.user_id == user_id).order_by(Account.position, Account.name)
+        select(MonthAccount)
+        .where(MonthAccount.month_id == row.id)
+        .order_by(MonthAccount.position)
     )
     fields = db.scalars(
         select(UserField)
@@ -278,7 +280,9 @@ def get_month(
         "totals": _totals(row),
         "accounts": [
             {
-                "id": str(a.id),
+                # The account's own id, not this row's: `MonthAccount.id` is this snapshot row's
+                # own primary key, never surfaced on the wire.
+                "id": str(a.account_id),
                 "name": a.name,
                 "kind": a.kind,
             }

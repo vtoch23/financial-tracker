@@ -883,6 +883,35 @@ describe('shiftLaterMonths', () => {
     expect(decEntry!.amount).toBe(0);
   });
 
+  it("does not duplicate an account the later month already has under a different id but the same name", () => {
+    const NEW_ACCOUNT = 'nest';
+    const NEW_POT = depositBalanceKey(NEW_ACCOUNT);
+    const before = { ...month, month: '2026-11' }; // `nest` does not exist yet
+    const after: MonthState = {
+      ...before,
+      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Nest egg', kind: 'savings' }],
+      entries: [...before.entries, transfer(NEW_ACCOUNT, 0, MAIN, NEW_POT)],
+      balances: [...before.balances, { key: NEW_POT, label: 'Nest egg', base: 250, baseManual: true, annualRate: 0 }],
+    };
+    // December was already saved with the same account under its own, older id — a historical
+    // case-variant duplicate like "Barclays Savings" vs "Barclays savings" is how this really
+    // happens, matched here by name (trimmed, case-insensitive) rather than exact id.
+    const OLD_ACCOUNT = 'nest-old';
+    const december = {
+      ...structuredClone(month),
+      month: '2026-12',
+      accounts: [...structuredClone(month).accounts, { id: OLD_ACCOUNT, name: 'nest egg', kind: 'savings' as const }],
+    };
+
+    shiftLaterMonths([december], before, after);
+
+    // December's own account row stays exactly as it was: no second copy of the same account
+    // appears just because it arrived in `after` under a new id.
+    expect(december.accounts.filter((a) => a.name.trim().toLowerCase() === 'nest egg').length).toBe(1);
+    expect(december.accounts.some((a) => a.id === NEW_ACCOUNT)).toBe(false);
+    expect(december.accounts.find((a) => a.id === OLD_ACCOUNT)).toEqual({ id: OLD_ACCOUNT, name: 'nest egg', kind: 'savings' });
+  });
+
   it("shifts a reducing pot (a credit-kind account) the opposite way to the payment", () => {
     const before = { ...month, month: '2026-12' };
     const after: MonthState = {
@@ -1156,6 +1185,20 @@ describe('copy previous month', () => {
 
     expect(current.accounts.some((a) => a.id === 'savings-account')).toBeTrue();
     expect(current.entries.find((e) => e.key === 'savings')!.accountId).toBe('savings-account');
+  });
+
+  it('does not duplicate an account that only differs by a freshly-minted id, matching on name instead', () => {
+    // A brand new month skeleton mints its own id for its default account (createEmptyMonth);
+    // "last" has the same account under the id it has carried for real, since every other month.
+    const current = emptied();
+    current.accounts = [{ id: 'fresh-main-id', name: 'Main account', kind: 'current' }, ...current.accounts.filter((a) => a.id !== MAIN)];
+    for (const e of current.entries) if (e.accountId === MAIN) e.accountId = 'fresh-main-id';
+
+    fillFromMonth(current, previous());
+
+    expect(current.accounts.filter((a) => a.name === 'Main account').length).toBe(1);
+    expect(current.accounts.some((a) => a.id === 'fresh-main-id')).toBeFalse();
+    expect(current.entries.find((e) => e.key === 'main_income')!.accountId).toBe(MAIN);
   });
 
   it('is a full resync, not a merge: drops a line only this month has, but leaves the carried balances alone', () => {

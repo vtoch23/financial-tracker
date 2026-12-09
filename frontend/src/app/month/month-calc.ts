@@ -567,8 +567,18 @@ function seedNewPots(later: MonthState[], before: MonthState, after: MonthState)
       // The account itself travels with its pot: each month's own `accounts` is what the account
       // cards render from, so a brand new account seeded into an already-saved later month is
       // invisible there — its entry and balance exist, but nothing on screen shows them — unless
-      // the account row comes along too.
-      if (owningAccount && !month.accounts.some((a) => a.id === owningAccount.id)) {
+      // the account row comes along too. `month` may already hold this same account under a
+      // different id (see the matching fallback in `fillFromMonth`, e.g. a historical
+      // case-variant duplicate), matched by name (trimmed, case-insensitive) as well as id — that
+      // row is left exactly as `month` already has it, since it is that month's own and
+      // authoritative, not `after`'s to overwrite.
+      const hasOwningAccount = owningAccount
+        ? month.accounts.some(
+            (a) =>
+              a.id === owningAccount.id || a.name.trim().toLowerCase() === owningAccount.name.trim().toLowerCase(),
+          )
+        : false;
+      if (owningAccount && !hasOwningAccount) {
         month.accounts.push({ ...owningAccount });
       }
       month.balances.push({
@@ -637,10 +647,19 @@ export function applyLayout(target: MonthState, source: MonthState): void {
  * balances are untouched: those are carried in from the month before `target`, not from `source`.
  */
 export function fillFromMonth(target: MonthState, source: MonthState): void {
-  // Any account `source` uses that `target` lacks, so every copied line has somewhere to sit.
-  const accounts = new Set(target.accounts.map((a) => a.id));
+  // Any account `source` uses that `target` lacks, so every copied line has somewhere to sit. A
+  // freshly-built month skeleton mints its own id for its default account (see createEmptyMonth),
+  // so a same-named account `target` already has is that account under a different id, not a
+  // second one — matched by name (trimmed, case-insensitive) as well as id, so this does not go
+  // planting a duplicate "Main account" card. The match adopts `source`'s id, since the entries
+  // copied in below are `source`'s and so already point at it.
+  const ids = new Set(target.accounts.map((a) => a.id));
+  const byName = new Map(target.accounts.map((a) => [a.name.trim().toLowerCase(), a]));
   for (const account of source.accounts) {
-    if (!accounts.has(account.id)) target.accounts.push({ ...account });
+    if (ids.has(account.id)) continue;
+    const existing = byName.get(account.name.trim().toLowerCase());
+    if (existing) Object.assign(existing, account);
+    else target.accounts.push({ ...account });
   }
   target.entries = source.entries.map((e) => ({ ...e }));
 }

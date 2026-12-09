@@ -189,6 +189,40 @@ def test_get_month_returns_404_when_not_saved(client) -> None:
     assert client.get("/api/months/2026-11", headers=auth(client)).status_code == 404
 
 
+def test_get_month_returns_its_own_frozen_accounts_not_the_live_catalogue(client) -> None:
+    """The reported bug (FIT-16): GET used to read the *live* global account list, so removing an
+    account from a later month's layout made it vanish from an earlier, already-saved month's
+    response too. November's own saved snapshot must still show "Monzo" after December's save
+    drops it — and the JSON shape (`id`/`name`/`kind`, in array order) is unchanged."""
+    headers = auth(client)
+    monzo_id = str(uuid.uuid4())
+    november = month_payload()
+    november["accounts"].append({"id": monzo_id, "name": "Monzo", "kind": "current"})
+    client.post(
+        "/api/months/2026-11/save",
+        json=november,
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+
+    december = month_payload(month="2026-12-01", revision=1)  # Monzo dropped from the layout
+    client.post(
+        "/api/months/2026-12/save",
+        json=december,
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+
+    nov_accounts = client.get("/api/months/2026-11", headers=headers).json()["accounts"]
+    assert {a["id"] for a in nov_accounts} == {a["id"] for a in november["accounts"]}
+    assert all(set(a) == {"id", "name", "kind"} for a in nov_accounts)  # shape unchanged
+    assert any(
+        a["id"] == monzo_id and a["name"] == "Monzo" and a["kind"] == "current"
+        for a in nov_accounts
+    )
+
+    dec_accounts = client.get("/api/months/2026-12", headers=headers).json()["accounts"]
+    assert all(a["id"] != monzo_id for a in dec_accounts)  # December never had it
+
+
 def test_refresh_issues_new_tokens(client) -> None:
     tokens = client.post("/api/auth/register", json=CREDS).json()
     ok = client.post("/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
