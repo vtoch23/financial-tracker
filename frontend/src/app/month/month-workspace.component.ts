@@ -4,7 +4,8 @@ import { FormsModule } from '@angular/forms';
 import { ActionService } from '../core/services/action.service';
 import { ConfirmDialogComponent } from './confirm-dialog.component';
 import { InfoDialogComponent } from './info-dialog.component';
-import { MonthOption, MonthPickerDropdownComponent } from './month-picker-dropdown.component';
+import { MobileNavComponent } from './mobile-nav.component';
+import { MonthOption } from './month-picker-dropdown.component';
 import { SaveStatusPopoverComponent } from './save-status-popover.component';
 import {
   MonthTotals,
@@ -143,7 +144,7 @@ class DragReorder<TId> {
     InfoDialogComponent,
     OverviewDialogComponent,
     SaveStatusPopoverComponent,
-    MonthPickerDropdownComponent,
+    MobileNavComponent,
   ],
   template: `
     <main class="mx-auto max-w-[1920px] px-4 py-4 sm:px-6 lg:px-8">
@@ -154,45 +155,26 @@ class DragReorder<TId> {
         </div>
       </header>
 
-      <!-- Pinned below app-root's own <nav> (the "Finance" logo + sign-in/sign-out panel), right
-           edge matching main's own mx-auto/max-w/px, so it stays reachable while the page under it
-           scrolls. Plain "sticky" can't do this: sticky is bounded by its containing block, and
-           that block here would be the header above, which (unlike the accounts-grid aside further
-           down, whose sibling column spans the full page) is only ever one row tall — the row
-           would scroll away with it after a few pixels, so this uses "fixed" instead.
-           The top offset isn't a round Tailwind step: <nav> is itself in normal flow (not fixed),
-           so at scroll position 0 it sits above everything, and its own flex-wrap row (logo +
-           auth-panel's email/password form) wraps onto more lines the narrower the screen gets,
-           signed out most of all — a logged-out form is wider than the signed-in "email + Sign
-           out" line, so it wraps first. Measured nav height, signed out, with a headless browser:
-           173px below 640px wide, 93px from 640–767px, 57px from 768px up (signed in is shorter at
-           every width, so it never needs more clearance than this). Each offset below is that
-           height plus the app's usual 16px gap. It sits below the save-status popover's z-40: the
-           popover's own offsets are tuned to clear this row in turn — see that component. -->
-      <div class="pointer-events-none fixed inset-x-0 top-[189px] z-30 mx-auto flex max-w-[1920px] justify-end px-4 sm:top-[109px] sm:px-6 md:top-[73px] lg:px-8">
-        <div class="pointer-events-auto flex flex-wrap items-center justify-end gap-2 rounded-2xl border border-slate-200 bg-white/95 p-1.5 shadow-md backdrop-blur-sm">
-        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50" [disabled]="!canGoBack" (click)="copyFromPreviousMonth()" title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.">
-          <span aria-hidden="true">←</span> Copy previous month
-        </button>
-        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-white" [disabled]="!hasAmounts" (click)="clearAll()" title="Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month's figure. Nothing is saved until you press Save month.">
-          Clear all
-        </button>
-        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 text-xs font-bold text-rose-700 shadow-sm hover:bg-rose-50" (click)="requestReset()" title="Wipes this month back to a brand-new one — every account, income and expense box gone, replaced with the defaults a new month starts with — and saves that straight away, deleting what this month held in the database. This cannot be undone with Discard.">
-          Reset month
-        </button>
-        <button type="button" class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100" (click)="openOverview()" title="Opens six months of totals side by side, with arrows to scroll a month at a time.">
-          6 months overview
-        </button>
-        <button type="button" class="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-white text-base font-black italic text-indigo-700 shadow-sm hover:bg-slate-100" (click)="infoOpen = true" title="How this works: saving, months, accounts, expenses and totals" aria-label="How this works">
-          i
-        </button>
-        <div class="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
-          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoBack" (click)="previousMonth()" title="Go to the month before this one (left arrow key). Save or discard your changes first." aria-label="Previous month">←</button>
-          <app-month-picker-dropdown [label]="label" [currentKey]="currentKeyView" [months]="savedMonthOptions" (pick)="pickMonth($event)" />
-          <button type="button" class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30" [disabled]="!canGoForward" (click)="nextMonth()" title="Go to the month after this one (right arrow key). Save or discard your changes first." aria-label="Next month">→</button>
-        </div>
-        </div>
-      </div>
+      <!-- The toolbar itself (copy previous month, clear all, reset, overview, info, month picker,
+           plus — below md — the quick-nav jump buttons it mounts in its own row 1) lives in
+           app-mobile-nav — see that component's doc comment for the md+ fixed row vs. the sticky
+           two-row mobile layout. -->
+      <app-mobile-nav
+        [label]="label"
+        [currentKeyView]="currentKeyView"
+        [savedMonthOptions]="savedMonthOptions"
+        [canGoBack]="canGoBack"
+        [canGoForward]="canGoForward"
+        [hasAmounts]="hasAmounts"
+        (copyPreviousMonth)="copyFromPreviousMonth()"
+        (clearAll)="clearAll()"
+        (requestReset)="requestReset()"
+        (openOverview)="openOverview()"
+        (openInfo)="infoOpen = true"
+        (previousMonth)="previousMonth()"
+        (nextMonth)="nextMonth()"
+        (pickMonth)="pickMonth($event)"
+      />
 
       <app-save-status-popover
         [dirty]="dirty"
@@ -315,7 +297,7 @@ class DragReorder<TId> {
             </div>
 
               <aside class="w-full sm:sticky sm:top-4 sm:w-72 sm:shrink-0">
-                <section class="overflow-hidden rounded-2xl border border-indigo-200 bg-indigo-50/60 shadow-md" aria-label="Monthly total pots">
+                <section id="totals-heading" class="overflow-hidden rounded-2xl border border-indigo-200 bg-indigo-50/60 shadow-md" aria-label="Monthly total pots">
                   <div class="border-b border-indigo-200 px-3 py-2"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-indigo-500">Monthly total pots</p></div>
                   <dl class="px-3 pb-2.5">
                     <div class="divide-y divide-slate-100">
@@ -488,17 +470,17 @@ class DragReorder<TId> {
 
                   @if (isSpendingAccount(account)) {
                   <dl class="mt-1.5 grid grid-cols-4 gap-2 border-t border-slate-100 pt-1.5 text-center">
-                    <div [attr.title]="inOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-sm font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id)) }}</dd></div>
-                    <div title="This account's own expense lines this month, plus anything moved on via Deposit to a savings, investments, credit or mortgage account — not including a Deposit to another current or cash account, which is just money moved."><dt class="text-[10px] font-bold uppercase text-slate-400">Expenses</dt><dd class="text-sm font-black text-slate-900" data-testid="account-expenses">{{ money(expensesOf(account.id)) }}</dd></div>
-                    <div [attr.title]="outOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Total out</dt><dd class="text-sm font-black text-slate-900" data-testid="account-out">{{ money(accountTotals(account.id).outgoingPence) }}</dd></div>
-                    <div [attr.title]="remainingOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Remaining</dt><dd class="text-sm font-black" [class]="remainingOf(account.id) < 0 ? 'text-rose-600' : 'text-slate-900'" data-testid="account-remaining">{{ money(remainingOf(account.id)) }}</dd></div>
+                    <div [attr.title]="inOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">In</dt><dd class="text-xs font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id)) }}</dd></div>
+                    <div title="This account's own expense lines this month, plus anything moved on via Deposit to a savings, investments, credit or mortgage account — not including a Deposit to another current or cash account, which is just money moved."><dt class="text-[10px] font-bold uppercase text-slate-400">Expenses</dt><dd class="text-xs font-black text-slate-900" data-testid="account-expenses">{{ money(expensesOf(account.id)) }}</dd></div>
+                    <div [attr.title]="outOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Total out</dt><dd class="text-xs font-black text-slate-900" data-testid="account-out">{{ money(accountTotals(account.id).outgoingPence) }}</dd></div>
+                    <div [attr.title]="remainingOfHint(account)"><dt class="text-[10px] font-bold uppercase text-slate-400">Remaining</dt><dd class="text-xs font-black" [class]="remainingOf(account.id) < 0 ? 'text-rose-600' : 'text-slate-900'" data-testid="account-remaining">{{ money(remainingOf(account.id)) }}</dd></div>
                   </dl>
                   }
 
                   @if (!isSpendingAccount(account)) {
                   <div class="mt-1.5 flex items-center justify-between border-t border-slate-100 pt-1.5" [attr.title]="'How much this month’s Deposit lines moved into ' + account.name + ' — its starting balance isn’t counted here.'">
                     <dt class="text-[10px] font-bold uppercase text-slate-400">Total in this month</dt>
-                    <dd class="text-sm font-black text-emerald-700" data-testid="account-deposit-total">{{ money(accountTotals(account.id).transferInPence) }}</dd>
+                    <dd class="text-xs font-black text-emerald-700" data-testid="account-deposit-total">{{ money(accountTotals(account.id).transferInPence) }}</dd>
                   </div>
                   }
           </article>
