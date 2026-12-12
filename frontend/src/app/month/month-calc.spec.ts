@@ -1979,7 +1979,7 @@ describe("pocket money remaining agrees with every spending account's own Remain
 describe('a brand new month', () => {
   it('starts with the default income boxes, no expenses and no pots', () => {
     const fresh = createEmptyMonth('2026-11');
-    expect(fresh.entries.map((e) => e.key)).toEqual(['main_income', 'additional_income', 'refunds']);
+    expect(fresh.entries.map((e) => e.key)).toEqual(['main_income', 'additional_income']);
     expect(fresh.balances).toEqual([]);
   });
 });

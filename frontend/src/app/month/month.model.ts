@@ -194,8 +194,8 @@ export function customKey(): string {
 export const MORTGAGE_DEFAULT_RATE = 2.91;
 
 /**
- * A brand new month: the main income box plus two starter income boxes (additional income,
- * refunds) that the user can rename or delete, no expenses and no pots — every expense is a
+ * A brand new month: the main income box plus one starter income box (additional income)
+ * that the user can rename or delete, no expenses and no pots — every expense is a
  * custom field the user adds themselves with "+ Expense", and a pot only exists once an account
  * creates one for itself or the user makes one with "Create a pot".
  */
@@ -208,7 +208,6 @@ export function createEmptyMonth(month: string): MonthState {
     entries: [
       { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
       { kind: 'income', key: 'additional_income', label: 'Additional income', amount: 0, accountId: main.id, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-      { kind: 'income', key: 'refunds', label: 'Refunds', amount: 0, accountId: main.id, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
     ],
     balances: [],
   };
