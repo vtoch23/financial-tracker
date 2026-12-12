@@ -487,6 +487,16 @@ class DragReorder<TId> {
         </ng-template>
       </div>
 
+      <button
+        type="button"
+        class="fixed bottom-4 right-4 z-50 flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/70 px-3 py-2 text-xs font-bold text-slate-600 opacity-60 shadow-md backdrop-blur-sm hover:opacity-100 md:hidden"
+        (click)="scrollToTop()"
+        aria-label="Back to top"
+        title="Back to top"
+      >
+        <span aria-hidden="true">↑</span> Back to top
+      </button>
+
       @if (overviewOpen) {
         <app-overview-dialog
           [columns]="overviewColumns"
@@ -1700,6 +1710,10 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   protected nextMonth(): void {
     this.goTo(shiftMonth(this.currentKey, 1), this.canGoForward);
+  }
+
+  protected scrollToTop(): void {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   private goTo(key: string, allowed: boolean): void {
