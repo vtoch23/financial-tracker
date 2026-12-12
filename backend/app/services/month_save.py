@@ -24,7 +24,7 @@ from datetime import UTC, date, datetime
 
 import structlog
 from pydantic import ValidationError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -185,6 +185,13 @@ def apply_month_save(
             )
         )
 
+    # What this month's own layout named before this save, captured before the delete-then-insert
+    # below overwrites it — the difference against what the incoming payload names is what just
+    # got deleted, and is what `_remove_deleted_accounts_from_later_months` needs to chase forward.
+    previous_account_ids = set(
+        db.scalars(select(MonthAccount.account_id).where(MonthAccount.month_id == month.id))
+    )
+
     # Unconditional delete-then-insert, same as the entries/balances above: this only ever writes
     # month.id, the month actually being saved, so it is what freezes this month's own layout
     # against a later edit anywhere else (see `MonthAccount`'s docstring).
@@ -199,6 +206,7 @@ def apply_month_save(
                 position=incoming.position,
             )
         )
+    removed_account_ids = previous_account_ids - {incoming.id for incoming in command.accounts}
 
     if previous_finals is not None:
         new_rates = {b.key: b.annual_rate_bp for b in command.balances}
@@ -209,6 +217,10 @@ def apply_month_save(
     # Run regardless of whether anything just changed: it repairs a gap left by an older bug or a
     # save that landed out of order, the same way it seeds a pot genuinely new this time.
     _seed_new_pots_into_later_months(db, user_id, command.month, totals.balances_final, command)
+    # Forward-only, like the two calls above, and reaching every later month regardless of status
+    # for the same reason: an account dropped from this month's own layout must disappear from
+    # every month after it, not just whatever draft `_carry_forward` rewrites next.
+    _remove_deleted_accounts_from_later_months(db, user_id, command.month, removed_account_ids)
     _carry_forward(db, user_id, command, totals.balances_final)
     _sync_user_fields(db, user_id, command)
 
@@ -326,6 +338,17 @@ def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload)
     first pass moves every touched account out of the way with a name nothing real would collide
     with, and flushes so the database has seen it; the second pass then gives every row its real
     name, by which point nothing still holds a name this payload wants to reuse.
+
+    An incoming id matching no existing row is also checked by name, trimmed and case-folded the
+    same way the frontend already dedupes on copy/seed (`fillFromMonth`/`seedNewPots` in
+    month-calc.ts): `uq_accounts_user_name` only ever catches an exact-string clash, so two
+    accounts minted independently — typically two drafts, neither yet saved, each giving the
+    "same" account its own client-generated id — that differ only by case or stray whitespace
+    would otherwise both reach the database as permanent, separate rows. A match found this way is
+    merged onto the existing row rather than ever given one of its own, and the incoming id is
+    rewritten in place to the id it was merged onto, so every later use of `command.accounts` in
+    this save (this month's own `MonthAccount` rows, carrying into next month's draft, ...) already
+    sees the single surviving id.
     """
     keep_ids = {incoming.id for incoming in command.accounts}
     _delete_unreferenced_accounts(db, user_id, keep_ids)
@@ -343,15 +366,33 @@ def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload)
         raise AccountNameConflictError(", ".join(conflicts))
 
     accounts: dict[uuid.UUID, Account] = {}
+    # Folded name -> the Account row that already claims it, built up as we go so a second
+    # duplicate arriving in this very save (not just an earlier one already in the database) is
+    # also caught, not only the first.
+    by_folded_name: dict[str, Account] = {}
     for incoming in command.accounts:
         account = db.get(Account, incoming.id)
         if account is None:
-            account = Account(id=incoming.id, user_id=user_id, name=_placeholder_name(incoming.id))
-            db.add(account)
+            folded = incoming.name.strip().lower()
+            match = by_folded_name.get(folded) or db.scalar(
+                select(Account).where(
+                    Account.user_id == user_id,
+                    func.lower(func.trim(Account.name)) == folded,
+                )
+            )
+            if match is not None:
+                account = match
+                incoming.id = match.id
+            else:
+                account = Account(
+                    id=incoming.id, user_id=user_id, name=_placeholder_name(incoming.id)
+                )
+                db.add(account)
         elif account.user_id != user_id:
             raise AccountOwnershipError(str(incoming.id))
         else:
             account.name = _placeholder_name(incoming.id)
+        by_folded_name[incoming.name.strip().lower()] = account
         accounts[incoming.id] = account
     db.flush()
 
@@ -525,6 +566,36 @@ def _seed_new_pots_into_later_months(
         for key in new_finals:
             if key in by_key:
                 running_base[key] = by_key[key].final_pence
+
+
+def _remove_deleted_accounts_from_later_months(
+    db: Session,
+    user_id: uuid.UUID,
+    saved_month: date,
+    removed_account_ids: set[uuid.UUID],
+) -> None:
+    """An account dropped from this month's own layout must disappear from every month after it
+    too — saved or still a draft, same reach as `_shift_later_months`/`_seed_new_pots_into_later_
+    months` ("every later saved month, not just the next one"), extended to drafts beyond the very
+    next one as well. `_carry_forward` already rewrites the next draft's whole layout from this
+    save's own `command.accounts`, so it never carries a removed account into that one either, but
+    it stops there (and not at all once that next month is itself already saved) — this is what
+    reaches past it.
+
+    Surgical, on purpose: only the given `account_id`s' own rows in each later month's own
+    `MonthAccount` snapshot go. Nothing else about an already-saved later month — its entries, its
+    balances, its own totals — is touched, so it stays frozen in every other way.
+    """
+    if not removed_account_ids:
+        return
+    db.execute(
+        delete(MonthAccount).where(
+            MonthAccount.account_id.in_(removed_account_ids),
+            MonthAccount.month_id.in_(
+                select(Month.id).where(Month.user_id == user_id, Month.month > saved_month)
+            ),
+        )
+    )
 
 
 def _next_month(month: date) -> date:

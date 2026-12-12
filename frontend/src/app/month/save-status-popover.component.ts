@@ -1,16 +1,25 @@
 import { Component, EventEmitter, Input, Output } from '@angular/core';
 
 /**
- * Save status is fixed to the top-center of the viewport, staggered down at narrower widths to
- * clear the header's button row, which is itself `fixed` at the top-right below app-root's <nav>
- * and wraps onto more lines the narrower it gets. None of the four offsets below are round
- * Tailwind steps: they are that row's measured bottom edge (itself stacked under <nav>, which
- * also wraps) plus the app's usual 16px gap, taken from a headless-browser pass across widths —
- * 421px below 640px wide, 237px from 640–767px, 201px from 768–1023px, 149px from 1024px up. Both
- * elements are permanently on screen together (not just briefly overlapping at the top of an
- * unscrolled page), so re-measure both this and the button row's own position together if either
- * one's content changes, including a change to this component's own markup — its rendered height
- * is part of what those offsets were measured against.
+ * Save status is fixed to the top-center of the viewport, staggered down to clear whatever sits
+ * above it, which differs below vs. at-and-above `md`:
+ *
+ * - At `md` and up, `app-mobile-nav`'s own row is still `fixed` there (unchanged by the mobile
+ *   restructure below `md` — see that component's doc comment), wrapping onto two lines at `md`
+ *   and one at `lg`. `md:top-[201px]` and `lg:top-[149px]` are that row's measured bottom edge
+ *   plus the app's usual 16px gap and are unaffected by anything here.
+ * - Below `md`, `app-mobile-nav`'s toolbar is no longer `fixed` — it's `sticky`, in normal flow
+ *   directly under the page title. This popover stays `fixed` rather than following suit, since it
+ *   needs to stay reachable regardless of scroll position, not just while the toolbar's row is (the
+ *   toolbar only needs to be visible once stuck; at scroll position 0, before anything has stuck,
+ *   this popover still has to clear app-root's own <nav>, the page title, and the toolbar all
+ *   stacked above it in flow). `top-[421px]` and `sm:top-[305px]` are the worst-case (narrowest
+ *   width in each range, where the <nav> auth form and the toolbar's quick-nav pill wrap the most)
+ *   measured bottom edge of that stack, plus the usual 16px gap, taken from a headless-browser pass
+ *   at 320px and 640px wide.
+ *
+ * None of the four offsets are round Tailwind steps for this reason. Re-measure whichever tier is
+ * affected if `app-mobile-nav`'s markup, app-root's <nav>, or the page title block changes height.
  *
  * It only renders while `dirty` is true, so it never lingers showing a "Saved" confirmation — it
  * simply vanishes the instant a save succeeds. No popover any more: "Save month" is a direct
@@ -24,7 +33,7 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
   standalone: true,
   template: `
     @if (dirty) {
-      <div class="fixed left-1/2 top-[421px] z-40 flex -translate-x-1/2 flex-col items-center gap-1 sm:top-[237px] md:top-[201px] lg:top-[149px]">
+      <div class="fixed left-1/2 top-[421px] z-40 flex -translate-x-1/2 flex-col items-center gap-1 sm:top-[305px] md:top-[201px] lg:top-[149px]">
         <div class="flex items-center gap-1 rounded-full border px-1.5 py-1.5 shadow-md" [class]="wrapClass">
           <button
             type="button"

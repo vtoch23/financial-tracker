@@ -446,20 +446,63 @@ def test_removing_an_account_still_used_by_an_earlier_month_keeps_its_row(db) ->
     assert db.get(Account, monzo_id) is not None  # November's history still needs it
 
 
+def test_an_account_minted_twice_with_the_same_name_merges_instead_of_duplicating(db) -> None:
+    """The reported bug: two accounts, created independently (e.g. two unsaved drafts/tabs) with
+    distinct client-generated ids but the same name once trimmed and case-folded, must merge into
+    one `Account`/`MonthAccount` row rather than ever reaching the database as two. The exact
+    duplicate name case is already caught by `uq_accounts_user_name` (see
+    `test_reusing_an_orphaned_accounts_name_for_a_different_account_fails_cleanly`); this is the
+    gap it leaves — differing only by case or stray whitespace, which collides for nobody at the
+    database level and nothing in the exact-name conflict check either."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+    november = month_payload()
+    november["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    # December, a second draft that never knew about November's Monzo, mints its own id for what
+    # is, once folded, the very same account.
+    other_monzo_id = uuid.uuid4()
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append({"id": str(other_monzo_id), "name": " monzo ", "kind": "savings"})
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    assert count(db, Account) == 3  # MAIN, CREDIT, and one merged Monzo — not four
+    assert db.get(Account, other_monzo_id) is None  # no second row was ever created
+    monzo = db.get(Account, monzo_id)
+    assert monzo is not None
+    assert (monzo.name, monzo.kind) == (" monzo ", "savings")  # December's save won the fields
+
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    dec_account = db.scalar(
+        select(MonthAccount).where(
+            MonthAccount.month_id == dec_row.id, MonthAccount.account_id == monzo_id
+        )
+    )
+    assert dec_account is not None  # December's own layout points at the merged, surviving id
+
+
 def _month_account_names(db, month_id) -> set[str]:
     return set(
         db.scalars(select(MonthAccount.name).where(MonthAccount.month_id == month_id))
     )
 
 
-def test_deleting_an_account_only_affects_the_month_being_saved_and_later_drafts(db) -> None:
-    """The reported bug (FIT-16): removing an account from one month's layout must only ever
-    affect the month being saved and whatever not-yet-saved draft comes after it — never a month
-    that is already saved, earlier or later. November (N) saves with Monzo; December (N+1) carries
-    it forward and is saved; December is then resaved without Monzo. November's own frozen layout
-    must still show Monzo, December's own save (which just dropped it) must not, and January
-    (N+2, the draft `_carry_forward` rewrites when December saves) must also have lost it — it is
-    December's save, not November's, that rewrites January's draft."""
+def test_deleting_an_account_reaches_every_later_month_including_ones_already_saved(db) -> None:
+    """FIT-16 originally stopped a deletion at the next already-saved month, treating an account
+    removal as `_carry_forward`'s business alone. The user has since confirmed the opposite is
+    wanted, mirroring how `_shift_later_months`/`_seed_new_pots_into_later_months` already reach
+    every later saved month, not just the next one: removing an account from one month's own
+    layout must propagate forward through every month after it — saved or still a draft — and
+    never touch an earlier one. November (N) saves with Monzo; December (N+1) carries it forward
+    and is itself saved with it; January (N+2) is saved too, still with Monzo. December is then
+    resaved without Monzo. November's own frozen layout must still show Monzo (deletion is
+    forward-only), December's own save (which just dropped it) must not, and January — already
+    saved, so the old `_carry_forward` early-return would have left it alone — must lose it too."""
     user_id = make_user(db)
     monzo_id = uuid.uuid4()
     november = month_payload()
@@ -474,6 +517,14 @@ def test_deleting_an_account_only_affects_the_month_being_saved_and_later_drafts
     apply_month_save(db, message_id=key, user_id=user_id, payload=december)
     db.commit()
 
+    # January exists as a draft (carried forward by December's save, Monzo included) and is here
+    # explicitly saved too, so it is no longer just a draft `_carry_forward` could still rewrite.
+    january = month_payload(month="2027-01-01", revision=1)
+    january["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, january)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=january)
+    db.commit()
+
     # December is resaved without Monzo, at a bumped revision.
     december_without_monzo = month_payload(month="2026-12-01", revision=2)
     key = submit_and_apply(db, user_id, december_without_monzo)
@@ -486,7 +537,55 @@ def test_deleting_an_account_only_affects_the_month_being_saved_and_later_drafts
 
     assert "Monzo" in _month_account_names(db, nov_row.id)  # November is never touched
     assert "Monzo" not in _month_account_names(db, dec_row.id)  # December's own save removed it
-    assert "Monzo" not in _month_account_names(db, jan_row.id)  # rewritten by December's save
+    assert jan_row.status == "saved"
+    assert "Monzo" not in _month_account_names(db, jan_row.id)  # reaches an already-saved month
+
+
+def test_removing_an_account_reaches_a_month_two_saves_ahead_but_never_an_earlier_one(db) -> None:
+    """The same forward-only reach as `test_a_brand_new_account_pot_also_reaches_an_already_saved_
+    later_month`, but for removing an account rather than adding a pot: January, two months ahead
+    of the November save that drops Monzo and already saved itself, must lose it too, while
+    October — saved before November, and never touched by anything after it — keeps it."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+
+    october = month_payload(month="2026-10-01", revision=1)
+    october["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, october)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=october)
+    db.commit()
+
+    november = month_payload(month="2026-11-01", revision=1)
+    november["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    january = month_payload(month="2027-01-01", revision=1)
+    january["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, january)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=january)
+    db.commit()
+
+    # November is resaved, two months ahead of January, dropping Monzo.
+    november_without_monzo = month_payload(month="2026-11-01", revision=2)
+    key = submit_and_apply(db, user_id, november_without_monzo)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november_without_monzo)
+    db.commit()
+
+    oct_row = db.scalar(select(Month).where(Month.month == date(2026, 10, 1)))
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    jan_row = db.scalar(select(Month).where(Month.month == date(2027, 1, 1)))
+
+    assert "Monzo" in _month_account_names(db, oct_row.id)  # earlier month, never touched
+    assert dec_row.status == "saved" and "Monzo" not in _month_account_names(db, dec_row.id)
+    assert jan_row.status == "saved" and "Monzo" not in _month_account_names(db, jan_row.id)
 
 
 def test_reusing_an_orphaned_accounts_name_for_a_different_account_fails_cleanly(db) -> None:
