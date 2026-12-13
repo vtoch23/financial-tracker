@@ -21,7 +21,7 @@ import { InfoHintComponent } from './info-hint.component';
         [attr.aria-label]="heading"
         (click)="$event.stopPropagation()"
       >
-        <app-info-hint [texts]="['Close this window (Esc)']" />
+        <app-info-hint [groups]="[{ label: 'Close', items: ['Close this window (Esc)'] }]" />
         <header class="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
           <h2 class="text-sm font-black text-slate-900">{{ heading }}</h2>
           <button

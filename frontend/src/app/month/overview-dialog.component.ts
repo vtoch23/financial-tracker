@@ -43,9 +43,9 @@ export interface OverviewRow {
     <app-dialog heading="6 months overview" width="max-w-6xl" (close)="close.emit()">
       <div class="relative flex items-start gap-2">
         <app-info-hint
-          [texts]="[
-            'Scroll back a month: the month before joins on the left and the last column drops off',
-            'Scroll on a month: the next month joins on the right and the first column drops off',
+          [groups]="[
+            { label: 'Show the earlier month', items: ['Scroll back a month: the month before joins on the left and the last column drops off'] },
+            { label: 'Show the next month', items: ['Scroll on a month: the next month joins on the right and the first column drops off'] },
           ]"
         />
         <button
