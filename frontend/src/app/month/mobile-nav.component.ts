@@ -50,7 +50,7 @@ import { QuickNavComponent } from './quick-nav.component';
          widths, and being fixed it reserves no space for that second line, so it floats on top of
          whatever renders after it — see the sticky block below, which now covers that range too. -->
     <div class="pointer-events-none fixed inset-x-0 top-[73px] z-30 mx-auto hidden max-w-[1920px] justify-end px-4 sm:px-6 lg:flex lg:px-8">
-      <div class="relative flex flex-wrap items-center justify-end gap-2 rounded-2xl border border-slate-200 bg-white/95 p-1.5 shadow-md backdrop-blur-sm">
+      <div class="pointer-events-auto relative flex flex-wrap items-center justify-end gap-2 rounded-2xl border border-slate-200 bg-white/95 p-1.5 shadow-md backdrop-blur-sm">
         <app-info-hint
           [groups]="[
             { label: 'Copy previous month', items: ['Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.'] },
