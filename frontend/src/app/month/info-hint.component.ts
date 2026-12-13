@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, HostListener, Input } from '@angular/core';
 
 export interface InfoHintGroup {
   label: string;
@@ -96,6 +96,12 @@ export class InfoHintComponent {
   }
 
   hideDesktop(): void {
+    this.desktopOpen = false;
+  }
+
+  @HostListener('document:keydown.escape')
+  protected onEscape(): void {
+    this.open = false;
     this.desktopOpen = false;
   }
 }
