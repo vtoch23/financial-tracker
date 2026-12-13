@@ -217,13 +217,11 @@ class DragReorder<TId> {
                       </select>
                     </label>
                   }
-                  @if (entry.isCustom) {
-                    <label class="mt-0.5 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Counts toward
-                      <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600" [ngModel]="incomeTotalValue(entry)" (ngModelChange)="setIncomeTotal(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="This income always counts toward Total income. Pick a total here to also have it add to, or take off, one of the totals on the right — a refund can pay the credit card down.">
-                        @for (o of incomeTotalOptions; track o.value) { <option [value]="o.value">{{ o.label }}</option> }
-                      </select>
-                    </label>
-                  }
+                  <label class="mt-0.5 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Counts toward
+                    <select class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-1 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-slate-600" [ngModel]="incomeTotalValue(entry)" (ngModelChange)="setIncomeTotal(entry, $event)" [attr.aria-label]="entry.label + ' counts toward'" title="This income always counts toward Total income. Pick a total here to also have it add to, or take off, one of the totals on the right — a refund can pay the credit card down.">
+                      @for (o of incomeTotalOptions; track o.value) { <option [value]="o.value">{{ o.label }}</option> }
+                    </select>
+                  </label>
                 </div>
               }
             </div>
