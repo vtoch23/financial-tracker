@@ -502,14 +502,6 @@ export function shiftLaterMonths(later: MonthState[], before: MonthState, after:
       if (seeded.has(key)) continue;
       const balance = month.balances.find((b) => b.key === key);
       if (!balance) continue;
-      // A spending account's own pot never carries a shift either — see rebaseFromPreviousMonths.
-      const account = month.accounts.find((a) => depositBalanceKey(a.id) === key);
-      if (account && SPENDING_POT_KINDS.has(account.kind)) {
-        balance.base = 0;
-        balance.baseManual = true;
-        delete deltas[key];
-        continue;
-      }
       if (balance.baseManual) {
         // This month starts from a figure the user typed, so nothing after it moves either.
         delete deltas[key];
@@ -559,19 +551,14 @@ function seedNewPots(later: MonthState[], before: MonthState, after: MonthState)
       } else {
         month.entries.push({ ...ownerEntry, amount: 0 });
       }
-      // A spending account's pot is its own starting balance, typed by hand each month — it never
-      // carries forward (see `seedDepositTotals`), so a chain that only now discovers the pot gives
-      // it the same zero start rather than backfilling what the account "would have" carried.
       const owningAccount = isDepositBalance(key) ? after.accounts.find((a) => depositBalanceKey(a.id) === key) : undefined;
-      const selfFunded = !!owningAccount && SPENDING_POT_KINDS.has(owningAccount.kind);
       // The account itself travels with its pot: each month's own `accounts` is what the account
       // cards render from, so a brand new account seeded into an already-saved later month is
       // invisible there — its entry and balance exist, but nothing on screen shows them — unless
       // the account row comes along too. `month` may already hold this same account under a
-      // different id (see the matching fallback in `fillFromMonth`, e.g. a historical
-      // case-variant duplicate), matched by name (trimmed, case-insensitive) as well as id — that
-      // row is left exactly as `month` already has it, since it is that month's own and
-      // authoritative, not `after`'s to overwrite.
+      // different id (e.g. a historical case-variant duplicate), matched by name (trimmed,
+      // case-insensitive) as well as id — that row is left exactly as `month` already has it,
+      // since it is that month's own and authoritative, not `after`'s to overwrite.
       const hasOwningAccount = owningAccount
         ? month.accounts.some(
             (a) =>
@@ -584,8 +571,8 @@ function seedNewPots(later: MonthState[], before: MonthState, after: MonthState)
       month.balances.push({
         key,
         label: pot.label,
-        base: selfFunded ? 0 : (previousFinals[key] ?? 0) / 100,
-        baseManual: selfFunded,
+        base: (previousFinals[key] ?? 0) / 100,
+        baseManual: false,
         annualRate: pot.annualRate,
       });
       touched = true;
@@ -597,10 +584,6 @@ function seedNewPots(later: MonthState[], before: MonthState, after: MonthState)
 /**
  * Give `month` any per-account total that `previous` has and it lacks, starting at what `previous`
  * finishes at. Answers which keys were added, since those need no shifting afterwards.
- *
- * A spending account's pot is the exception: it is the account's own starting balance, typed by
- * hand each month (see the account card's "Starting balance" field), never money carried in from
- * what it happened to finish the month before at — so it is seeded at zero and manual instead.
  */
 function seedDepositTotals(month: MonthState, previous: MonthState): Set<string> {
   const added = new Set<string>();
@@ -609,12 +592,11 @@ function seedDepositTotals(month: MonthState, previous: MonthState): Set<string>
     if (!isDepositBalance(pot.key) || month.balances.some((b) => b.key === pot.key)) continue;
     const account = month.accounts.find((a) => depositBalanceKey(a.id) === pot.key);
     if (!account) continue;
-    const selfFunded = SPENDING_POT_KINDS.has(account.kind);
     month.balances.push({
       key: pot.key,
       label: pot.label,
-      base: selfFunded ? 0 : (finals[pot.key] ?? 0) / 100,
-      baseManual: selfFunded,
+      base: (finals[pot.key] ?? 0) / 100,
+      baseManual: false,
       annualRate: pot.annualRate,
     });
     added.add(pot.key);
@@ -643,25 +625,30 @@ export function applyLayout(target: MonthState, source: MonthState): void {
  * Fill `target` in from `source`: every line of `source`, with the amount it holds there, replaces
  * whatever `target` had — "Copy previous month" is a full resync onto the previous month's current
  * lines, not a merge, so a box deleted and saved out of `source` does not go on reappearing here
- * just because an earlier carry-forward had already planted a copy of it in `target`. Only the
- * balances are untouched: those are carried in from the month before `target`, not from `source`.
+ * just because an earlier carry-forward had already planted a copy of it in `target`. Accounts are
+ * resynced the same way: `target` takes on exactly `source`'s accounts, so one `target` has that
+ * `source` has since dropped (e.g. a leftover default account from "Reset month") does not go on
+ * sitting there as a stray extra card.
+ *
+ * Balances resync too, seeded at what `source` finishes each one at — not `source`'s own starting
+ * figure, which would leave out everything that happened during `source` itself — the same figure
+ * every other carry-forward in this file hands a pot that is only now starting to be tracked (see
+ * `seedDepositTotals`/`seedNewPots`). In the normal case this is a no-op: `source` already is the
+ * month before `target`, so this is exactly what `target` already carried in. It only matters after
+ * "Reset month" has wiped `target` bare first, where it is this call's only chance to put a real
+ * starting balance back rather than leaving every pot at zero.
  */
 export function fillFromMonth(target: MonthState, source: MonthState): void {
-  // Any account `source` uses that `target` lacks, so every copied line has somewhere to sit. A
-  // freshly-built month skeleton mints its own id for its default account (see createEmptyMonth),
-  // so a same-named account `target` already has is that account under a different id, not a
-  // second one — matched by name (trimmed, case-insensitive) as well as id, so this does not go
-  // planting a duplicate "Main account" card. The match adopts `source`'s id, since the entries
-  // copied in below are `source`'s and so already point at it.
-  const ids = new Set(target.accounts.map((a) => a.id));
-  const byName = new Map(target.accounts.map((a) => [a.name.trim().toLowerCase(), a]));
-  for (const account of source.accounts) {
-    if (ids.has(account.id)) continue;
-    const existing = byName.get(account.name.trim().toLowerCase());
-    if (existing) Object.assign(existing, account);
-    else target.accounts.push({ ...account });
-  }
+  target.accounts = source.accounts.map((a) => ({ ...a }));
   target.entries = source.entries.map((e) => ({ ...e }));
+  const finals = calculateMonth(source).balancesFinalPence;
+  target.balances = source.balances.map((b) => ({
+    key: b.key,
+    label: b.label,
+    base: (finals[b.key] ?? 0) / 100,
+    baseManual: false,
+    annualRate: b.annualRate,
+  }));
 }
 
 /**
@@ -671,7 +658,9 @@ export function fillFromMonth(target: MonthState, source: MonthState): void {
  * month before rather than trusted: one stored by an older version of the app, or one whose
  * predecessor changed while this month was not loaded, otherwise goes on starting from a figure
  * that no longer matches what came before it, and every later month inherits the gap. Months are
- * walked in order, so a correction carries along the chain.
+ * walked in order, so a correction carries along the chain. This applies to every pot alike,
+ * including a spending/cash account's own — its starting balance carries forward from what the
+ * account finished the month before at, exactly like a savings, credit or mortgage pot.
  *
  * A start the user typed is the source of truth and is left alone, and so is a month whose
  * predecessor is missing: nothing is known about the gap, so the stored figure stands.
@@ -688,15 +677,6 @@ export function rebaseFromPreviousMonths(months: MonthState[]): void {
     // chain as every other pot does.
     seedDepositTotals(month, previous);
     for (const balance of month.balances) {
-      // A spending account's own pot never carries in from the month before it, no matter what
-      // `baseManual` says here — a month saved before that rule existed may still say `false`, and
-      // that stale flag must not keep re-deriving a carried figure every time this runs.
-      const account = month.accounts.find((a) => depositBalanceKey(a.id) === balance.key);
-      if (account && SPENDING_POT_KINDS.has(account.kind)) {
-        balance.base = 0;
-        balance.baseManual = true;
-        continue;
-      }
       const final = finals[balance.key];
       if (!balance.baseManual && final !== undefined) balance.base = final / 100;
     }

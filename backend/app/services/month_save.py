@@ -39,7 +39,7 @@ from app.models import (
     UserField,
 )
 from app.schemas.month import EntryIn, MonthSavePayload
-from app.services.summary import calculate_month, linked_balance
+from app.services.summary import calculate_month, deposit_balance_key, linked_balance
 
 logger = structlog.get_logger()
 
@@ -129,12 +129,17 @@ def apply_month_save(
     if not claim_inbox(db, message_id):
         return Outcome.DUPLICATE
 
-    _upsert_accounts(db, user_id, command)
-
     month = db.scalar(select(Month).where(Month.user_id == user_id, Month.month == command.month))
     if month is not None and month.revision >= command.revision:
         finish_command(db, message_id, "superseded")
         return Outcome.SUPERSEDED
+
+    # This month's own `MonthAccount` rows (see the delete-then-insert below) are about to be
+    # replaced regardless of what the rest of this save does, so they must not count as "still
+    # used" while `_upsert_accounts` decides what to keep — otherwise an account dropped from this
+    # very save (e.g. "Reset month" then "Copy previous month" in the same save flow) is kept alive
+    # by its own stale snapshot and its name wrongly collides with the incoming one replacing it.
+    _upsert_accounts(db, user_id, command, exclude_month_id=month.id if month is not None else None)
 
     totals = calculate_month(command.entries, command.balances, command.accounts)
     if command.client_totals and (
@@ -219,7 +224,11 @@ def apply_month_save(
     _seed_new_pots_into_later_months(db, user_id, command.month, totals.balances_final, command)
     # Forward-only, like the two calls above, and reaching every later month regardless of status
     # for the same reason: an account dropped from this month's own layout must disappear from
-    # every month after it, not just whatever draft `_carry_forward` rewrites next.
+    # every month after it, not just whatever draft `_carry_forward` rewrites next. Safe to run
+    # right after seeding, not before or merged with it: seeding only ever adds a key that is
+    # newly *present* in this save's own `totals.balances_final`, while this only ever removes a
+    # key tied to an account this save just dropped from `command.accounts` — by construction a
+    # key cannot be both, so the two calls never touch the same later month's same balance row.
     _remove_deleted_accounts_from_later_months(db, user_id, command.month, removed_account_ids)
     _carry_forward(db, user_id, command, totals.balances_final)
     _sync_user_fields(db, user_id, command)
@@ -285,7 +294,11 @@ def _placeholder_name(account_id: uuid.UUID) -> str:
 
 
 def _delete_unreferenced_accounts(
-    db: Session, user_id: uuid.UUID, keep_ids: set[uuid.UUID]
+    db: Session,
+    user_id: uuid.UUID,
+    keep_ids: set[uuid.UUID],
+    *,
+    exclude_month_id: uuid.UUID | None,
 ) -> None:
     """An account the app's × took out of every month's layout is deleted for good here — unless
     some month, past or present, still has a line or a pot pointing at it, in which case deleting
@@ -294,11 +307,22 @@ def _delete_unreferenced_accounts(
 
     Without this, a removed account's row — and its name, unique per user — lived on forever,
     so reusing that same name for a new account later failed the save outright.
+
+    `exclude_month_id` is the month this very save is replacing: its current `MonthAccount` rows
+    are guaranteed to be deleted and reinserted later in this same `apply_month_save` call (see
+    the delete-then-insert there), so they must not count as "still used" here — otherwise an
+    account this save is itself dropping is kept alive by its own stale, about-to-be-overwritten
+    snapshot, and its name wrongly blocks the incoming account replacing it.
     """
     stale = db.scalars(
         select(Account).where(Account.user_id == user_id, Account.id.notin_(keep_ids))
     )
     for account in stale:
+        month_account_query = select(MonthAccount.id).where(MonthAccount.account_id == account.id)
+        if exclude_month_id is not None:
+            month_account_query = month_account_query.where(
+                MonthAccount.month_id != exclude_month_id
+            )
         used = (
             db.scalar(select(MonthEntry.id).where(MonthEntry.account_id == account.id).limit(1))
             or db.scalar(
@@ -319,16 +343,32 @@ def _delete_unreferenced_accounts(
             )
             # A month, however long ago, that was saved with this account in its own frozen
             # layout keeps it alive for good — that row is what a GET of that month now reads.
-            or db.scalar(
-                select(MonthAccount.id).where(MonthAccount.account_id == account.id).limit(1)
-            )
+            or db.scalar(month_account_query.limit(1))
         )
         if used is None:
+            if exclude_month_id is not None:
+                # The only thing that *looked* like a use was the excluded month's own stale
+                # row, still physically in the database at this point (its unconditional
+                # delete-then-insert hasn't run yet) — deleting the account underneath it would
+                # otherwise violate that row's own foreign key, so it goes first. Harmless: that
+                # row was headed for deletion this same call regardless.
+                db.execute(
+                    delete(MonthAccount).where(
+                        MonthAccount.month_id == exclude_month_id,
+                        MonthAccount.account_id == account.id,
+                    )
+                )
             db.delete(account)
     db.flush()
 
 
-def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload) -> None:
+def _upsert_accounts(
+    db: Session,
+    user_id: uuid.UUID,
+    command: MonthSavePayload,
+    *,
+    exclude_month_id: uuid.UUID | None,
+) -> None:
     """Create or update every account the payload names.
 
     Names are renamed in two passes. Account names are unique per user, so giving each account its
@@ -349,9 +389,13 @@ def _upsert_accounts(db: Session, user_id: uuid.UUID, command: MonthSavePayload)
     rewritten in place to the id it was merged onto, so every later use of `command.accounts` in
     this save (this month's own `MonthAccount` rows, carrying into next month's draft, ...) already
     sees the single surviving id.
+
+    `exclude_month_id` (this month's own row, if it already exists) is threaded straight through
+    to `_delete_unreferenced_accounts` — see its docstring for why this month's own, soon-to-be-
+    replaced `MonthAccount` snapshot must not count toward "still used" here.
     """
     keep_ids = {incoming.id for incoming in command.accounts}
-    _delete_unreferenced_accounts(db, user_id, keep_ids)
+    _delete_unreferenced_accounts(db, user_id, keep_ids, exclude_month_id=exclude_month_id)
 
     # A name this command wants may already belong to a different account that the deletion above
     # just chose to keep (real history still points at it) — Postgres would catch this too, but
@@ -582,20 +626,118 @@ def _remove_deleted_accounts_from_later_months(
     it stops there (and not at all once that next month is itself already saved) — this is what
     reaches past it.
 
-    Surgical, on purpose: only the given `account_id`s' own rows in each later month's own
-    `MonthAccount` snapshot go. Nothing else about an already-saved later month — its entries, its
-    balances, its own totals — is touched, so it stays frozen in every other way.
+    This used to skip a later month whose own entries/balances still named the removed account, to
+    keep it internally consistent (`MonthSavePayload`'s own `_check_integrity` rejects any entry
+    naming an account absent from that same payload's accounts, so a later month left like that
+    would 422 the moment anyone tried to resave it). The user has since asked for the opposite:
+    removing an account should remove it from every later month, even one that still uses it — the
+    same reach the frontend's own "delete account" button (`removeAccount` in
+    `month-workspace.component.ts`) already has for the month being directly edited. So instead of
+    preserving the account where a later month still needs it, that later month's own usage of it
+    is cleaned up too, the same way: a non-income custom entry or any transfer-kind entry on that
+    account is deleted outright; any other entry on it (income, or a built-in line) moves to that
+    month's own fallback account (its remaining account with the lowest `position`); a transfer
+    elsewhere that funded from it has `source_account_id` cleared; and its own `deposits_<account>`
+    pot goes too. The invariant above still holds — no entry is ever left naming an account absent
+    from that month's own layout — it is just satisfied by cleanup rather than preservation now.
+
+    That month's totals are then recomputed from what remains (same pattern
+    `_seed_new_pots_into_later_months` uses to recompute a month it just seeded), and if that
+    changed any of its balances, the change cascades into every month after THIS one via
+    `_shift_later_months`, reused rather than reimplemented — the same cascade an ordinary resave's
+    own balance change already gets, just started from this later month instead of the one
+    actually being saved.
     """
     if not removed_account_ids:
         return
-    db.execute(
-        delete(MonthAccount).where(
-            MonthAccount.account_id.in_(removed_account_ids),
-            MonthAccount.month_id.in_(
-                select(Month.id).where(Month.user_id == user_id, Month.month > saved_month)
-            ),
+    for account_id in removed_account_ids:
+        removed_key = deposit_balance_key(account_id)
+        later_months = list(
+            db.scalars(
+                select(Month)
+                .where(Month.user_id == user_id, Month.month > saved_month)
+                .order_by(Month.month)
+            )
         )
-    )
+        for month in later_months:
+            month_accounts = list(
+                db.scalars(select(MonthAccount).where(MonthAccount.month_id == month.id))
+            )
+            if not any(a.account_id == account_id for a in month_accounts):
+                continue  # this later month never had it: nothing of its own to clean up
+
+            remaining_accounts = sorted(
+                (a for a in month_accounts if a.account_id != account_id),
+                key=lambda a: a.position,
+            )
+            # A month cannot sensibly lose its only account — the frontend's own guard
+            # (`if (this.state.accounts.length < 2) return;`) keeps this unreachable through the
+            # UI — so a later month that genuinely only ever had this one account is left with its
+            # income/built-in entries still naming it: orphaned, but a smaller problem than
+            # crashing the whole save over a case the UI itself cannot produce.
+            fallback_id = remaining_accounts[0].account_id if remaining_accounts else None
+
+            month_entries = list(
+                db.scalars(select(MonthEntry).where(MonthEntry.month_id == month.id))
+            )
+            to_delete_ids: list[uuid.UUID] = []
+            remaining_entries = []
+            for entry in month_entries:
+                if entry.account_id == account_id:
+                    if (entry.is_custom and entry.kind != "income") or entry.kind == "transfer":
+                        to_delete_ids.append(entry.id)
+                        continue
+                    if fallback_id is not None:
+                        entry.account_id = fallback_id
+                if entry.source_account_id == account_id:
+                    entry.source_account_id = None
+                remaining_entries.append(entry)
+            if to_delete_ids:
+                db.execute(delete(MonthEntry).where(MonthEntry.id.in_(to_delete_ids)))
+
+            month_balances = list(
+                db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id))
+            )
+            remaining_balances = [b for b in month_balances if b.key != removed_key]
+            if len(remaining_balances) != len(month_balances):
+                db.execute(
+                    delete(MonthBalance).where(
+                        MonthBalance.month_id == month.id, MonthBalance.key == removed_key
+                    )
+                )
+
+            db.execute(
+                delete(MonthAccount).where(
+                    MonthAccount.month_id == month.id, MonthAccount.account_id == account_id
+                )
+            )
+
+            account_kinds = [_AccountKind(a.account_id, a.kind) for a in remaining_accounts]
+            lines = [
+                _Line(e.kind, e.key, e.amount_pence, e.account_id, dict(e.meta))
+                for e in remaining_entries
+            ]
+            pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in remaining_balances]
+            previous_finals = {b.key: b.final_pence for b in remaining_balances}
+            previous_rates = {b.key: b.annual_rate_bp for b in remaining_balances}
+            totals = calculate_month(lines, pots, account_kinds)
+            for balance in remaining_balances:
+                balance.delta_pence = totals.balances_delta[balance.key]
+                balance.final_pence = totals.balances_final[balance.key]
+            month.total_income_pence = totals.income_pence
+            month.total_outgoing_pence = totals.outgoing_pence
+            month.remaining_pence = totals.remaining_pence
+
+            # Rates never change here (only entries/balances/accounts do), so pass the same rates
+            # dict both ways — `_shift_later_months` then only ever sees a balance-final delta,
+            # which it carries additively into every month after THIS one, same as it already does
+            # for an ordinary resave.
+            new_finals = {b.key: b.final_pence for b in remaining_balances}
+            _shift_later_months(
+                db, user_id, month.month, previous_finals, new_finals,
+                previous_rates, previous_rates,
+            )
+            db.flush()
 
 
 def _next_month(month: date) -> date:

@@ -430,7 +430,7 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
       expect(accountTotals(totals, POT).availablePence).toBe(totals.balancesFinalPence[SPENDING_POT]);
     });
 
-    it('never carries its balance into the next month, unlike a savings account pot', () => {
+    it('carries its balance into the next month, the same as a savings account pot', () => {
       const SAVINGS = 'savings-account';
       const SAVINGS_TOTAL = depositBalanceKey(SAVINGS);
       const november: MonthState = {
@@ -439,18 +439,20 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
         accounts: [{ id: MAIN, name: 'Barclays', kind: 'current' }, { id: POT, name: 'Revolut', kind: 'cash' }, { id: SAVINGS, name: 'Trading 212', kind: 'savings' }],
         entries: [],
         balances: [
-          { key: SPENDING_POT, label: 'Revolut', base: 500, baseManual: true, annualRate: 0 },
+          { key: SPENDING_POT, label: 'Revolut', base: 500, baseManual: false, annualRate: 0 },
           { key: SAVINGS_TOTAL, label: 'Trading 212', base: 500, baseManual: false, annualRate: 0 },
         ],
       };
       // December predates the chain's pots entirely — nothing saved for either account there yet.
       const december: MonthState = { ...november, month: '2026-12', balances: [] };
       rebaseFromPreviousMonths([november, december]);
-      expect(december.balances.find((b) => b.key === SPENDING_POT)?.base).toBe(0);
+      // A spending/cash account's own pot carries forward exactly like any other pot — there is no
+      // special-cased zeroing for it (matching the backend, which treats every pot the same way).
+      expect(december.balances.find((b) => b.key === SPENDING_POT)?.base).toBe(500);
       expect(december.balances.find((b) => b.key === SAVINGS_TOTAL)?.base).toBe(500);
     });
 
-    it('self-heals a spending pot already carrying a stale "baseManual: false" figure from before this rule existed', () => {
+    it('overwrites a non-manual starting balance with what the account actually finished the month before at, same as any other pot', () => {
       const november: MonthState = {
         month: '2026-11',
         revision: 1,
@@ -458,8 +460,8 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
         entries: [],
         balances: [{ key: SPENDING_POT, label: 'Revolut', base: 500, baseManual: false, annualRate: 0 }],
       };
-      // December already exists with the pot too, saved before the fix: a legacy carry-forward
-      // left it with a non-zero base and `baseManual: false`, exactly as old data looks.
+      // December already has a stale figure stored against the pot — e.g. a carry-forward that
+      // predates an edit to November which has not been re-synced since.
       const december: MonthState = {
         ...structuredClone(november),
         month: '2026-12',
@@ -467,7 +469,29 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
       };
       rebaseFromPreviousMonths([november, december]);
       const pot = december.balances.find((b) => b.key === SPENDING_POT);
-      expect(pot?.base).toBe(0);
+      expect(pot?.base).toBe(500);
+      expect(pot?.baseManual).toBe(false);
+    });
+
+    it('leaves a manually-typed starting balance on a spending account untouched across a reload — regression for it being wiped to 0', () => {
+      const november: MonthState = {
+        month: '2026-11',
+        revision: 1,
+        accounts: [{ id: MAIN, name: 'Barclays', kind: 'current' }, { id: POT, name: 'Revolut', kind: 'cash' }],
+        entries: [],
+        balances: [{ key: SPENDING_POT, label: 'Revolut', base: 500, baseManual: true, annualRate: 0 }],
+      };
+      // December's starting balance was typed by hand on the account card's "Starting balance"
+      // field — exactly what `potStartOf`/`setPotStart` write into `balance.base`/`baseManual`.
+      const december: MonthState = {
+        ...structuredClone(november),
+        month: '2026-12',
+        balances: [{ key: SPENDING_POT, label: 'Revolut', base: 1250.75, baseManual: true, annualRate: 0 }],
+      };
+      // Running this on every app load must not wipe what the user typed in.
+      rebaseFromPreviousMonths([november, december]);
+      const pot = december.balances.find((b) => b.key === SPENDING_POT);
+      expect(pot?.base).toBe(1250.75);
       expect(pot?.baseManual).toBe(true);
     });
   });
@@ -923,6 +947,44 @@ describe('shiftLaterMonths', () => {
     shiftLaterMonths([jan], before, after);
     expect(jan.balances.find((b) => b.key === CREDIT_POT)!.base).toBe(cardBase - 100);
   });
+
+  it("shifts a spending account's own pot by the change in its total, just like any other account's pot", () => {
+    const ACCOUNT = 'pocket';
+    const POT_KEY = depositBalanceKey(ACCOUNT);
+    const before: MonthState = {
+      month: '2026-12',
+      revision: 1,
+      accounts: [{ id: ACCOUNT, name: 'Revolut', kind: 'cash' }],
+      entries: [{ kind: 'income', key: 'topup', label: 'Top-up', amount: 100, accountId: ACCOUNT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null }],
+      balances: [{ key: POT_KEY, label: 'Revolut', base: 200, baseManual: false, annualRate: 0 }],
+    };
+    const after: MonthState = { ...before, entries: before.entries.map((e) => ({ ...e, amount: 150 })) }; // 50 more saved
+    const jan = structuredClone(before);
+    jan.month = '2027-01';
+    shiftLaterMonths([jan], before, after);
+    expect(jan.balances.find((b) => b.key === POT_KEY)!.base).toBe(250); // 200 carried + the 50 shift
+  });
+
+  it("reaches an already-saved later month with a brand new spending account's own pot, carrying forward what it finished at rather than starting it at zero", () => {
+    const NEW_ACCOUNT = 'pocket';
+    const NEW_POT = depositBalanceKey(NEW_ACCOUNT);
+    const before = { ...month, month: '2026-11' }; // `pocket` does not exist yet
+    const after: MonthState = {
+      ...before,
+      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Pocket money', kind: 'cash' }],
+      entries: [...before.entries, transfer(NEW_ACCOUNT, 300, MAIN, NEW_POT)],
+      balances: [...before.balances, { key: NEW_POT, label: 'Pocket money', base: 50, baseManual: true, annualRate: 0 }],
+    };
+    // December already exists (already saved) and has no idea this account exists yet.
+    const december = { ...structuredClone(month), month: '2026-12' };
+
+    shiftLaterMonths([december], before, after);
+
+    const decPot = december.balances.find((b) => b.key === NEW_POT);
+    expect(decPot).toBeDefined();
+    expect(decPot!.base).toBe(350); // what November finished the pot at (50 start + 300 moved in), not zero
+    expect(decPot!.baseManual).toBe(false);
+  });
 });
 
 describe('counts toward and typed starting balances', () => {
@@ -1187,9 +1249,10 @@ describe('copy previous month', () => {
     expect(current.entries.find((e) => e.key === 'savings')!.accountId).toBe('savings-account');
   });
 
-  it('does not duplicate an account that only differs by a freshly-minted id, matching on name instead', () => {
+  it('does not end up with a duplicate "Main account" when this month only had one under a freshly-minted id', () => {
     // A brand new month skeleton mints its own id for its default account (createEmptyMonth);
-    // "last" has the same account under the id it has carried for real, since every other month.
+    // the full resync below replaces accounts and entries outright with "last"'s, so the
+    // freshly-minted id and its account do not stick around alongside the real one.
     const current = emptied();
     current.accounts = [{ id: 'fresh-main-id', name: 'Main account', kind: 'current' }, ...current.accounts.filter((a) => a.id !== MAIN)];
     for (const e of current.entries) if (e.accountId === MAIN) e.accountId = 'fresh-main-id';
@@ -1201,15 +1264,45 @@ describe('copy previous month', () => {
     expect(current.entries.find((e) => e.key === 'main_income')!.accountId).toBe(MAIN);
   });
 
-  it('is a full resync, not a merge: drops a line only this month has, but leaves the carried balances alone', () => {
+  it("drops a target account the source doesn't have, ending up with exactly source's accounts and not a merged superset", () => {
+    const current = emptied();
+    // A stray account left over on this month — e.g. the bare default account "Reset month"
+    // plants — that last month's save no longer uses at all.
+    current.accounts.push({ id: 'stray-account', name: 'Leftover default', kind: 'current' });
+
+    const last = previous();
+    fillFromMonth(current, last);
+
+    expect(current.accounts.map((a) => a.id)).toEqual(last.accounts.map((a) => a.id));
+    expect(current.accounts.some((a) => a.id === 'stray-account')).toBeFalse();
+  });
+
+  it('is a full resync, not a merge: drops a line only this month has, and reseeds the carried balances from what the previous month finishes at', () => {
     const current = emptied();
     current.entries.push({ kind: 'income', key: 'c_bonus1', label: 'Bonus', amount: 250, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null });
-    current.balances = current.balances.map((b) => ({ ...b, base: 1234 }));
+    current.balances = current.balances.map((b) => ({ ...b, base: 1234, baseManual: true }));
 
-    fillFromMonth(current, previous());
+    const last = previous();
+    const finals = calculateMonth(last).balancesFinalPence;
+    fillFromMonth(current, last);
 
     expect(current.entries.find((e) => e.key === 'c_bonus1')).toBeUndefined();
-    expect(current.balances.map((b) => b.base)).toEqual([1234, 1234, 1234]);
+    expect(current.balances.map((b) => b.base)).toEqual(last.balances.map((b) => (finals[b.key] ?? 0) / 100));
+    expect(current.balances.every((b) => !b.baseManual)).toBeTrue();
+  });
+
+  it("seeds a reset month's empty balances from what the previous month finishes at, instead of leaving every pot at zero", () => {
+    // What "Reset month" leaves behind (createEmptyMonth's balances: []) — this is the one path
+    // where fillFromMonth is the only thing that ever puts a real starting balance back.
+    const current = emptied();
+    current.balances = [];
+
+    const last = previous();
+    const finals = calculateMonth(last).balancesFinalPence;
+    fillFromMonth(current, last);
+
+    expect(current.balances.map((b) => b.key)).toEqual(last.balances.map((b) => b.key));
+    expect(current.balances.map((b) => b.base)).toEqual(last.balances.map((b) => (finals[b.key] ?? 0) / 100));
   });
 
   it('drops a box that this month only has because an earlier carry-forward planted it, once the previous month deletes and saves without it — the reported bug', () => {
@@ -1886,7 +1979,7 @@ describe("pocket money remaining agrees with every spending account's own Remain
 describe('a brand new month', () => {
   it('starts with the default income boxes, no expenses and no pots', () => {
     const fresh = createEmptyMonth('2026-11');
-    expect(fresh.entries.map((e) => e.key)).toEqual(['main_income', 'additional_income', 'refunds']);
+    expect(fresh.entries.map((e) => e.key)).toEqual(['main_income', 'additional_income']);
     expect(fresh.balances).toEqual([]);
   });
 });

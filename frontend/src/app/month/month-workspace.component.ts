@@ -1822,9 +1822,8 @@ export class MonthWorkspaceComponent implements DoCheck {
 
   /**
    * Next month starts from this month's totals, except where its start was typed by the user: a
-   * typed start is the source of truth and is kept. A spending account's own pot (`SPENDING_POT_KINDS`)
-   * is a further exception — it is a starting balance typed by hand each month, never money carried
-   * in from what it happened to finish the month before at (see `seedDepositTotals` in `month-calc.ts`).
+   * typed start is the source of truth and is kept. This applies equally to a spending account's
+   * own pot — it carries forward from what the account finished this month at, like any other pot.
    */
   private carryBalances(
     target: MonthState,
@@ -1835,12 +1834,6 @@ export class MonthWorkspaceComponent implements DoCheck {
       const typed = existing?.balances.find((x) => x.key === b.key && x.baseManual);
       if (typed) {
         b.base = typed.base;
-        b.baseManual = true;
-        continue;
-      }
-      const account = target.accounts.find((a) => depositBalanceKey(a.id) === b.key);
-      if (account && SPENDING_POT_KINDS.has(account.kind)) {
-        b.base = 0;
         b.baseManual = true;
         continue;
       }

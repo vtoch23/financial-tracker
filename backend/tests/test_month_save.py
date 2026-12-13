@@ -25,7 +25,7 @@ from app.services.month_save import (
     submit_month_save,
 )
 from app.services.summary import custom_pot_key, deposit_balance_key
-from tests.conftest import CREDIT, CREDIT_POT, MAIN, SAVINGS_POT, TAX_POT, month_payload
+from tests.conftest import CREDIT, CREDIT_POT, MAIN, SAVINGS_POT, TAX_POT, _expense, month_payload
 
 
 def make_user(db, email="a@example.com") -> uuid.UUID:
@@ -588,6 +588,291 @@ def test_removing_an_account_reaches_a_month_two_saves_ahead_but_never_an_earlie
     assert jan_row.status == "saved" and "Monzo" not in _month_account_names(db, jan_row.id)
 
 
+def _auth(client) -> dict:
+    token = client.post(
+        "/api/auth/register", json={"email": "fit18@example.com", "password": "StrongPass123!"}
+    ).json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_removing_an_account_cleans_up_a_later_months_own_use_of_it_and_stays_resavable(
+    client,
+) -> None:
+    """FIT-18 reversed: `_remove_deleted_accounts_from_later_months` used to skip a later month
+    whose own `MonthEntry`/`MonthBalance` still named the removed account, to avoid leaving it
+    internally inconsistent — an entry pointing at an account absent from its own accounts list,
+    which `MonthSavePayload`'s own `_check_integrity` rejects outright ("entry references an
+    unknown account"), so the very next resave of that month would otherwise 422. The user has
+    since asked for the opposite: the account should go from every later month regardless, the
+    same reach the frontend's own "delete account" button already has for the month being
+    directly edited (`removeAccount` in `month-workspace.component.ts`) — so that later month's
+    own usage of the account is cleaned up instead of being spared. The invariant this guarded —
+    no month ever left referencing an account missing from its own layout — still holds; it is
+    satisfied by cleanup now, not preservation, so the later month stays resavable."""
+    headers = _auth(client)
+    pot_id = str(uuid.uuid4())
+
+    def pot_expense(key: str, pence: int) -> dict:
+        return {
+            "kind": "expense",
+            "key": key,
+            "label": "Pot spend",
+            "amountPence": pence,
+            "accountId": pot_id,
+            "isCustom": True,
+        }
+
+    november = month_payload()
+    november["accounts"].append({"id": pot_id, "name": "Pot", "kind": "savings"})
+    assert (
+        client.post(
+            "/api/months/2026-11/save",
+            json=november,
+            headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        ).status_code
+        == 202
+    )
+
+    # December: its own save, with its own custom expense on the pot account and its own
+    # deposit/balance for it too.
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append({"id": pot_id, "name": "Pot", "kind": "savings"})
+    december["entries"].append(pot_expense("pot_spend_dec", 700))
+    december["entries"].append(
+        {
+            "kind": "deposit",
+            "key": "pot_deposit_dec",
+            "label": "Pot deposit",
+            "amountPence": 300,
+            "accountId": pot_id,
+            "isCustom": True,
+        }
+    )
+    december["balances"].append(
+        {"key": deposit_balance_key(pot_id), "label": "Pot total", "basePence": 1000}
+    )
+    assert (
+        client.post(
+            "/api/months/2026-12/save",
+            json=december,
+            headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        ).status_code
+        == 202
+    )
+
+    # January: its own save, the pot account still in its layout but no line of its own naming it
+    # — the ordinary "cosmetic only" case this forward reach already handled before the fix.
+    january = month_payload(month="2027-01-01", revision=1)
+    january["accounts"].append({"id": pot_id, "name": "Pot", "kind": "savings"})
+    assert (
+        client.post(
+            "/api/months/2027-01/save",
+            json=january,
+            headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        ).status_code
+        == 202
+    )
+
+    # November is resaved, dropping the pot account from its own layout.
+    november_without_pot = month_payload(revision=2)
+    assert (
+        client.post(
+            "/api/months/2026-11/save",
+            json=november_without_pot,
+            headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        ).status_code
+        == 202
+    )
+
+    december_now = client.get("/api/months/2026-12", headers=headers).json()
+    dec_ids = {a["id"] for a in december_now["accounts"]}
+    dec_entry_keys = {e["key"] for e in december_now["entries"]}
+    dec_balance_keys = {b["key"] for b in december_now["balances"]}
+    jan_ids = {a["id"] for a in client.get("/api/months/2027-01", headers=headers).json()["accounts"]}
+
+    assert pot_id not in dec_ids  # cleaned up now, not spared
+    assert "pot_spend_dec" not in dec_entry_keys  # the custom expense on it is gone
+    assert "pot_deposit_dec" not in dec_entry_keys  # so is the deposit line on it
+    assert deposit_balance_key(pot_id) not in dec_balance_keys  # and its own pot
+    assert pot_id not in jan_ids  # unchanged either way: January never referenced it
+
+    # December's totals are recomputed from what remains, not just zeroed: back to the shared
+    # fixture's own baseline now that the 700-pence pot expense is gone.
+    assert december_now["totals"]["outgoingPence"] == 183000
+    assert december_now["totals"]["remainingPence"] == 117000
+
+    # The actual regression: December must still be resavable, unchanged, without a 422. Only
+    # `basePence`/`baseIsManual`/`annualRateBp` are a balance's own input; `deltaPence`/
+    # `finalPence` are server-computed and not accepted back on the wire (see `BalanceIn`).
+    resave = client.post(
+        "/api/months/2026-12/save",
+        json={
+            "month": "2026-12-01",
+            "revision": december_now["revision"] + 1,
+            "schemaVersion": 1,
+            "accounts": december_now["accounts"],
+            "entries": december_now["entries"],
+            "balances": [
+                {
+                    "key": b["key"],
+                    "label": b["label"],
+                    "basePence": b["basePence"],
+                    "baseIsManual": b["baseIsManual"],
+                    "annualRateBp": b["annualRateBp"],
+                }
+                for b in december_now["balances"]
+            ],
+        },
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert resave.status_code == 202, resave.text
+    command_id = resave.json()["commandId"]
+    assert client.get(f"/api/commands/{command_id}", headers=headers).json()["status"] == "succeeded"
+
+
+def test_removing_an_account_reassigns_a_built_in_entry_in_a_later_month_to_its_fallback(
+    db,
+) -> None:
+    """A non-custom (built-in) or income line on the removed account is not deleted like a custom
+    expense or a transfer — it moves to that later month's own fallback account, the remaining
+    account with the lowest `position`, mirroring exactly what the frontend's own `removeAccount`
+    already does for the month being directly edited."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+
+    november = month_payload()
+    november["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"][0]["position"] = 0  # MAIN
+    december["accounts"][1]["position"] = 1  # CREDIT
+    december["accounts"].append(
+        {"id": str(monzo_id), "name": "Monzo", "kind": "current", "position": 2}
+    )
+    december["entries"].append(
+        {
+            "kind": "income",
+            "key": "monzo_income",
+            "label": "Side income",
+            "amountPence": 4000,
+            "accountId": str(monzo_id),
+        }
+    )
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    # November is resaved, dropping Monzo from its own layout.
+    november_without_monzo = month_payload(revision=2)
+    key = submit_and_apply(db, user_id, november_without_monzo)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november_without_monzo)
+    db.commit()
+
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    moved = db.scalar(
+        select(MonthEntry).where(
+            MonthEntry.month_id == dec_row.id, MonthEntry.key == "monzo_income"
+        )
+    )
+    assert moved is not None  # the line survives...
+    assert moved.account_id == MAIN  # ...moved to December's own lowest-position account
+    assert "Monzo" not in _month_account_names(db, dec_row.id)
+
+
+def test_removing_an_account_cascades_a_changed_balance_past_the_month_it_cleaned_up(db) -> None:
+    """December's own custom expense on Monzo also paid the credit card down; once November drops
+    Monzo and December's own copy of that expense goes with it, December's own CREDIT_POT pays
+    down less than before — and that change must reach January too, exactly the way an ordinary
+    resave's own balance change already does via `_shift_later_months`, not stop at December."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+
+    november = month_payload()
+    november["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    december["entries"].append(
+        _expense(
+            "pot_pay_from_monzo", "Extra card payment", 400, monzo_id,
+            meta={"countsToward": CREDIT_POT},
+        )
+    )
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    dec_credit_before = db.get(MonthBalance, (dec_row.id, CREDIT_POT))
+    assert dec_credit_before.final_pence == 59600  # 90,000 base less 30,400 paid off this month
+
+    january = month_payload(month="2027-01-01", revision=1)
+    # Saved with the starting balance December actually left it at, the same way the app sends
+    # whatever a draft carried rather than the fixture's own unrelated default.
+    january["balances"][2]["basePence"] = 59600
+    key = submit_and_apply(db, user_id, january)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=january)
+    db.commit()
+    jan_row = db.scalar(select(Month).where(Month.month == date(2027, 1, 1)))
+    jan_credit_before = db.get(MonthBalance, (jan_row.id, CREDIT_POT))
+    assert jan_credit_before.base_pence == 59600  # carried from December's own total
+
+    # November is resaved, dropping Monzo; December's own copy of the Monzo expense goes with it.
+    november_without_monzo = month_payload(revision=2)
+    key = submit_and_apply(db, user_id, november_without_monzo)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november_without_monzo)
+    db.commit()
+
+    dec_credit = db.get(MonthBalance, (dec_row.id, CREDIT_POT))
+    assert dec_credit.final_pence == 60000  # 400 less paid off, now that the line is gone
+
+    jan_credit = db.get(MonthBalance, (jan_row.id, CREDIT_POT))
+    assert (jan_credit.base_pence, jan_credit.final_pence) == (60000, 30000)  # shifted by +400
+
+
+def test_removing_an_account_nulls_a_transfer_entrys_funding_source_in_a_later_month(db) -> None:
+    """A transfer line elsewhere that named the removed account as its funding source has nothing
+    left to point at — the same thing `removeAccount` already does on the frontend
+    (`e.sourceAccountId = null`) for the month being directly edited, done here for a later
+    month's own copy of such a line."""
+    user_id = make_user(db)
+    monzo_id = uuid.uuid4()
+
+    november = month_payload()
+    november["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append({"id": str(monzo_id), "name": "Monzo", "kind": "current"})
+    december["entries"].append(_deposit("funded_from_monzo", CREDIT, monzo_id, 500))
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    # November is resaved, dropping Monzo from its own layout.
+    november_without_monzo = month_payload(revision=2)
+    key = submit_and_apply(db, user_id, november_without_monzo)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november_without_monzo)
+    db.commit()
+
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    entry = db.scalar(
+        select(MonthEntry).where(
+            MonthEntry.month_id == dec_row.id, MonthEntry.key == "funded_from_monzo"
+        )
+    )
+    assert entry is not None  # the line itself survives...
+    assert entry.source_account_id is None  # ...but its funding source is gone
+
+
 def test_reusing_an_orphaned_accounts_name_for_a_different_account_fails_cleanly(db) -> None:
     """The production bug: an account kept alive by an earlier month's history (see the test
     above) is invisible in every current layout, but its name is still permanently taken — nothing
@@ -670,6 +955,66 @@ def test_submit_fails_the_command_on_an_account_name_conflict_without_leaving_it
     assert command.status == "failed"
     assert command.error == "AccountNameConflictError"
     assert db.scalar(select(Account).where(Account.id == new_monzo_id)) is None
+
+
+def test_resaving_the_same_month_with_a_different_account_sharing_the_old_name_does_not_conflict(
+    db,
+) -> None:
+    """The reported bug: re-saving the *same* month after its own account layout changed entirely
+    (e.g. the app's "Reset month" wipes it down to one fresh default account, then "Copy previous
+    month" swaps in a different, real account that happens to share that default name) wrongly
+    raised `AccountNameConflictError`. The old account's own `MonthAccount` row for this very
+    month was still in the database at the point `_upsert_accounts` ran — it is only deleted
+    later in this same `apply_month_save` call — so it looked like "real history" keeping that
+    name alive, when it was really just the stale snapshot this save is itself replacing.
+    """
+    user_id = make_user(db)
+    account_a = uuid.uuid4()
+    first = {
+        "month": "2026-11-01",
+        "revision": 1,
+        "schemaVersion": 1,
+        "accounts": [{"id": str(account_a), "name": "Main account", "kind": "current"}],
+        "entries": [],
+        "balances": [],
+    }
+    key = submit_and_apply(db, user_id, first)
+    assert db.get(Command, key).status == "succeeded"
+    assert db.get(Account, account_a) is not None
+
+    # December is saved for real, with an unrelated account of its own, so `_carry_forward`'s
+    # "a next month already saved is never rewritten" guard leaves it untouched by November's own
+    # layout — otherwise December's own *draft* would still be carrying account A forward (an
+    # unrelated, pre-existing behaviour this test is not about), and its `MonthAccount` row there
+    # would keep account A "used" regardless of the fix below.
+    other_account = uuid.uuid4()
+    december = {
+        "month": "2026-12-01",
+        "revision": 1,
+        "schemaVersion": 1,
+        "accounts": [{"id": str(other_account), "name": "Other account", "kind": "current"}],
+        "entries": [],
+        "balances": [],
+    }
+    submit_and_apply(db, user_id, december)
+
+    account_b = uuid.uuid4()
+    second = {
+        "month": "2026-11-01",
+        "revision": 2,
+        "schemaVersion": 1,
+        "accounts": [{"id": str(account_b), "name": "Main account", "kind": "current"}],
+        "entries": [],
+        "balances": [],
+    }
+    key2 = submit_and_apply(db, user_id, second)
+
+    assert db.get(Command, key2).status == "succeeded"
+    # Account A is genuinely unreferenced now — nothing else in the database points at it any
+    # more — so it is deleted for good, and its name is free for account B to hold.
+    assert db.get(Account, account_a) is None
+    assert db.get(Account, account_b) is not None
+    assert db.get(Account, account_b).name == "Main account"
 
 
 def test_removing_an_account_a_custom_field_still_defaults_to_does_not_crash_a_later_save(
