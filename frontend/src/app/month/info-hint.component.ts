@@ -1,4 +1,4 @@
-import { Component, HostListener, Input } from '@angular/core';
+import { Component, ElementRef, HostListener, Input, inject } from '@angular/core';
 
 export interface InfoHintGroup {
   label: string;
@@ -86,6 +86,18 @@ export class InfoHintComponent {
   protected desktopOpen = false;
   protected desktopX = 0;
   protected desktopY = 0;
+
+  private readonly host = inject(ElementRef<HTMLElement>);
+
+  /** A click on the box's own content (e.g. "+ Expense") isn't a click on the panel — it should
+   * close the panel just like a click truly outside the box would, not leave it lingering while
+   * the user gets on with something else in the same section. */
+  @HostListener('document:click', ['$event'])
+  protected onDocumentClick(event: MouseEvent): void {
+    if (this.desktopOpen && !this.host.nativeElement.contains(event.target as Node)) {
+      this.desktopOpen = false;
+    }
+  }
 
   showDesktop(event: MouseEvent): void {
     const maxX = window.innerWidth - PANEL_WIDTH - VIEWPORT_MARGIN;
