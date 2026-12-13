@@ -1,5 +1,7 @@
 import { Component, EventEmitter, Input, Output } from '@angular/core';
 
+import { InfoHintComponent } from './info-hint.component';
+
 /**
  * Save status is fixed to the top-center of the viewport, staggered down to clear whatever sits
  * above it, which differs below vs. at-and-above `md`:
@@ -27,14 +29,27 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
  * a pill the user had to open first. `blockedMessage` (e.g. "save or discard before switching
  * month") and a failed save's error both still need to be seen without a click, so they show as a
  * line under the buttons instead.
+ *
+ * One exception to "vanishes on success": a signed-out save only ever lands in this component's
+ * in-memory state, not the server, so a refresh silently loses it. `localSaveNotice` shows a
+ * brief, auto-dismissing (5s) warning in the same slot once `dirty` goes false, since that's the
+ * only moment the user would otherwise get no feedback at all that the save won't survive a
+ * refresh.
  */
 @Component({
   selector: 'app-save-status-popover',
   standalone: true,
+  imports: [InfoHintComponent],
   template: `
     @if (dirty) {
       <div class="fixed left-1/2 top-[421px] z-40 flex -translate-x-1/2 flex-col items-center gap-1 sm:top-[305px] md:top-[201px] lg:top-[149px]">
-        <div class="flex items-center gap-1 rounded-full border px-1.5 py-1.5 shadow-md" [class]="wrapClass">
+        <div class="relative flex items-center gap-1 rounded-full border px-1.5 py-1.5 shadow-md" [class]="wrapClass">
+          <app-info-hint
+            [texts]="[
+              'Saves this month and carries its totals into the next one. Pressing Enter does the same.',
+              'Throws away the changes you have made to this month and puts back the last saved version.',
+            ]"
+          />
           <button
             type="button"
             class="rounded-full bg-slate-950 px-3 py-1.5 text-xs font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
@@ -61,6 +76,12 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
           <p class="max-w-xs text-center text-[11px] font-semibold text-rose-600" aria-live="polite">{{ saveMessage }}</p>
         }
       </div>
+    } @else if (localSaveNotice) {
+      <div class="fixed left-1/2 top-[421px] z-40 flex -translate-x-1/2 flex-col items-center gap-1 sm:top-[305px] md:top-[201px] lg:top-[149px]">
+        <p class="max-w-xs rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-center text-[11px] font-semibold text-amber-700 shadow-md" aria-live="polite">
+          Saved to this session only — it'll be lost if you refresh. Sign in to save your months.
+        </p>
+      </div>
     }
   `,
 })
@@ -70,6 +91,7 @@ export class SaveStatusPopoverComponent {
   @Input() blockedMessage = '';
   @Input() saveMessage = '';
   @Input() saveState: 'idle' | 'saving' | 'done' | 'error' = 'idle';
+  @Input() localSaveNotice = false;
 
   @Output() readonly discard = new EventEmitter<void>();
   @Output() readonly save = new EventEmitter<void>();

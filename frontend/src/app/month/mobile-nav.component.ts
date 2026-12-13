@@ -1,5 +1,6 @@
 import { Component, ElementRef, EventEmitter, HostListener, Input, Output, inject } from '@angular/core';
 
+import { InfoHintComponent } from './info-hint.component';
 import { MonthOption, MonthPickerDropdownComponent } from './month-picker-dropdown.component';
 import { QuickNavComponent } from './quick-nav.component';
 
@@ -35,13 +36,22 @@ import { QuickNavComponent } from './quick-nav.component';
 @Component({
   selector: 'app-mobile-nav',
   standalone: true,
-  imports: [MonthPickerDropdownComponent, QuickNavComponent],
+  imports: [InfoHintComponent, MonthPickerDropdownComponent, QuickNavComponent],
   template: `
     <!-- md and up: unchanged — still fixed below app-root's own <nav>, which is why this is a
          separate block from the sticky one below rather than the same element at different
          breakpoints. -->
     <div class="pointer-events-none fixed inset-x-0 top-[73px] z-30 mx-auto hidden max-w-[1920px] justify-end px-4 sm:px-6 md:flex lg:px-8">
-      <div class="pointer-events-auto flex flex-wrap items-center justify-end gap-2 rounded-2xl border border-slate-200 bg-white/95 p-1.5 shadow-md backdrop-blur-sm">
+      <div class="relative flex flex-wrap items-center justify-end gap-2 rounded-2xl border border-slate-200 bg-white/95 p-1.5 shadow-md backdrop-blur-sm">
+        <app-info-hint
+          [texts]="[
+            'Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month.',
+            'Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month’s figure. Nothing is saved until you press Save month.',
+            'Wipes this month back to a brand-new one — every account, income and expense box gone, replaced with the defaults a new month starts with — and saves that straight away, deleting what this month held in the database. This cannot be undone with Discard.',
+            'Opens six months of totals side by side, with arrows to scroll a month at a time.',
+            'How this works: saving, months, accounts, expenses and totals',
+          ]"
+        />
         <button
           type="button"
           class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50"
@@ -137,49 +147,59 @@ import { QuickNavComponent } from './quick-nav.component';
 
           @if (menuOpen) {
             <div class="absolute right-0 top-full z-30 mt-2 flex w-72 flex-col gap-1.5 rounded-2xl border border-slate-200 bg-white p-2 shadow-md">
-              <button
-                type="button"
-                class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50"
-                [disabled]="!canGoBack"
-                (click)="emitAndClose(copyPreviousMonth)"
-                title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month."
-              >
-                <span aria-hidden="true">←</span> Copy previous month
-              </button>
-              <button
-                type="button"
-                class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-white"
-                [disabled]="!hasAmounts"
-                (click)="emitAndClose(clearAll)"
-                title="Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month's figure. Nothing is saved until you press Save month."
-              >
-                Clear all
-              </button>
-              <button
-                type="button"
-                class="flex h-11 items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 text-xs font-bold text-rose-700 shadow-sm hover:bg-rose-50"
-                (click)="emitAndClose(requestReset)"
-                title="Wipes this month back to a brand-new one — every account, income and expense box gone, replaced with the defaults a new month starts with — and saves that straight away, deleting what this month held in the database. This cannot be undone with Discard."
-              >
-                Reset month
-              </button>
-              <button
-                type="button"
-                class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100"
-                (click)="emitAndClose(openOverview)"
-                title="Opens six months of totals side by side, with arrows to scroll a month at a time."
-              >
-                6 months overview
-              </button>
-              <button
-                type="button"
-                class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-slate-100"
-                (click)="emitAndClose(openInfo)"
-                title="How this works: saving, months, accounts, expenses and totals"
-              >
-                <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-indigo-50 text-[11px] font-black italic" aria-hidden="true">i</span>
-                How this works
-              </button>
+              <span class="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  class="flex h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-indigo-100 disabled:opacity-40 disabled:hover:bg-indigo-50"
+                  [disabled]="!canGoBack"
+                  (click)="emitAndClose(copyPreviousMonth)"
+                  title="Fills this month in with every amount from the month before it, replacing what is there. Nothing is saved until you press Save month."
+                >
+                  <span aria-hidden="true">←</span> Copy previous month
+                </button>
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-white"
+                  [disabled]="!hasAmounts"
+                  (click)="emitAndClose(clearAll)"
+                  title="Empties every income and expense amount on this month. The totals go back to what the month started at — what this month put into them comes off again, and they keep last month's figure. Nothing is saved until you press Save month."
+                >
+                  Clear all
+                </button>
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  class="flex h-11 items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 text-xs font-bold text-rose-700 shadow-sm hover:bg-rose-50"
+                  (click)="emitAndClose(requestReset)"
+                  title="Wipes this month back to a brand-new one — every account, income and expense box gone, replaced with the defaults a new month starts with — and saves that straight away, deleting what this month held in the database. This cannot be undone with Discard."
+                >
+                  Reset month
+                </button>
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 shadow-sm hover:bg-slate-100"
+                  (click)="emitAndClose(openOverview)"
+                  title="Opens six months of totals side by side, with arrows to scroll a month at a time."
+                >
+                  6 months overview
+                </button>
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  class="flex h-11 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-indigo-700 shadow-sm hover:bg-slate-100"
+                  (click)="emitAndClose(openInfo)"
+                  title="How this works: saving, months, accounts, expenses and totals"
+                >
+                  <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-indigo-50 text-[11px] font-black italic" aria-hidden="true">i</span>
+                  How this works
+                </button>
+              </span>
             </div>
           }
         </div>

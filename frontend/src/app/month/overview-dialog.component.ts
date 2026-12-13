@@ -3,6 +3,7 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
 import { formatMoney } from './month-calc';
 
 import { DialogComponent } from './dialog.component';
+import { InfoHintComponent } from './info-hint.component';
 
 /** One month in the overview: a column of its own. */
 export interface OverviewColumn {
@@ -37,10 +38,16 @@ export interface OverviewRow {
 @Component({
   selector: 'app-overview-dialog',
   standalone: true,
-  imports: [DialogComponent],
+  imports: [DialogComponent, InfoHintComponent],
   template: `
     <app-dialog heading="6 months overview" width="max-w-6xl" (close)="close.emit()">
-      <div class="flex items-start gap-2">
+      <div class="relative flex items-start gap-2">
+        <app-info-hint
+          [texts]="[
+            'Scroll back a month: the month before joins on the left and the last column drops off',
+            'Scroll on a month: the next month joins on the right and the first column drops off',
+          ]"
+        />
         <button
           type="button"
           class="mt-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-100 disabled:opacity-30 md:mt-8"
