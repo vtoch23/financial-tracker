@@ -1523,10 +1523,167 @@ def test_a_brand_new_account_pot_also_reaches_an_already_saved_later_month(db) -
     assert dec_transfer is not None
     assert dec_transfer.amount_pence == 0  # a carried transfer starts fresh, like any other month
 
+    # FIT-19/the ISA pot's owning account must reach December's own layout too, not just its
+    # balance and carrier entry (see test_a_brand_new_accounts_pot_also_seeds_its_own_month_
+    # account_row_in_a_later_month below for the dedicated regression).
+    dec_account = db.scalar(
+        select(MonthAccount).where(MonthAccount.month_id == dec_month.id, MonthAccount.account_id == isa)
+    )
+    assert dec_account is not None
+    assert (dec_account.name, dec_account.kind) == ("ISA", "savings")
 
-def test_resaving_repairs_a_later_month_a_past_bug_left_without_the_pot(db) -> None:
-    """Not just a brand new pot: a plain resave also heals a gap left over from before this
-    reconciling pass existed, since it does not require the key to be new to *this* save."""
+
+def test_a_brand_new_accounts_pot_also_seeds_its_own_month_account_row_in_a_later_month(db) -> None:
+    """Bug 2: seeding a brand new account's pot into an already-saved later month used to insert
+    the `MonthBalance` and the zero-amount carrier `MonthEntry`, but never a `MonthAccount` row for
+    the account that owns it -- so the account could never render as its own card in that later
+    month, and the carrier entry ended up naming an account absent from that month's own layout,
+    violating the invariant `_remove_deleted_accounts_from_later_months` documents.
+
+    Reported symptom: a new "BG Mortgage" account added to January never appeared in an
+    already-saved February.
+    """
+    user_id = make_user(db)
+    jan = month_payload(month="2026-01-01", revision=1)  # no mortgage account yet
+    key = submit_and_apply(db, user_id, jan)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=jan)
+    db.commit()
+
+    feb = month_payload(month="2026-02-01", revision=1)  # February, saved before the mortgage
+    key = submit_and_apply(db, user_id, feb)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=feb)
+    db.commit()
+
+    # Back in January: a new mortgage account is added, funded from MAIN, giving it its own pot.
+    mortgage = uuid.UUID("00000000-0000-0000-0000-0000000000a7")
+    mortgage_pot = deposit_balance_key(mortgage)
+    edited = month_payload(month="2026-01-01", revision=2)
+    edited["accounts"].append({"id": str(mortgage), "name": "BG Mortgage", "kind": "mortgage"})
+    edited["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_" + mortgage.hex,
+            "label": "Deposit",
+            "amountPence": 50000,
+            "accountId": str(mortgage),
+            "isCustom": False,
+            "meta": {"countsToward": mortgage_pot},
+        }
+    )
+    edited["balances"].append({"key": mortgage_pot, "label": "BG Mortgage", "basePence": 0})
+    key = submit_and_apply(db, user_id, edited)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=edited)
+    db.commit()
+
+    feb_month = db.scalar(select(Month).where(Month.month == date(2026, 2, 1)))
+    assert db.get(MonthBalance, (feb_month.id, mortgage_pot)) is not None
+
+    feb_accounts = list(
+        db.scalars(select(MonthAccount).where(MonthAccount.month_id == feb_month.id))
+    )
+    mortgage_row = next((a for a in feb_accounts if a.account_id == mortgage), None)
+    assert mortgage_row is not None
+    assert (mortgage_row.name, mortgage_row.kind) == ("BG Mortgage", "mortgage")
+    # Appended after February's own existing accounts, not colliding with their positions.
+    other_positions = {a.position for a in feb_accounts if a.account_id != mortgage}
+    assert mortgage_row.position == max(other_positions) + 1
+
+    feb_entry = db.scalar(
+        select(MonthEntry).where(
+            MonthEntry.month_id == feb_month.id, MonthEntry.key == "transfer_" + mortgage.hex
+        )
+    )
+    assert feb_entry is not None
+    assert feb_entry.account_id == mortgage  # no longer an orphaned reference
+
+
+def test_deleting_an_account_from_a_later_month_is_not_undone_by_resaving_an_unrelated_earlier_month(
+    db,
+) -> None:
+    """Bug 1: `_seed_new_pots_into_later_months` used to treat *every* pot the saved month ends
+    with as a candidate to reseed into later months, not just one genuinely new to this save -- so
+    a later month's own, deliberate deletion of an account (and its pot) got silently reverted the
+    next time any earlier month still holding that account got resaved for an unrelated reason.
+
+    Reported symptom: a user deleted a duplicate "Looyds credit card" account from a later month,
+    and it came back after an unrelated save elsewhere.
+    """
+    user_id = make_user(db)
+    isa = uuid.UUID("00000000-0000-0000-0000-0000000000a9")
+    isa_pot = deposit_balance_key(isa)
+
+    def _with_isa(**overrides) -> dict:
+        payload = month_payload(**overrides)
+        payload["accounts"].append({"id": str(isa), "name": "ISA", "kind": "savings"})
+        payload["entries"].append(
+            {
+                "kind": "transfer",
+                "key": "transfer_" + isa.hex,
+                "label": "Deposit",
+                "amountPence": 30000,
+                "accountId": str(isa),
+                "isCustom": False,
+                "meta": {"countsToward": isa_pot},
+            }
+        )
+        payload["balances"].append({"key": isa_pot, "label": "ISA", "basePence": 0})
+        return payload
+
+    nov = _with_isa(revision=1)
+    key = submit_and_apply(db, user_id, nov)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
+    db.commit()
+
+    dec = _with_isa(month="2026-12-01", revision=1)
+    key = submit_and_apply(db, user_id, dec)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=dec)
+    db.commit()
+
+    # The user deletes the (duplicate) ISA account directly from December.
+    dec_without_isa = month_payload(month="2026-12-01", revision=2)
+    key = submit_and_apply(db, user_id, dec_without_isa)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=dec_without_isa)
+    db.commit()
+
+    dec_month = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    assert db.get(MonthBalance, (dec_month.id, isa_pot)) is None
+    assert not any(
+        a.account_id == isa
+        for a in db.scalars(select(MonthAccount).where(MonthAccount.month_id == dec_month.id))
+    )
+
+    # November is resaved, unchanged apart from its revision -- an edit unrelated to December.
+    nov["revision"] = 2
+    key = submit_and_apply(db, user_id, nov)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
+    db.commit()
+
+    # December's deliberate deletion stands: the pot, its carrier entry and its account layout
+    # row all stay gone.
+    assert db.get(MonthBalance, (dec_month.id, isa_pot)) is None
+    assert not any(
+        a.account_id == isa
+        for a in db.scalars(select(MonthAccount).where(MonthAccount.month_id == dec_month.id))
+    )
+    assert (
+        db.scalar(
+            select(MonthEntry).where(
+                MonthEntry.month_id == dec_month.id, MonthEntry.key == "transfer_" + isa.hex
+            )
+        )
+        is None
+    )
+
+
+def test_resaving_an_earlier_month_no_longer_repairs_a_later_months_missing_pot(db) -> None:
+    """FIT-19: `_seed_new_pots_into_later_months` used to reseed *any* pot the month being saved
+    ends with that is missing from a later saved month, on the theory that the gap could only be
+    an old bug or an out-of-order save. That same code path was what silently resurrected a pot
+    (and its account) a later month had deliberately dropped — the two cases look identical from
+    here, there being nothing to tell a deliberate deletion apart from a genuine gap — so the
+    repair behaviour is gone along with the resurrection bug it enabled: a plain resave of an
+    earlier month, with nothing new, no longer touches a later month's own missing pot at all,
+    whatever caused it to go missing."""
     user_id = make_user(db)
     pot = custom_pot_key("c_massage")
     nov = month_payload(revision=1)
@@ -1536,8 +1693,8 @@ def test_resaving_repairs_a_later_month_a_past_bug_left_without_the_pot(db) -> N
     apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
     db.commit()
 
-    # December exists (carried forward with the pot), but a past bug (or a hiccup) left it
-    # without one — simulated here by deleting the row directly, bypassing the app entirely.
+    # December exists (carried forward with the pot), but something -- a bug, a hiccup, or the
+    # user themselves -- left it without one, simulated here by deleting the row directly.
     dec_month = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
     db.execute(delete(MonthBalance).where(MonthBalance.month_id == dec_month.id, MonthBalance.key == pot))
     dec_month.status = "saved"  # make December a real saved month, not just the carried draft
@@ -1550,7 +1707,7 @@ def test_resaving_repairs_a_later_month_a_past_bug_left_without_the_pot(db) -> N
     apply_month_save(db, message_id=key, user_id=user_id, payload=nov)
     db.commit()
 
-    assert db.get(MonthBalance, (dec_month.id, pot)) is not None
+    assert db.get(MonthBalance, (dec_month.id, pot)) is None
 
 
 def _save_card(db, user_id, month, revision, *, base, manual=False, card=0, rate=0):
@@ -1976,86 +2133,90 @@ def test_a_mortgage_account_pot_is_carried_forward_and_paid_down(db) -> None:
     assert _balance(db, "2026-12-01", mortgage_pot).base_pence == 24910000
 
 
-def test_seeding_a_later_months_pot_uses_that_months_own_frozen_account_kind(db) -> None:
+def test_a_genuinely_new_pot_still_uses_a_later_months_own_frozen_account_kind(db) -> None:
     """The reported bug's other half (FIT-16, item 4d): `_seed_new_pots_into_later_months` used to
-    read the account's *live, current* kind when recomputing a later saved month's pot, rather
-    than that later month's own frozen layout. Here December was saved while the account was still
-    mortgage-kind (so its pot reduces and charges interest); November is later resaved after the
-    account's kind changed to "current" in the live catalogue, and a gap in December's own pot
-    (simulated, as in `test_resaving_repairs_a_later_month_a_past_bug_left_without_the_pot`) forces
-    `_seed_new_pots_into_later_months` to recompute it from scratch. December's recomputed pot
-    must still reduce and charge interest — it is December's own saved layout that said mortgage,
-    never mind what the account is called today."""
+    read the account's *live, current* kind when seeding a pot into a later saved month, rather
+    than that later month's own frozen layout. This still matters now that the only pots this
+    function ever seeds are genuinely new to the saving month (FIT-19 removed the "repair a stale
+    gap" path — see `test_resaving_an_earlier_month_no_longer_repairs_a_later_months_missing_pot`):
+    December already has the mortgage account in its own frozen layout (kind "mortgage") from its
+    own earlier save, with a real payment feeding a pot that does not exist as a balance there yet;
+    November then introduces that pot for the very first time, declaring the very same account
+    "current" in its own payload. December's seeded pot must still reduce and charge interest from
+    its own frozen "mortgage" layout, never mind what November calls the account."""
+    from typing import NamedTuple
+
+    from app.services.summary import monthly_interest
+
+    class _Acct(NamedTuple):
+        id: object
+        kind: str
+
     user_id = make_user(db)
     mortgage_account = uuid.uuid4()
     mortgage_pot = deposit_balance_key(mortgage_account)
 
-    def _mortgage_payload(month, revision, *, kind="mortgage", payment=5000) -> dict:
-        payload = month_payload(month=month, revision=revision)
-        payload["accounts"].append(
-            {"id": str(mortgage_account), "name": "Mortgage", "kind": kind}
-        )
-        payload["entries"].append(
-            {
-                "kind": "transfer",
-                "key": f"transfer_{mortgage_account.hex}",
-                "label": "Deposit",
-                "amountPence": payment,
-                "accountId": str(mortgage_account),
-                "sourceAccountId": str(MAIN),
-                "meta": {"countsToward": mortgage_pot},
-            }
-        )
-        payload["balances"].append(
-            {
-                "key": mortgage_pot,
-                "label": "Mortgage",
-                "basePence": 1000000,
-                "annualRateBp": 1200,  # 1% a month
-            }
-        )
-        return payload
-
-    november = _mortgage_payload("2026-11-01", 1, payment=5000)
-    key = submit_and_apply(db, user_id, november)
-    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
-    db.commit()
-    nov_row = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
-    # Interest (1% of 1,000,000 = 10,000) outweighs the 5,000 payment, so the pot grows.
-    assert db.get(MonthBalance, (nov_row.id, mortgage_pot)).final_pence == 1005000
-
-    december = _mortgage_payload("2026-12-01", 1, payment=20000)
+    # December is saved first: its own account layout is mortgage-kind, and a real payment already
+    # counts toward the pot, but nothing in its own balances names that pot yet.
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append({"id": str(mortgage_account), "name": "Mortgage", "kind": "mortgage"})
+    december["entries"].append(
+        {
+            "kind": "transfer",
+            "key": f"transfer_{mortgage_account.hex}",
+            "label": "Deposit",
+            "amountPence": 20000,
+            "accountId": str(mortgage_account),
+            "sourceAccountId": str(MAIN),
+            "meta": {"countsToward": mortgage_pot},
+        }
+    )
     key = submit_and_apply(db, user_id, december)
     apply_month_save(db, message_id=key, user_id=user_id, payload=december)
     db.commit()
     dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    assert db.get(MonthBalance, (dec_row.id, mortgage_pot)) is None  # not a pot there yet
 
-    # Simulate a gap left by an older bug: December's own mortgage pot row goes missing, while
-    # its entry (and its own frozen MonthAccount, still kind "mortgage") stay exactly as they are.
-    db.execute(delete(MonthBalance).where(MonthBalance.month_id == dec_row.id, MonthBalance.key == mortgage_pot))
+    # November is saved for the very first time, introducing the pot for real — genuinely new to
+    # this save — and declares the same account "current" in its own payload.
+    november = month_payload(month="2026-11-01", revision=1)
+    november["accounts"].append({"id": str(mortgage_account), "name": "Mortgage", "kind": "current"})
+    november["entries"].append(
+        {
+            "kind": "transfer",
+            "key": f"transfer_{mortgage_account.hex}",
+            "label": "Deposit",
+            "amountPence": 5000,
+            "accountId": str(mortgage_account),
+            "sourceAccountId": str(MAIN),
+            "meta": {"countsToward": mortgage_pot},
+        }
+    )
+    november["balances"].append(
+        {"key": mortgage_pot, "label": "Mortgage", "basePence": 1000000, "annualRateBp": 1200}
+    )
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
     db.commit()
-    assert db.get(MonthBalance, (dec_row.id, mortgage_pot)) is None
 
-    # November is resaved, nothing else changed except the account's kind in the live catalogue.
-    november_recast = _mortgage_payload("2026-11-01", 2, kind="current", payment=5000)
-    key = submit_and_apply(db, user_id, november_recast)
-    apply_month_save(db, message_id=key, user_id=user_id, payload=november_recast)
-    db.commit()
-
-    assert db.get(Account, mortgage_account).kind == "current"  # the live catalogue did change
+    assert db.get(Account, mortgage_account).kind == "current"  # the live catalogue says so now
     dec_month_account = db.scalar(
         select(MonthAccount).where(
             MonthAccount.month_id == dec_row.id, MonthAccount.account_id == mortgage_account
         )
     )
-    assert dec_month_account.kind == "mortgage"  # December's own frozen layout did not
+    assert dec_month_account.kind == "mortgage"  # December's own frozen layout never changed
 
-    reseeded = db.get(MonthBalance, (dec_row.id, mortgage_pot))
-    assert reseeded is not None
-    # Correct (frozen "mortgage"): base 1,005,000 reduced by the 20,000 payment, interest (1% of
-    # 1,005,000 = 10,050) added back on top of what is owed: 1,005,000 - 20,000 + 10,050.
-    assert (reseeded.base_pence, reseeded.delta_pence, reseeded.final_pence) == (
-        1005000,
-        -9950,
-        995050,
+    seeded = db.get(MonthBalance, (dec_row.id, mortgage_pot))
+    assert seeded is not None
+    assert seeded.base_pence == 1005000  # November's final: 1,000,000 base + its own 5,000 payment
+
+    expected_interest = monthly_interest(
+        mortgage_pot, seeded.base_pence, 1200, date(2026, 12, 1),
+        [_Acct(mortgage_account, "mortgage")],
     )
+    assert expected_interest > 0
+    # December's own frozen "mortgage" layout reduces the pot by the payment, net of interest —
+    # never mind that November's own payload calls the same account "current".
+    assert seeded.delta_pence == -20000 + expected_interest
+    assert seeded.final_pence == seeded.base_pence + seeded.delta_pence

@@ -47,9 +47,15 @@ const VIEWPORT_MARGIN = 16;
     >i</button>
     @if (open) {
       <div class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/50 p-4" (click)="open = false">
-        <div class="max-h-[80vh] max-w-xs overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl" (click)="$event.stopPropagation()">
+        <div class="relative max-h-[80vh] max-w-xs overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl" (click)="$event.stopPropagation()">
+          <button
+            type="button"
+            class="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            (click)="open = false"
+            aria-label="Close"
+          >✕</button>
           @for (g of groups; track g.label) {
-            <div class="mb-3 last:mb-0">
+            <div class="mb-3 pr-6 last:mb-0">
               <p class="mb-1 text-[11px] font-black uppercase tracking-wide text-indigo-700">{{ g.label }}</p>
               <ul class="list-disc space-y-1 pl-4 text-sm leading-relaxed text-slate-700">
                 @for (t of g.items; track $index) { <li>{{ t }}</li> }
@@ -67,8 +73,14 @@ const VIEWPORT_MARGIN = 16;
         [style.top.px]="desktopY"
         data-testid="desktop-hint-panel"
       >
+        <button
+          type="button"
+          class="absolute right-1.5 top-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          (click)="hideDesktop()"
+          aria-label="Close"
+        >✕</button>
         @for (g of groups; track g.label) {
-          <div class="mb-2 last:mb-0">
+          <div class="mb-2 pr-5 last:mb-0">
             <p class="mb-1 text-[11px] font-black uppercase tracking-wide text-indigo-700">{{ g.label }}</p>
             <ul class="list-disc space-y-1 pl-4 text-xs leading-relaxed text-slate-700">
               @for (t of g.items; track $index) { <li>{{ t }}</li> }

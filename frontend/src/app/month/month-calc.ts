@@ -138,39 +138,35 @@ export function syncDepositBalances(state: MonthState): boolean {
 }
 
 /**
- * The one-shot default behind "each custom account creates a pot of its own": called when an
- * account becomes a money-holding kind (`POT_ACCOUNT_KINDS`) for the first time — either by being
- * funded (its "Deposit" row appears) or by its kind changing. Creates the pot if it does not
+ * The one-shot default behind "each custom account creates a pot of its own": every account gets
+ * its own pot the moment it is created — `addAccount` always forces this, for every kind, so a
+ * savings, investments, credit or mortgage account no longer waits on a "Deposit" row to appear
+ * before it gets one, the same as a spending account always has. Creates the pot if it does not
  * already exist, and links the account's transfer entry to it; does nothing otherwise, so calling
  * it again after the user deleted the pot with × does not bring it back on its own.
- *
- * A spending account (`SPENDING_POT_KINDS`) is not usually funded by another account — it gets its
- * pot straight away, with nothing to link a Deposit to.
  *
  * Every Deposit line already sitting on the account gets linked here, not just one — an account
  * can carry several (each naming its own source), and all of them need to count toward the pot
  * being created, e.g. a month saved before this function linked every line, or a kind change made
  * on an account that already had more than one.
  *
- * `force` skips the "wait until funded" rule below. It exists for the handful of call sites where
- * the user has just done something that is deliberately and solely about the pot itself — typing a
- * starting balance or rate straight into the account card, or clicking "Create a pot" — so there is
- * no sense in which the pot should fail to appear just because no Deposit line happens to exist yet
- * (the user may have removed it, or the account may predate any account it could be funded from).
- * The implicit callers above (funding, a kind change, the account's own creation) keep the
- * unforced, lazy behaviour: they should not litter an empty pot in anticipation of one.
+ * `force` skips the "wait until funded" rule below. Every call site that is deliberately and
+ * solely about the pot itself forces it: the account's own creation, a kind change, typing a
+ * starting balance or rate straight into the account card, and clicking "Create a pot" — there is
+ * no sense in which the pot should fail to appear in any of those, forced or not, just because no
+ * Deposit line happens to exist yet. The one remaining unforced caller, `addDepositLine`, is left
+ * lazy for an account that predates "always eager on creation" and so may still have no pot of its
+ * own (a month saved under the old rule) — a Deposit line arriving is as good a moment as any to
+ * create one, same as it always was, and a self-funded kind (`SPENDING_POT_KINDS`) never needed to
+ * wait regardless.
  */
 export function ensureAccountPot(state: MonthState, account: Account, force = false): void {
-  const selfFunded = SPENDING_POT_KINDS.has(account.kind);
-  if (!POT_ACCOUNT_KINDS.has(account.kind) && !selfFunded) return;
   const key = depositBalanceKey(account.id);
   if (state.balances.some((b) => b.key === key)) return; // already exists: leave it exactly as it is
-  // Nothing to link to yet — wait until the account is actually funded. Being a money-holding
-  // kind with no Deposit row creates no pot in anticipation of one; the two are created together,
-  // whichever of "funded" and "the right kind" happens second. A self-funded kind, or a forced
-  // call, skips this wait.
+  // Nothing to link to yet — wait until the account is actually funded, unless it is a self-funded
+  // kind (SPENDING_POT_KINDS) or the caller already knows the pot should exist regardless (force).
   const transfers = state.entries.filter((e) => e.kind === 'transfer' && e.accountId === account.id);
-  if (transfers.length === 0 && !selfFunded && !force) return;
+  if (transfers.length === 0 && !SPENDING_POT_KINDS.has(account.kind) && !force) return;
   const annualRate = account.kind === 'mortgage' ? MORTGAGE_DEFAULT_RATE : 0;
   state.balances.push({ key, label: account.name, base: 0, baseManual: true, annualRate });
   for (const transfer of transfers) transfer.countsToward = key;
@@ -319,9 +315,19 @@ export function toSignedPence(pounds: number | null | undefined): number {
   return Number.isFinite(value) ? Math.round(value * 100) : 0;
 }
 
+/** The number of days in a `YYYY-MM` month, e.g. `'2026-02'` → 28 — `new Date(y, m, 0)` is the last day of month `m` (1-indexed), so this follows JS's own Gregorian leap-year rules. */
+function daysInMonth(month: string): number {
+  const [year, m] = month.split('-').map(Number);
+  return new Date(year, m, 0).getDate();
+}
+
 /**
- * One month's interest on what is owed: the opening balance times a twelfth of the annual rate,
- * so 2.91% on £205,733 is £498.90. Mirror of `monthly_interest` in the backend's summary.py.
+ * One month's interest on what is owed: the opening balance times the rate accrued daily over the
+ * actual number of days in this month (annual rate ÷ 365 × days), not a flat twelfth — this is how
+ * UK mortgage lenders actually bill (confirmed against a real statement: the old flat ÷12 formula
+ * overstated interest by several pounds vs. the lender's daily-accrual figure for that month).
+ * Fixed 365-day divisor year-round (not 366 in a leap year) — the common "actual/365" convention.
+ * Mirror of `monthly_interest` in the backend's summary.py.
  *
  * Interest is charged on what the month opens with, before anything is paid off it — which is how
  * a lender bills it. Nothing is charged on a total with no rate, nor on one that is not in debt
@@ -329,12 +335,14 @@ export function toSignedPence(pounds: number | null | undefined): number {
  */
 export function monthlyInterestPence(
   balance: Pick<Balance, 'key' | 'base' | 'annualRate'>,
-  accounts: AccountLike[] = [],
+  accounts: AccountLike[],
+  month: string,
 ): number {
   if (!isInterestBearing(balance.key, accounts)) return 0;
   const rate = Number(balance.annualRate);
   if (!Number.isFinite(rate) || rate <= 0) return 0;
-  return Math.round((Math.max(0, toSignedPence(balance.base)) * rate) / 1200);
+  const days = daysInMonth(month);
+  return Math.round((Math.max(0, toSignedPence(balance.base)) * rate * days) / 36500);
 }
 
 export function calculateMonth(state: MonthState): MonthTotals {
@@ -403,7 +411,7 @@ export function calculateMonth(state: MonthState): MonthTotals {
   const balancesInterestPence: Record<string, number> = {};
   const balancesFinalPence: Record<string, number> = {};
   for (const balance of state.balances) {
-    const interest = paid.has(balance.key) ? monthlyInterestPence(balance, state.accounts) : 0;
+    const interest = paid.has(balance.key) ? monthlyInterestPence(balance, state.accounts, state.month) : 0;
     balancesInterestPence[balance.key] = interest;
     balancesDeltaPence[balance.key] = (balancesDeltaPence[balance.key] ?? 0) + interest;
     balancesFinalPence[balance.key] = toSignedPence(balance.base) + balancesDeltaPence[balance.key];

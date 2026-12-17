@@ -31,8 +31,10 @@ pays a card down is real income and real money leaving, but it was never pocket 
 
 from __future__ import annotations
 
+import calendar
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Protocol
 
 DIRECTIONS = {"add": 1, "subtract": -1}
@@ -176,24 +178,34 @@ def balance_direction(entry: _Entry, key: str, accounts: Sequence[_Account] = ()
     return -1 if is_reducing_balance(key, accounts) else 1
 
 
-def monthly_interest(
-    key: str, base_pence: int, annual_rate_bp: int, accounts: Sequence[_Account] = ()
-) -> int:
-    """One month's interest on what is owed: the opening balance times a twelfth of the rate.
+def _days_in_month(month: date) -> int:
+    return calendar.monthrange(month.year, month.month)[1]
 
-    The rate is in basis points a year (291 = 2.91%), so 2.91% on 20,573,300p is 49,890p. Interest
-    is charged on what the month opens with, before anything is paid off it, which is how a lender
-    bills it. A total with no rate, or one not in debt, is charged nothing. Mirror of
-    `monthlyInterestPence` in the frontend's month-calc.ts.
+
+def monthly_interest(
+    key: str, base_pence: int, annual_rate_bp: int, month: date, accounts: Sequence[_Account] = ()
+) -> int:
+    """One month's interest on what is owed: the opening balance times the rate accrued daily
+    over the actual number of days in this month (annual rate ÷ 365 × days), not a flat twelfth —
+    this is how UK mortgage lenders actually bill (confirmed against a real statement: our old flat
+    ÷12 formula overstated interest by several pounds vs. the lender's daily-accrual figure). Fixed
+    365-day divisor year-round (not 366 in a leap year) — the common "actual/365" convention.
+
+    The rate is in basis points a year (291 = 2.91%). Interest is charged on what the month opens
+    with, before anything is paid off it, which is how a lender bills it. A total with no rate, or
+    one not in debt, is charged nothing. Mirror of `monthlyInterestPence` in the frontend's
+    month-calc.ts.
     """
     if not is_interest_bearing(key, accounts) or annual_rate_bp <= 0:
         return 0
-    return round(max(0, base_pence) * annual_rate_bp / 120_000)
+    days = _days_in_month(month)
+    return round(max(0, base_pence) * annual_rate_bp * days / 3_650_000)
 
 
 def calculate_month(
     entries: Iterable[_Entry],
     balances: Iterable[_Balance],
+    month: date,
     accounts: Sequence[_Account] = (),
 ) -> MonthTotals:
     """income = income lines; outgoing = expense lines plus earmarked income; remaining =
@@ -207,7 +219,8 @@ def calculate_month(
     other line, via `linked_balance`.
 
     Income that names a total is counted twice over, once in and once out, so it shows up in the
-    month's income without ever reaching what is left to spend.
+    month's income without ever reaching what is left to spend. `month` is the calendar month
+    being charged, used only to size interest accrual to its actual day count.
     """
     pots = list(balances)
     kind_of = {a.id: a.kind for a in accounts}
@@ -241,7 +254,7 @@ def calculate_month(
     # it once the month's interest is covered: that remainder is the capital repaid.
     interest = {
         b.key: (
-            monthly_interest(b.key, b.base_pence, b.annual_rate_bp, accounts)
+            monthly_interest(b.key, b.base_pence, b.annual_rate_bp, month, accounts)
             if b.key in paid
             else 0
         )

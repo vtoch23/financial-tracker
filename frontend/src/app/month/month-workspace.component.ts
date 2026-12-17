@@ -410,19 +410,19 @@ class DragReorder<TId> {
 
                   @if (!isCollapsed(account)) {
                   @if (takesPot(account)) {
-                    <div class="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <label class="flex min-w-0 items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Starting balance
-                        <span class="shrink-0 text-xs font-bold text-slate-400">£</span>
-                        <input class="w-20 min-w-0 rounded-md border border-slate-200 bg-white px-1 py-0 text-right text-[11px] font-semibold normal-case tracking-normal text-slate-700 outline-none" type="number" step="0.01" [ngModel]="potStartOf(account)" (ngModelChange)="setPotStart(account, $event)" [attr.aria-label]="account.name + ' starting balance'" title="What this account already holds, before anything this month moves. Builds up its pot in Monthly total pots from here — always what you last typed, never silently moved by editing an earlier month." />
-                      </label>
-                      @if (account.kind === 'mortgage') {
-                        <label class="flex min-w-0 items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Rate
-                          <input class="w-14 min-w-0 rounded-md border border-slate-200 bg-white px-1 py-0 text-right text-[11px] font-semibold normal-case tracking-normal text-slate-700 outline-none" type="number" min="0" max="100" step="0.01" [ngModel]="potRateOf(account)" (ngModelChange)="setPotRate(account, $event)" [attr.aria-label]="account.name + ' interest rate, percent a year'" title="The interest this mortgage charges a year. Each month's interest is the opening balance times a twelfth of it, and only what a Deposit leaves over comes off the debt." />%
+                    <div class="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                        <label class="flex min-w-0 items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Starting balance
+                          <span class="shrink-0 text-xs font-bold text-slate-400">£</span>
+                          <input class="w-20 min-w-0 rounded-md border border-slate-200 bg-white px-1 py-0 text-right text-[11px] font-semibold normal-case tracking-normal text-slate-700 outline-none" type="number" step="0.01" [ngModel]="potStartOf(account)" (ngModelChange)="setPotStart(account, $event)" [attr.aria-label]="account.name + ' starting balance'" title="What this account already holds, before anything this month moves. Builds up its pot in Monthly total pots from here — always what you last typed, never silently moved by editing an earlier month." />
                         </label>
-                      }
-                      @if (!isSpendingAccount(account)) {
-                        <button type="button" class="rounded-md px-1.5 py-0.5 text-[10px] font-bold" [class]="hasPot(account) ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'" [disabled]="hasPot(account)" (click)="createPot(account)" [attr.aria-label]="(hasPot(account) ? account.name + ' already has a pot' : 'Create a pot for ' + account.name) + ' in Monthly total pots'" [attr.title]="hasPot(account) ? account.name + ' already has its own pot in Monthly total pots, fed by every Deposit line into it.' : 'Gives ' + account.name + ' its own pot in Monthly total pots, and links every Deposit line into it to feed it.'">{{ hasPot(account) ? 'In a pot' : 'Create a pot' }}</button>
-                      }
+                        @if (account.kind === 'mortgage') {
+                          <label class="flex min-w-0 items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">Rate
+                            <input class="w-14 min-w-0 rounded-md border border-slate-200 bg-white px-1 py-0 text-right text-[11px] font-semibold normal-case tracking-normal text-slate-700 outline-none" type="number" min="0" max="100" step="0.01" [ngModel]="potRateOf(account)" (ngModelChange)="setPotRate(account, $event)" [attr.aria-label]="account.name + ' interest rate, percent a year'" title="The interest this mortgage charges a year. Each month's interest is the opening balance times a twelfth of it, and only what a Deposit leaves over comes off the debt." />%
+                          </label>
+                        }
+                      </div>
+                      <button type="button" class="ml-auto shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-bold" [class]="hasPot(account) ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'" [disabled]="hasPot(account)" (click)="createPot(account)" [attr.aria-label]="(hasPot(account) ? account.name + ' already has a pot' : 'Create a pot for ' + account.name) + ' in Monthly total pots'" [attr.title]="hasPot(account) ? account.name + ' already has its own pot in Monthly total pots, fed by every Deposit line into it.' : 'Gives ' + account.name + ' its own pot in Monthly total pots, and links every Deposit line into it to feed it.'">{{ hasPot(account) ? 'In a pot' : 'Create a pot' }}</button>
                     </div>
                   }
 
@@ -447,9 +447,6 @@ class DragReorder<TId> {
                             <input class="w-16 min-w-0 border-0 bg-transparent text-right text-sm font-black text-indigo-900 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="transfer.amount" (ngModelChange)="markChanged()" [attr.aria-label]="'Deposit into ' + account.name" data-testid="transfer-in" />
                             <button type="button" class="h-5 w-5 shrink-0 rounded-md text-indigo-400 hover:bg-white hover:text-rose-600" (click)="removeDepositLine(transfer.key)" aria-label="Remove this Deposit line">×</button>
                           </div>
-                          @if (takesPot(account) && isSpendingAccount(account)) {
-                            <button type="button" class="w-20 shrink-0 rounded-lg px-1 text-[9px] leading-tight font-bold" [class]="isAccumulating(transfer) ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'" [disabled]="isAccumulating(transfer)" (click)="accumulate(transfer)" [attr.aria-label]="(isAccumulating(transfer) ? account.name + ' already has a pot' : 'Create a pot for ' + account.name) + ' in Monthly total pots'" [attr.title]="isAccumulating(transfer) ? account.name + ' already has its own pot in Monthly total pots, fed by this Deposit.' : 'Gives ' + account.name + ' its own pot in Monthly total pots, fed by this Deposit every month.'">{{ isAccumulating(transfer) ? 'In a pot' : 'Create a pot' }}</button>
-                          }
                         </div>
                       }
                       <!-- No new line can be added any more (see takesDeposits), but one already
@@ -873,7 +870,7 @@ export class MonthWorkspaceComponent implements DoCheck {
       countsTowardDirection: null,
       sourceAccountId: source,
     });
-    ensureAccountPot(this.state, account);
+    ensureAccountPot(this.state, account); // unforced: see ensureAccountPot's doc comment
     this.markChanged();
   }
 
@@ -883,13 +880,15 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /**
-   * Changing an account's kind to a money-holding one gives it a pot of its own from that moment
-   * on, the same default `ensureAccountPot` applies when it is first funded — not a standing rule,
-   * so it does nothing if the account already has one (or had one and the user deleted it, only to
-   * change the kind again afterwards — that re-triggers the default, which is the one way back in).
+   * Changing an account's kind gives it a pot of its own straight away, same as its own creation
+   * does — not a standing rule, so it does nothing if the account already has one (or had one and
+   * the user deleted it, only to change the kind again afterwards — that re-triggers the default,
+   * which is the one way back in). Forced for the same reason `addAccount` is: adopting a kind is
+   * as deliberate a signal as creating the account with it in the first place, so there is no
+   * Deposit line to wait for here either.
    */
   protected onAccountKindChange(account: Account): void {
-    ensureAccountPot(this.state, account);
+    ensureAccountPot(this.state, account, true);
     this.markChanged();
   }
 
@@ -1267,10 +1266,11 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /**
-   * The account card's own "Create a pot", for a savings or credit account: gives the account its
-   * pot if it does not already have one, and links every one of its Deposit lines to it — the
-   * same effect "Create a pot" on one Deposit line always had, just applied to all of them at
-   * once, since the pot belongs to the whole account rather than to any single line.
+   * The account card's own "Create a pot", next to its Starting balance field — for every account
+   * kind alike, spending included, now that every account gets a pot the moment it is created
+   * (see `ensureAccountPot`). Gives the account its pot if it does not already have one, and links
+   * every one of its Deposit lines to it, since the pot belongs to the whole account rather than
+   * to any single line.
    */
   protected createPot(account: Account): void {
     // Forced: this button is only enabled when `hasPot(account)` is false, so it must always
@@ -1358,7 +1358,9 @@ export class MonthWorkspaceComponent implements DoCheck {
         sourceAccountId: null,
       });
     }
-    ensureAccountPot(this.state, account);
+    // Forced: every account gets a pot the moment it exists, regardless of kind or whether a
+    // Deposit line is sitting on it yet — see ensureAccountPot's doc comment.
+    ensureAccountPot(this.state, account, true);
     this.markChanged();
   }
 
@@ -1718,7 +1720,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   protected rateHint(b: Balance): string {
-    const monthly = this.money(monthlyInterestPence(b, this.state.accounts));
+    const monthly = this.money(monthlyInterestPence(b, this.state.accounts, this.state.month));
     return b.annualRate > 0
       ? `${b.annualRate}% a year on ${this.totalLabel(b)}, which is ${monthly} of interest this month on what it starts at. A payment covers that first, and only the rest comes off the debt. Change it on the account card.`
       : `${this.totalLabel(b)} has no interest rate yet, so the whole payment comes off it. Give it one on the account card, and a payment will come off it by what is left once the month's interest is covered — the capital.`;
