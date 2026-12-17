@@ -141,7 +141,7 @@ def apply_month_save(
     # by its own stale snapshot and its name wrongly collides with the incoming one replacing it.
     _upsert_accounts(db, user_id, command, exclude_month_id=month.id if month is not None else None)
 
-    totals = calculate_month(command.entries, command.balances, command.accounts)
+    totals = calculate_month(command.entries, command.balances, command.month, command.accounts)
     if command.client_totals and (
         command.client_totals.remaining_pence != totals.remaining_pence
         or command.client_totals.outgoing_pence != totals.outgoing_pence
@@ -219,9 +219,18 @@ def apply_month_save(
             db, user_id, command.month, previous_finals, totals.balances_final,
             previous_rates, new_rates,
         )
-    # Run regardless of whether anything just changed: it repairs a gap left by an older bug or a
-    # save that landed out of order, the same way it seeds a pot genuinely new this time.
-    _seed_new_pots_into_later_months(db, user_id, command.month, totals.balances_final, command)
+    # Only a pot genuinely new to *this* save of this month -- never one this month already held
+    # before -- is a candidate to seed forward: a pot already present in `previous_finals` but
+    # missing from some later month got that way because that later month deliberately dropped it
+    # (e.g. deleting a duplicate account), and nothing here can tell that apart from an old bug's
+    # gap, so it is no longer silently restored just because an unrelated earlier save ran. See
+    # `_seed_new_pots_into_later_months`'s own docstring.
+    new_pot_finals = (
+        totals.balances_final
+        if previous_finals is None
+        else {k: v for k, v in totals.balances_final.items() if k not in previous_finals}
+    )
+    _seed_new_pots_into_later_months(db, user_id, command.month, new_pot_finals, command)
     # Forward-only, like the two calls above, and reaching every later month regardless of status
     # for the same reason: an account dropped from this month's own layout must disappear from
     # every month after it, not just whatever draft `_carry_forward` rewrites next. Safe to run
@@ -512,18 +521,29 @@ def _seed_new_pots_into_later_months(
     new_finals: dict[str, int],
     command: MonthSavePayload,
 ) -> None:
-    """Every pot this month holds — an account's own, or one made with "Create a pot" — reaches
-    every already-saved later month too, the same way it already reaches the very next one
-    (`_carry_forward`). Unlike a plain expense or transfer line, which is each later month's own
-    business (see `_shift_later_months`, and the frontend's `carriesToNextMonth`), a pot missing
-    from one of them — because it is genuinely new this save, or because an older bug or an
-    out-of-order save left a gap — is seeded in there, carrying whichever line feeds it along (at
-    a zero amount, the same as any other line that carries forward) so it has something to belong
-    to; a month that already has it is left exactly as it is.
+    """A pot genuinely new to this save — an account's own, or one made with "Create a pot" —
+    reaches every already-saved later month too, the same way it already reaches the very next one
+    (`_carry_forward`). `new_finals` is this save's genuinely-new keys only (the caller,
+    `apply_month_save`, has already filtered out anything this month held before this very save),
+    never the month's whole current set of pots: a later month missing one of those because it
+    deliberately dropped the pot itself (deleting an account, say) must not have it silently
+    restored just because some earlier month that still has it gets resaved for an unrelated
+    reason — there is nothing in a bare "missing" to tell that apart from an old bug's gap, so this
+    no longer tries to repair that case at all, only ever to seed a pot forward the first time this
+    save gives rise to it. Unlike a plain expense or transfer line, which is each later month's own
+    business (see `_shift_later_months`, and the frontend's `carriesToNextMonth`), a genuinely new
+    pot is seeded in there, carrying whichever line feeds it along (at a zero amount, the same as
+    any other line that carries forward) so it has something to belong to; a month that already has
+    it is left exactly as it is. An account's own pot also seeds that month's own `MonthAccount`
+    row when it does not already have the owning account in its layout, so the carrier entry never
+    ends up naming an account absent from that month's own layout (see `MonthAccount`'s docstring).
     """
     if not new_finals:
         return
     balance_by_key = {b.key: b for b in command.balances}
+    # An account's own pot's owning account, so a later month that has never had this account in
+    # its layout gets a `MonthAccount` row for it too, below.
+    account_by_deposit_key = {deposit_balance_key(a.id): a for a in command.accounts}
     # Whichever line feeds a pot: a money-in "deposit" or "transfer" line always feeds its
     # account's own total; anything else is whatever names the pot via `countsToward`. A transfer
     # wins over another candidate, since it is the one line an account's own pot is normally fed
@@ -582,6 +602,27 @@ def _seed_new_pots_into_later_months(
                 existing_line = _month_entry(month.id, entry, amount_pence=0, position=10_000)
                 db.add(existing_line)
                 month_entries.append(existing_line)
+            owning_account = account_by_deposit_key.get(key)
+            if owning_account is not None and not any(
+                a.account_id == owning_account.id for a in month_accounts
+            ):
+                # This later month never had the owning account in its own layout either:
+                # without this, `existing_line` above would name an account absent from this
+                # month's own `MonthAccount` rows, and the account could never render as its own
+                # card here. Appended after whatever positions this month's layout already uses.
+                next_position = max((a.position for a in month_accounts), default=-1) + 1
+                new_month_account = MonthAccount(
+                    month_id=month.id,
+                    account_id=owning_account.id,
+                    name=owning_account.name,
+                    kind=owning_account.kind,
+                    position=next_position,
+                )
+                db.add(new_month_account)
+                month_accounts.append(new_month_account)
+                account_kinds.append(
+                    _AccountKind(new_month_account.account_id, new_month_account.kind)
+                )
             new_balance = MonthBalance(
                 month_id=month.id,
                 key=key,
@@ -600,7 +641,7 @@ def _seed_new_pots_into_later_months(
                 for e in month_entries
             ]
             pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in month_balances]
-            totals = calculate_month(lines, pots, account_kinds)
+            totals = calculate_month(lines, pots, month.month, account_kinds)
             for balance in month_balances:
                 if balance.key not in new_here:
                     continue
@@ -720,7 +761,7 @@ def _remove_deleted_accounts_from_later_months(
             pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in remaining_balances]
             previous_finals = {b.key: b.final_pence for b in remaining_balances}
             previous_rates = {b.key: b.annual_rate_bp for b in remaining_balances}
-            totals = calculate_month(lines, pots, account_kinds)
+            totals = calculate_month(lines, pots, month.month, account_kinds)
             for balance in remaining_balances:
                 balance.delta_pence = totals.balances_delta[balance.key]
                 balance.final_pence = totals.balances_final[balance.key]
@@ -836,7 +877,7 @@ def _carry_forward(
         pots.append(_Pot(balance.key, base, balance.annual_rate_bp))
 
     # Nothing that moves a pot carries an amount, so the deltas above stay zero.
-    draft_totals = calculate_month(lines, pots, command.accounts)
+    draft_totals = calculate_month(lines, pots, following.month, command.accounts)
     following.total_income_pence = draft_totals.income_pence
     following.total_outgoing_pence = draft_totals.outgoing_pence
     following.remaining_pence = draft_totals.remaining_pence

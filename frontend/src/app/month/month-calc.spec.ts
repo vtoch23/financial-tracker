@@ -1796,12 +1796,17 @@ describe('interest on what is owed', () => {
   });
 
   it('works out a month of interest from the annual rate', () => {
-    // 2.91% of £205,733 is £5,986.83 a year, so £498.90 a month.
-    expect(monthlyInterestPence({ key: MORTGAGE_TOTAL, base: 205733, annualRate: 2.91 }, mortgageAccounts)).toBe(49890);
-    expect(monthlyInterestPence({ key: MORTGAGE_TOTAL, base: 205733, annualRate: 0 }, mortgageAccounts)).toBe(0);
-    expect(monthlyInterestPence({ key: MORTGAGE_TOTAL, base: -5000, annualRate: 2.91 }, mortgageAccounts)).toBe(0); // nothing owed
+    // 2.91% of £205,733 a year, accrued daily (actual/365) over November's 30 days:
+    // 20,573,300p * 2.91 * 30 / 36500 = 49,207p (£492.07) — a few pounds less than a flat twelfth.
+    expect(monthlyInterestPence({ key: MORTGAGE_TOTAL, base: 205733, annualRate: 2.91 }, mortgageAccounts, '2026-11')).toBe(
+      49207,
+    );
+    expect(monthlyInterestPence({ key: MORTGAGE_TOTAL, base: 205733, annualRate: 0 }, mortgageAccounts, '2026-11')).toBe(0);
+    expect(monthlyInterestPence({ key: MORTGAGE_TOTAL, base: -5000, annualRate: 2.91 }, mortgageAccounts, '2026-11')).toBe(
+      0,
+    ); // nothing owed
     // Only a mortgage is split: every other kind of pot takes a payment in full.
-    expect(monthlyInterestPence({ key: CREDIT_POT, base: 205733, annualRate: 2.91 }, month.accounts)).toBe(0);
+    expect(monthlyInterestPence({ key: CREDIT_POT, base: 205733, annualRate: 2.91 }, month.accounts, '2026-11')).toBe(0);
   });
 
   it('identifies a mortgage-kind pot as reducing and interest-bearing, and a custom pot as neither', () => {
@@ -1812,17 +1817,18 @@ describe('interest on what is owed', () => {
   });
 
   it('takes the interest out of the payment and puts the rest against the debt', () => {
+    // mortgage() dates this '2026-11' (30 days): 20,573,300p * 2.91 * 30 / 36500 = 49,207p.
     const totals = calculateMonth(mortgage(900));
-    expect(totals.balancesInterestPence[MORTGAGE_TOTAL]).toBe(49890);
-    expect(totals.balancesFinalPence[MORTGAGE_TOTAL]).toBe(20573300 - 40110); // £401.10 of capital
+    expect(totals.balancesInterestPence[MORTGAGE_TOTAL]).toBe(49207);
+    expect(totals.balancesFinalPence[MORTGAGE_TOTAL]).toBe(20573300 - 40793); // £407.93 of capital
     expect(totals.outgoingPence).toBe(90000); // paying the mortgage down leaves pocket money too
   });
 
   it('charges the interest once, however many payments go in', () => {
     const state = mortgage(900);
     state.entries.push({ kind: 'expense', key: 'c_overpay', label: 'Overpayment', amount: 100, accountId: MAIN, isCustom: true, countsToward: MORTGAGE_TOTAL, countsTowardDirection: null , sourceAccountId: null });
-    expect(calculateMonth(state).balancesInterestPence[MORTGAGE_TOTAL]).toBe(49890);
-    expect(calculateMonth(state).balancesFinalPence[MORTGAGE_TOTAL]).toBe(20573300 + 49890 - 100000);
+    expect(calculateMonth(state).balancesInterestPence[MORTGAGE_TOTAL]).toBe(49207);
+    expect(calculateMonth(state).balancesFinalPence[MORTGAGE_TOTAL]).toBe(20573300 + 49207 - 100000);
   });
 
   it('charges nothing in a month that pays nothing, so an empty month never grows the debt', () => {
@@ -1832,7 +1838,7 @@ describe('interest on what is owed', () => {
   });
 
   it('grows the debt when the payment does not cover the interest', () => {
-    expect(calculateMonth(mortgage(100)).balancesFinalPence[MORTGAGE_TOTAL]).toBe(20573300 + 49890 - 10000);
+    expect(calculateMonth(mortgage(100)).balancesFinalPence[MORTGAGE_TOTAL]).toBe(20573300 + 49207 - 10000);
   });
 
   it('puts the whole payment against a pot with no rate, as before', () => {
@@ -1846,12 +1852,13 @@ describe('interest on what is owed', () => {
     expect(buildMonthPayload(mortgage(900, 0)).balances[0].annualRateBp).toBe(0);
   });
 
-  // The worked example every amortisation table uses: I = B x r, C = M - I, B - C left owing.
-  it('matches the standard worked example: £200,000 at 4.5%, paying £1,265.30', () => {
+  // Daily accrual (actual/365) over November's 30 days, not the flat-twelfth amortisation-table
+  // convention: I = 20,000,000p x 4.5 x 30 / 36500 = 73,973p.
+  it('accrues daily over the month: £200,000 at 4.5%, paying £1,265.30', () => {
     const totals = calculateMonth(mortgage(1265.3, 4.5, 200000));
-    expect(totals.balancesInterestPence[MORTGAGE_TOTAL]).toBe(75000); // I = 200,000 x 0.00375
-    expect(totals.balancesDeltaPence[MORTGAGE_TOTAL]).toBe(-51530); // C = 1,265.30 - 750
-    expect(totals.balancesFinalPence[MORTGAGE_TOTAL]).toBe(19948470); // £199,484.70 still owing
+    expect(totals.balancesInterestPence[MORTGAGE_TOTAL]).toBe(73973);
+    expect(totals.balancesDeltaPence[MORTGAGE_TOTAL]).toBe(-52557); // C = 1,265.30 - 739.73
+    expect(totals.balancesFinalPence[MORTGAGE_TOTAL]).toBe(19947443); // £199,474.43 still owing
   });
 
   it('carries the rate into the later months, since it belongs to the debt', () => {
@@ -1869,8 +1876,8 @@ describe('interest on what is owed', () => {
       months.push(totals.balancesInterestPence[MORTGAGE_TOTAL]);
       base = totals.balancesFinalPence[MORTGAGE_TOTAL] / 100;
     }
-    expect(months).toEqual([49890, 49793, 49695]); // interest falls as the balance does
-    expect(Math.round(base)).toBe(204527);
+    expect(months).toEqual([49207, 49109, 49011]); // interest falls as the balance does
+    expect(Math.round(base)).toBe(204506);
   });
 });
 

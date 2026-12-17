@@ -1,9 +1,9 @@
 import { Component } from '@angular/core';
 
 /**
- * Below `md` only — the left-hand half of row 1 of the mobile toolbar (see `app-mobile-nav`,
+ * Below `lg` only — the left-hand half of row 1 of the mobile toolbar (see `app-mobile-nav`,
  * which mounts this beside its own hamburger button, puts the "Accounts" title above it, and
- * owns the sticky wrapper both rows sit in). At `md` and up every section is already in view,
+ * owns the sticky wrapper both rows sit in). At `lg` and up every section is already in view,
  * there is nothing to jump to, so this is never mounted there.
  */
 @Component({

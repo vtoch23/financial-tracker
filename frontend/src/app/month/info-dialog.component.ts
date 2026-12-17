@@ -86,6 +86,9 @@ import { DialogComponent } from './dialog.component';
               <li>The <span class="font-bold text-emerald-700">green Savings</span> and <span class="font-bold text-rose-700">red Credit</span> boxes feed the matching pots on the right.</li>
               <li><strong class="font-bold text-slate-800">Savings</strong> and <strong class="font-bold text-slate-800">Investments</strong> accounts use <strong class="font-bold text-slate-800">Deposit</strong> instead of a money-in line, building up <strong class="font-bold text-slate-800">&lt;account name&gt; total</strong> the same way.</li>
               <li><strong class="font-bold text-slate-800">Deposit</strong> isn't checked against the expense funding it — keeping the two in step is on you.</li>
+              <li class="rounded-lg bg-amber-50 px-2 py-1.5 text-amber-800">
+                <strong class="font-bold">Important note:</strong> a Deposit into a Savings, Investments or Credit account already takes its amount off whichever account is funding it — that's what makes that account's Out and Remaining come out right. Don't also add a separate expense line for the same amount in the funding account, or it gets taken off twice.
+              </li>
             </ul>
           </details>
 
