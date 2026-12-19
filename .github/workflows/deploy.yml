@@ -1,20 +1,21 @@
-name: Deploy to Azure
+name: Build Docker images
 
-# Builds run on GitHub's own runners and push straight to ACR — local machine disk/Docker
-# health is never a factor. Push-triggered on every branch, so whatever branch you're actively
-# working on deploys without a manual workflow_dispatch.
+# Builds run on GitHub's own runners as a sanity check that both Dockerfiles still build.
+# Azure deployment has been removed from this pipeline: nothing is pushed to a registry and
+# nothing is rolled out anywhere. Push-triggered on every branch, so whatever branch you're
+# actively working on gets checked.
 #
-# Both deploy jobs `needs: [ci]`, which calls ci.yml as a reusable workflow — deploy only
-# starts once the whole CI suite (lint, type-check, backend tests, frontend build) has
-# passed. Using workflow_call (not a separate workflow_run-triggered workflow) so the gate
-# works on any branch; workflow_run only fires off the default branch's copy of the workflow
-# file, which would silently never trigger here.
+# Both jobs `needs: [ci]`, which calls ci.yml as a reusable workflow — the build only starts
+# once the whole CI suite (lint, type-check, backend tests, frontend build) has passed. Using
+# workflow_call (not a separate workflow_run-triggered workflow) so the gate works on any
+# branch; workflow_run only fires off the default branch's copy of the workflow file, which
+# would silently never trigger here.
 on:
   push: {}
   workflow_dispatch:
     inputs:
       target:
-        description: "What to build and deploy"
+        description: "What to build"
         required: true
         default: both
         type: choice
@@ -23,91 +24,31 @@ on:
           - frontend
           - both
 
-env:
-  REGISTRY: acrfinancetrackerdev.azurecr.io
-  RESOURCE_GROUP: rg-finance-tracker-dev
-
 jobs:
   ci:
     name: "run CI checks"
     uses: ./.github/workflows/ci.yml
 
-  deploy-backend:
+  build-backend:
     if: ${{ github.event_name == 'push' || inputs.target == 'backend' || inputs.target == 'both' }}
     needs: [ci]
-    name: "deploy backend"
+    name: "build backend image"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Azure login
-        uses: azure/login@v2
-        with:
-          creds: >-
-            {
-              "clientId": "${{ secrets.AZURE_CLIENT_ID }}",
-              "clientSecret": "${{ secrets.AZURE_CLIENT_SECRET }}",
-              "subscriptionId": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
-              "tenantId": "${{ secrets.AZURE_TENANT_ID }}"
-            }
+      - name: Build backend image
+        run: docker build -t finance-tracker-backend:${{ github.sha }} backend
 
-      - name: Build and push backend image
-        run: |
-          az acr login --name acrfinancetrackerdev
-          docker build -t $REGISTRY/finance-tracker-backend:${{ github.sha }} \
-                       -t $REGISTRY/finance-tracker-backend:latest \
-                       backend
-          docker push $REGISTRY/finance-tracker-backend:${{ github.sha }}
-          docker push $REGISTRY/finance-tracker-backend:latest
-
-      # Migrations run inside the api container itself on startup now (backend/app/
-      # startup_migrate.py, see infra/main.tf's comment above the removed caj-migrate job) —
-      # the container won't bind its port and start serving until that step finishes, so
-      # rolling the image below is enough; there's no separate migrate-then-poll step anymore.
-
-      # Tagging with the commit SHA (not just :latest) guarantees this always rolls a new
-      # revision — pushing a new :latest alone doesn't make the API re-pull it. The remaining
-      # action jobs (user-register, user-login) use the same image but re-pull :latest fresh on
-      # every execution, so they don't need an explicit update here.
-      - name: Roll the API onto the new image
-        run: |
-          az containerapp update --name ca-finance-tracker-api-dev \
-            --resource-group $RESOURCE_GROUP \
-            --image $REGISTRY/finance-tracker-backend:${{ github.sha }}
-
-  deploy-frontend:
+  build-frontend:
     if: ${{ github.event_name == 'push' || inputs.target == 'frontend' || inputs.target == 'both' }}
     needs: [ci]
-    name: "deploy frontend"
+    name: "build frontend image"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Azure login
-        uses: azure/login@v2
-        with:
-          creds: >-
-            {
-              "clientId": "${{ secrets.AZURE_CLIENT_ID }}",
-              "clientSecret": "${{ secrets.AZURE_CLIENT_SECRET }}",
-              "subscriptionId": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
-              "tenantId": "${{ secrets.AZURE_TENANT_ID }}"
-            }
-
-      - name: Build and push frontend image
-        run: |
-          az acr login --name acrfinancetrackerdev
-          docker build -f frontend/Dockerfile.prod \
-                       -t $REGISTRY/finance-tracker-frontend:${{ github.sha }} \
-                       -t $REGISTRY/finance-tracker-frontend:latest \
-                       frontend
-          docker push $REGISTRY/finance-tracker-frontend:${{ github.sha }}
-          docker push $REGISTRY/finance-tracker-frontend:latest
-
-      - name: Roll the frontend onto the new image
-        run: |
-          az containerapp update --name ca-finance-tracker-frontend-dev \
-            --resource-group $RESOURCE_GROUP \
-            --image $REGISTRY/finance-tracker-frontend:${{ github.sha }}
+      - name: Build frontend image
+        run: docker build -f frontend/Dockerfile.prod -t finance-tracker-frontend:${{ github.sha }} frontend
