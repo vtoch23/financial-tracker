@@ -1,4 +1,13 @@
 export type AccountKind = 'current' | 'savings' | 'credit' | 'cash' | 'investments' | 'mortgage';
+
+/**
+ * The currency an account's own money is in. Phase 1 of multi-currency accounts: every amount on
+ * an account stays in that account's own currency, with no conversion anywhere — a transfer
+ * between two accounts of different currencies still just moves the typed figure unchanged (see
+ * ARCHITECTURE.md). A later phase adds a user-entered rate for that case; nothing here does.
+ */
+export type Currency = 'GBP' | 'EUR' | 'USD';
+
 /**
  * A line on the page.
  *
@@ -19,6 +28,7 @@ export interface Account {
   id: string;
   name: string;
   kind: AccountKind;
+  currency: Currency;
 }
 
 export type BalanceDirection = 'add' | 'subtract';
@@ -105,6 +115,23 @@ export interface Entry {
    * every other kind, and on a transfer line nobody has picked a source for yet.
    */
   sourceAccountId: string | null;
+  /**
+   * Only meaningful on a `transfer`-kind line whose own account and `sourceAccountId` account hold
+   * different currencies: the destination-currency amount, typed independently of `amount` (which
+   * stays the source-currency figure) — Phase 2 of multi-currency accounts. Nobody converts between
+   * the two automatically; see `applyFxEdit` in month-calc.ts for the only assistance offered (a
+   * rate-driven pre-fill, never authoritative). Null on every other kind, and on a same-currency
+   * transfer, where `amount` alone is authoritative and this is never shown.
+   */
+  destAmount: string | null;
+  /**
+   * Only meaningful alongside `destAmount`: the destination-currency amount per 1 unit of the
+   * source currency, ×1,000,000 so it stays a whole number on the wire (e.g. 1 GBP ≈ 1.1667 EUR is
+   * stored as 1166700). Purely a convenience pre-fill/display for the two amounts above — never
+   * used by `calculateMonth`, which treats both amounts as independently authoritative; see
+   * `applyFxEdit`. Null until a rate has been fetched or typed for this line.
+   */
+  fxRateMicros: number | null;
 }
 
 /**
@@ -142,6 +169,13 @@ export const ACCOUNT_KINDS: { value: AccountKind; label: string }[] = [
   { value: 'cash', label: 'Cash' },
   { value: 'investments', label: 'Investments' },
   { value: 'mortgage', label: 'Mortgage' },
+];
+
+/** The currencies an account's own dropdown offers, for the UI to iterate. */
+export const CURRENCIES: { value: Currency; label: string; symbol: string }[] = [
+  { value: 'GBP', label: 'GBP', symbol: '£' },
+  { value: 'EUR', label: 'EUR', symbol: '€' },
+  { value: 'USD', label: 'USD', symbol: '$' },
 ];
 
 /**
@@ -200,14 +234,14 @@ export const MORTGAGE_DEFAULT_RATE = 2.91;
  * creates one for itself or the user makes one with "Create a pot".
  */
 export function createEmptyMonth(month: string): MonthState {
-  const main: Account = { id: newId(), name: 'Main account', kind: 'current' };
+  const main: Account = { id: newId(), name: 'Main account', kind: 'current', currency: 'GBP' };
   return {
     month,
     revision: 0,
     accounts: [main],
     entries: [
-      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-      { kind: 'income', key: 'additional_income', label: 'Additional income', amount: 0, accountId: main.id, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 0, accountId: main.id, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'income', key: 'additional_income', label: 'Additional income', amount: 0, accountId: main.id, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
     ],
     balances: [],
   };

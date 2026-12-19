@@ -1,13 +1,16 @@
 import {
   accountTotals,
+  applyFxEdit,
   applyLayout,
   balanceDirection,
   calculateMonth,
+  calculateMonthByCurrency,
   carriesToNextMonth,
   clearAmounts,
   defaultExpenseLink,
   ensureAccountPot,
   fillFromMonth,
+  formatMoney,
   fundingSources,
   fundingWouldLoop,
   isInterestBearing,
@@ -44,6 +47,8 @@ const transfer = (
   pounds: number,
   sourceAccountId: string | null = null,
   countsToward: Entry['countsToward'] = null,
+  destAmount: string | null = null,
+  fxRateMicros: number | null = null,
 ): Entry => ({
   kind: 'transfer',
   key: transferEntryKey(accountId),
@@ -54,23 +59,25 @@ const transfer = (
   countsToward,
   countsTowardDirection: null,
   sourceAccountId,
+  destAmount,
+  fxRateMicros,
 });
 
 const month: MonthState = {
   month: '2026-11',
   revision: 1,
   accounts: [
-    { id: MAIN, name: 'Main account', kind: 'current' },
-    { id: CREDIT, name: 'Credit card', kind: 'credit' },
+    { id: MAIN, name: 'Main account', kind: 'current', currency: 'GBP' },
+    { id: CREDIT, name: 'Credit card', kind: 'credit', currency: 'GBP' },
   ],
   entries: [
-    { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-    { kind: 'expense', key: 'rent', label: 'Rent', amount: 1000, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-    { kind: 'expense', key: 'groceries', label: 'Groceries', amount: 200, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-    { kind: 'expense', key: 'c_massage', label: 'Massage', amount: 50, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-    { kind: 'expense', key: 'savings', label: 'Savings', amount: 200, accountId: MAIN, isCustom: true, countsToward: SAVINGS_POT, countsTowardDirection: null, sourceAccountId: null },
-    { kind: 'expense', key: 'tax', label: 'Tax', amount: 80, accountId: MAIN, isCustom: true, countsToward: TAX_POT, countsTowardDirection: null, sourceAccountId: null },
-    { kind: 'expense', key: 'credit_card', label: 'Credit card', amount: 300, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: null, sourceAccountId: null },
+    { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+    { kind: 'expense', key: 'rent', label: 'Rent', amount: 1000, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+    { kind: 'expense', key: 'groceries', label: 'Groceries', amount: 200, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+    { kind: 'expense', key: 'c_massage', label: 'Massage', amount: 50, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+    { kind: 'expense', key: 'savings', label: 'Savings', amount: 200, accountId: MAIN, isCustom: true, countsToward: SAVINGS_POT, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+    { kind: 'expense', key: 'tax', label: 'Tax', amount: 80, accountId: MAIN, isCustom: true, countsToward: TAX_POT, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+    { kind: 'expense', key: 'credit_card', label: 'Credit card', amount: 300, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
   ],
   balances: [
     { key: SAVINGS_POT, label: 'Savings', base: 500, baseManual: false, annualRate: 0 },
@@ -128,6 +135,100 @@ describe('calculateMonth', () => {
   });
 });
 
+describe('formatMoney', () => {
+  it('defaults to GBP, whole pounds with no decimals', () => {
+    expect(formatMoney(90000)).toBe('£900');
+  });
+
+  it('shows pence when the amount is not a whole pound', () => {
+    expect(formatMoney(49890)).toBe('£498.90');
+  });
+
+  it('formats a non-GBP currency with its own symbol, same en-GB grouping', () => {
+    expect(formatMoney(123456, 'EUR')).toBe('€1,234.56');
+    // en-GB disambiguates the dollar sign from other dollar currencies as "US$", not a bare "$".
+    expect(formatMoney(90000, 'USD')).toBe('US$900');
+  });
+});
+
+describe('calculateMonthByCurrency', () => {
+  it('comes back with exactly one entry, matching calculateMonth itself, when every account is GBP', () => {
+    const groups = calculateMonthByCurrency(month);
+    const totals = calculateMonth(month);
+    expect(groups).toEqual([
+      { currency: 'GBP', incomePence: totals.incomePence, outgoingPence: totals.outgoingPence, remainingPence: totals.remainingPence },
+    ]);
+  });
+
+  it('splits by currency once more than one is genuinely in use, each scoped to its own accounts', () => {
+    const EUR_ACCOUNT = 'eur-account';
+    const mixed: MonthState = {
+      ...month,
+      accounts: [...month.accounts, { id: EUR_ACCOUNT, name: 'Deutsche Bank', kind: 'current', currency: 'EUR' }],
+      entries: [
+        ...month.entries,
+        { kind: 'income', key: 'eur_income', label: 'EUR income', amount: 500, accountId: EUR_ACCOUNT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+        { kind: 'expense', key: 'c_eur_rent', label: 'EUR rent', amount: 200, accountId: EUR_ACCOUNT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      ],
+    };
+    const groups = calculateMonthByCurrency(mixed);
+    expect(groups.length).toBe(2);
+    const gbp = groups.find((g) => g.currency === 'GBP')!;
+    const eur = groups.find((g) => g.currency === 'EUR')!;
+    // The GBP group is exactly what calculateMonth already said before the EUR account existed —
+    // nothing about it changes just because another currency's account joined the month.
+    const gbpOnly = calculateMonth(month);
+    expect(gbp.incomePence).toBe(gbpOnly.incomePence);
+    expect(gbp.outgoingPence).toBe(gbpOnly.outgoingPence);
+    expect(gbp.remainingPence).toBe(gbpOnly.remainingPence);
+    expect(eur).toEqual({ currency: 'EUR', incomePence: 50000, outgoingPence: 20000, remainingPence: 30000 });
+  });
+
+  it('leaves out a currency with an account but no activity this month', () => {
+    const EUR_ACCOUNT = 'eur-account';
+    const idle: MonthState = {
+      ...month,
+      accounts: [...month.accounts, { id: EUR_ACCOUNT, name: 'Deutsche Bank', kind: 'savings', currency: 'EUR' }],
+    };
+    expect(calculateMonthByCurrency(idle).map((g) => g.currency)).toEqual(['GBP']);
+  });
+
+  it("attributes a cross-currency transfer's outgoing to its source currency, never its destination, which would double-count it", () => {
+    const EUR_ACCOUNT = 'eur-account'; // a plain EUR account with activity of its own, unrelated to the transfer
+    const EUR_POT = 'eur-pot'; // the transfer's destination: a savings account, so it is this month's spending
+    const mixed: MonthState = {
+      ...month,
+      accounts: [
+        ...month.accounts,
+        { id: EUR_ACCOUNT, name: 'Deutsche Bank', kind: 'current', currency: 'EUR' },
+        { id: EUR_POT, name: 'Trading EUR', kind: 'savings', currency: 'EUR' },
+      ],
+      entries: [
+        ...month.entries,
+        { kind: 'income', key: 'eur_income', label: 'EUR income', amount: 500, accountId: EUR_ACCOUNT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+        // 100 GBP funds the EUR_POT Deposit, landing as 120 EUR — the only link between the two currencies.
+        transfer(EUR_POT, 100, MAIN, depositBalanceKey(EUR_POT), '120', 1200000),
+      ],
+      balances: [...month.balances, { key: depositBalanceKey(EUR_POT), label: 'Trading EUR', base: 0, baseManual: false, annualRate: 0 }],
+    };
+    const groups = calculateMonthByCurrency(mixed);
+    const gbp = groups.find((g) => g.currency === 'GBP')!;
+    const eur = groups.find((g) => g.currency === 'EUR')!;
+    const gbpOnly = calculateMonth(month);
+    // GBP's outgoing grows by the transfer's source amount, £100 — the same way funding any other
+    // GBP pot-holding account would, regardless of what currency ends up receiving it.
+    expect(gbp.outgoingPence).toBe(gbpOnly.outgoingPence + 10000);
+    expect(gbp.incomePence).toBe(gbpOnly.incomePence);
+    // EUR's own income/outgoing come only from its own plain income line — the transfer landing in
+    // EUR_POT never also lands here, which would double-count the same money in both currencies.
+    expect(eur.incomePence).toBe(50000);
+    expect(eur.outgoingPence).toBe(0);
+    // EUR_POT's own pot still builds from the destination amount, €120 — entirely outside this
+    // blended figure, exactly as a same-currency Deposit's pot already does.
+    expect(calculateMonth(mixed).balancesFinalPence[depositBalanceKey(EUR_POT)]).toBe(12000);
+  });
+});
+
 describe('account funding', () => {
   // CREDIT's own "Deposit" figure is typed, not derived; it happens to match CREDIT's own
   // expense (c_massage, 50) so that account nets to nothing, same as the old auto-sized example.
@@ -170,14 +271,14 @@ describe('account funding', () => {
     const chained: MonthState = {
       ...month,
       accounts: [
-        { id: MAIN, name: 'Barclays', kind: 'current' },
-        { id: CREDIT, name: 'Revolut', kind: 'current' },
-        { id: POT, name: 'Trading 212', kind: 'savings' },
+        { id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP' },
+        { id: CREDIT, name: 'Revolut', kind: 'current', currency: 'GBP' },
+        { id: POT, name: 'Trading 212', kind: 'savings', currency: 'GBP' },
       ],
       entries: [
-        { kind: 'income', key: 'main_income', label: 'Main income', amount: 1000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-        { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 100, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-        { kind: 'expense', key: 'c_fees', label: 'Fees', amount: 300, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+        { kind: 'income', key: 'main_income', label: 'Main income', amount: 1000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+        { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 100, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+        { kind: 'expense', key: 'c_fees', label: 'Fees', amount: 300, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
         transfer(CREDIT, 400, MAIN),
         transfer(POT, 300, CREDIT, POT_TOTAL),
       ],
@@ -201,9 +302,9 @@ describe('account funding', () => {
 
   it('offers every other account as a funding source, and no loop', () => {
     const accounts = [
-      { id: MAIN, name: 'Barclays', kind: 'current' as const },
-      { id: CREDIT, name: 'Revolut', kind: 'current' as const },
-      { id: 'pot', name: 'Trading 212', kind: 'savings' as const },
+      { id: MAIN, name: 'Barclays', kind: 'current' as const, currency: 'GBP' as const },
+      { id: CREDIT, name: 'Revolut', kind: 'current' as const, currency: 'GBP' as const },
+      { id: 'pot', name: 'Trading 212', kind: 'savings' as const, currency: 'GBP' as const },
     ];
     // Revolut is already funded by Barclays, and may still fund the pot: that is a chain.
     const entries = [transfer(CREDIT, 0, MAIN)];
@@ -221,8 +322,82 @@ describe('account funding', () => {
   });
 });
 
+describe('a cross-currency Deposit types both amounts directly', () => {
+  // MAIN (GBP) funds POT (EUR) with 100 of its own currency; POT receives 120 of its own currency
+  // instead — typed independently, not derived from the 100 by the 1,200,000-micros rate alongside it.
+  const POT = 'pot';
+  const POT_TOTAL = depositBalanceKey(POT);
+  const crossCurrency: MonthState = {
+    ...month,
+    accounts: [...month.accounts, { id: POT, name: 'Trading EUR', kind: 'savings', currency: 'EUR' }],
+    entries: [...month.entries, transfer(POT, 100, MAIN, POT_TOTAL, '120', 1200000)],
+    balances: [...month.balances, { key: POT_TOTAL, label: 'Trading EUR', base: 0, baseManual: false, annualRate: 0 }],
+  };
+
+  it("uses destAmount for the destination account's own In and pot, not the typed amount", () => {
+    const totals = calculateMonth(crossCurrency);
+    expect(accountTotals(totals, POT).transferInPence).toBe(12000); // €120, not £100
+    expect(totals.balancesFinalPence[POT_TOTAL]).toBe(12000);
+    expect(totals.balancesDeltaPence[POT_TOTAL]).toBe(12000);
+  });
+
+  it("uses amount, never destAmount, for the funding account's own Out and the blended outgoing", () => {
+    const totals = calculateMonth(crossCurrency);
+    const withoutTransfer = calculateMonth(month);
+    expect(accountTotals(totals, MAIN).outgoingPence).toBe(accountTotals(withoutTransfer, MAIN).outgoingPence + 10000);
+    expect(totals.outgoingPence).toBe(withoutTransfer.outgoingPence + 10000); // £100, not €120
+  });
+
+  it('leaves a same-currency transfer (no destAmount set) completely unchanged — same figures "account funding" above already expects', () => {
+    const sameCurrency: MonthState = {
+      ...month,
+      entries: [...month.entries, transfer(CREDIT, 50, MAIN)], // destAmount/fxRateMicros both null
+    };
+    const totals = calculateMonth(sameCurrency);
+    const card = accountTotals(totals, CREDIT);
+    expect([card.outgoingPence, card.transferInPence, card.availablePence]).toEqual([5000, 5000, 0]);
+    expect(totals.outgoingPence).toBe(calculateMonth(month).outgoingPence + 5000);
+  });
+});
+
+describe('applyFxEdit', () => {
+  it('recomputes destAmount from the amount just typed, once a rate is set', () => {
+    expect(applyFxEdit({ amount: 100, destAmount: null, fxRateMicros: 1200000 }, 'amount')).toEqual({
+      amount: 100,
+      destAmount: '120',
+    });
+  });
+
+  it('recomputes amount from the destination amount just typed, using the current rate', () => {
+    expect(applyFxEdit({ amount: 100, destAmount: '150', fxRateMicros: 1500000 }, 'destAmount')).toEqual({
+      amount: 100,
+      destAmount: '150',
+    });
+  });
+
+  it('recomputes destAmount from the current amount when the rate itself is what changed', () => {
+    const result = applyFxEdit({ amount: 50, destAmount: '1000', fxRateMicros: 1166700 }, 'fxRateMicros');
+    expect(result.amount).toBe(50); // amount is always the anchor when the rate changes
+    expect(result.destAmount).toBe('58.34'); // 50 * 1.1667, rounded to the nearest penny
+  });
+
+  it('leaves destAmount untouched when amount is edited with no rate set yet, so it stays free to type by hand', () => {
+    expect(applyFxEdit({ amount: 100, destAmount: null, fxRateMicros: null }, 'amount')).toEqual({
+      amount: 100,
+      destAmount: null,
+    });
+  });
+
+  it('leaves amount untouched when destAmount is edited with no rate set yet', () => {
+    expect(applyFxEdit({ amount: 100, destAmount: '75', fxRateMicros: null }, 'destAmount')).toEqual({
+      amount: 100,
+      destAmount: '75',
+    });
+  });
+});
+
 describe('ensureAccountPot', () => {
-  const account = () => ({ id: CREDIT, name: 'Trading 212', kind: 'savings' as const });
+  const account = () => ({ id: CREDIT, name: 'Trading 212', kind: 'savings' as const, currency: 'GBP' as const });
 
   it('creates the pot and links the transfer entry, as a one-shot default', () => {
     const state: MonthState = {
@@ -242,7 +417,7 @@ describe('ensureAccountPot', () => {
     const other = 'other';
     const state: MonthState = {
       ...structuredClone(month),
-      accounts: [month.accounts[0], account(), { id: other, name: 'Revolut', kind: 'current' }],
+      accounts: [month.accounts[0], account(), { id: other, name: 'Revolut', kind: 'current', currency: 'GBP' }],
       entries: [
         ...structuredClone(month.entries),
         { ...transfer(CREDIT, 352, MAIN), key: 'deposit_a' }, // one Deposit line from Barclays...
@@ -323,7 +498,7 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
 
   const funded = (kind: 'savings' | 'investments' | 'credit' | 'mortgage'): MonthState => ({
     ...structuredClone(month),
-    accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind }],
+    accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind, currency: 'GBP' }],
     balances: [...month.balances, { key: POT_TOTAL, label: 'Trading 212', base: 5000, baseManual: false, annualRate: 0 }],
     entries: [...month.entries, transfer(POT, 300, MAIN, POT_TOTAL)],
   });
@@ -361,9 +536,9 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
     // never touches Out, whatever that account's current kind is.
     const state: MonthState = {
       ...structuredClone(month),
-      accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'current' }],
+      accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'current', currency: 'GBP' }],
       balances: [...month.balances, { key: POT_TOTAL, label: 'Trading 212', base: 5000, baseManual: false, annualRate: 0 }],
-      entries: [...month.entries, { kind: 'deposit', key: 'c_old', label: 'Old split', amount: 200, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null }],
+      entries: [...month.entries, { kind: 'deposit', key: 'c_old', label: 'Old split', amount: 200, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null }],
     };
     expect(calculateMonth(state).balancesFinalPence[POT_TOTAL]).toBe(500000 + 20000);
   });
@@ -374,7 +549,7 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
     // describe block below); this is about a money-holding kind with no funder waiting for one.
     const funded: MonthState = {
       ...structuredClone(month),
-      accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'savings' }],
+      accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'savings', currency: 'GBP' }],
       balances: [...month.balances, { key: POT_TOTAL, label: 'Trading 212', base: 5000, baseManual: false, annualRate: 0 }],
       entries: [...month.entries, transfer(POT, 300, MAIN, POT_TOTAL)],
     };
@@ -395,7 +570,7 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
     const revolut = 'revolut';
     const state: MonthState = {
       ...structuredClone(month),
-      accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'savings' }, { id: barclays, name: 'Barclays', kind: 'current' }, { id: revolut, name: 'Revolut', kind: 'current' }],
+      accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'savings', currency: 'GBP' }, { id: barclays, name: 'Barclays', kind: 'current', currency: 'GBP' }, { id: revolut, name: 'Revolut', kind: 'current', currency: 'GBP' }],
       balances: [...month.balances, { key: POT_TOTAL, label: 'Trading 212', base: 0, baseManual: false, annualRate: 0 }],
       entries: [
         ...month.entries,
@@ -415,12 +590,12 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
     it("counts every one of its own lines toward its own pot, linked or not, starting balance included", () => {
       const state: MonthState = {
         ...structuredClone(month),
-        accounts: [...month.accounts, { id: POT, name: 'Revolut', kind: 'cash' }],
+        accounts: [...month.accounts, { id: POT, name: 'Revolut', kind: 'cash', currency: 'GBP' }],
         balances: [...month.balances, { key: SPENDING_POT, label: 'Revolut', base: 195, baseManual: true, annualRate: 0 }],
         entries: [
           ...month.entries,
           transfer(POT, 2011.91, MAIN, null), // no "Create a pot" click needed any more
-          { kind: 'expense', key: 'c_rent', label: 'Rent', amount: 820, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+          { kind: 'expense', key: 'c_rent', label: 'Rent', amount: 820, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
         ],
       };
       const totals = calculateMonth(state);
@@ -436,7 +611,7 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
       const november: MonthState = {
         month: '2026-11',
         revision: 1,
-        accounts: [{ id: MAIN, name: 'Barclays', kind: 'current' }, { id: POT, name: 'Revolut', kind: 'cash' }, { id: SAVINGS, name: 'Trading 212', kind: 'savings' }],
+        accounts: [{ id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP' }, { id: POT, name: 'Revolut', kind: 'cash', currency: 'GBP' }, { id: SAVINGS, name: 'Trading 212', kind: 'savings', currency: 'GBP' }],
         entries: [],
         balances: [
           { key: SPENDING_POT, label: 'Revolut', base: 500, baseManual: false, annualRate: 0 },
@@ -456,7 +631,7 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
       const november: MonthState = {
         month: '2026-11',
         revision: 1,
-        accounts: [{ id: MAIN, name: 'Barclays', kind: 'current' }, { id: POT, name: 'Revolut', kind: 'cash' }],
+        accounts: [{ id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP' }, { id: POT, name: 'Revolut', kind: 'cash', currency: 'GBP' }],
         entries: [],
         balances: [{ key: SPENDING_POT, label: 'Revolut', base: 500, baseManual: false, annualRate: 0 }],
       };
@@ -477,7 +652,7 @@ describe("an account's Deposit feeds its own pot, and counts as its funder's Out
       const november: MonthState = {
         month: '2026-11',
         revision: 1,
-        accounts: [{ id: MAIN, name: 'Barclays', kind: 'current' }, { id: POT, name: 'Revolut', kind: 'cash' }],
+        accounts: [{ id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP' }, { id: POT, name: 'Revolut', kind: 'cash', currency: 'GBP' }],
         entries: [],
         balances: [{ key: SPENDING_POT, label: 'Revolut', base: 500, baseManual: true, annualRate: 0 }],
       };
@@ -517,16 +692,16 @@ describe('money in on a savings account', () => {
     month: '2026-11',
     revision: 1,
     accounts: [
-      { id: MAIN, name: 'Barclays', kind: 'current'},
-      { id: POT, name: 'Trading 212', kind: 'savings'},
-      { id: OTHER, name: 'Chip', kind: 'savings'},
+      { id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP'},
+      { id: POT, name: 'Trading 212', kind: 'savings', currency: 'GBP'},
+      { id: OTHER, name: 'Chip', kind: 'savings', currency: 'GBP'},
     ],
     entries: [
-      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'expense', key: 'savings', label: 'Savings', amount: 1000, accountId: MAIN, isCustom: true, countsToward: SAVINGS_POT, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'deposit', key: 'c_house', label: 'House', amount: 500, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'deposit', key: 'c_holiday', label: 'Holiday', amount: 300, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'deposit', key: 'c_rainy', label: 'Rainy day', amount: 200, accountId: OTHER, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'expense', key: 'savings', label: 'Savings', amount: 1000, accountId: MAIN, isCustom: true, countsToward: SAVINGS_POT, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'deposit', key: 'c_house', label: 'House', amount: 500, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'deposit', key: 'c_holiday', label: 'Holiday', amount: 300, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'deposit', key: 'c_rainy', label: 'Rainy day', amount: 200, accountId: OTHER, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
     ],
     balances: [
       { key: SAVINGS_POT, label: 'Savings', base: 5000, baseManual: false, annualRate: 0 },
@@ -675,11 +850,11 @@ describe('syncDepositBalances', () => {
     month: '2026-11',
     revision: 1,
     accounts: [
-      { id: MAIN, name: 'Barclays', kind: 'current'},
-      { id: POT, name: 'Trading 212', kind: 'savings'},
+      { id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP'},
+      { id: POT, name: 'Trading 212', kind: 'savings', currency: 'GBP'},
     ],
     entries: [
-      { kind: 'deposit', key: 'c_house', label: 'House', amount: 500, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
+      { kind: 'deposit', key: 'c_house', label: 'House', amount: 500, accountId: POT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
     ],
     balances: [{ key: POT_TOTAL, label: 'Trading 212', base: 2000, baseManual: false, annualRate: 0 }],
   });
@@ -750,14 +925,14 @@ describe('money in on an investments account', () => {
     month: '2026-11',
     revision: 1,
     accounts: [
-      { id: MAIN, name: 'Barclays', kind: 'current'},
-      { id: FUND, name: 'Vanguard', kind: 'investments'},
+      { id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP'},
+      { id: FUND, name: 'Vanguard', kind: 'investments', currency: 'GBP'},
     ],
     entries: [
-      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'expense', key: 'c_investing', label: 'Investing', amount: 400, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'deposit', key: 'c_index', label: 'Index fund', amount: 300, accountId: FUND, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'deposit', key: 'c_bonds', label: 'Bonds', amount: 100, accountId: FUND, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'expense', key: 'c_investing', label: 'Investing', amount: 400, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'deposit', key: 'c_index', label: 'Index fund', amount: 300, accountId: FUND, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'deposit', key: 'c_bonds', label: 'Bonds', amount: 100, accountId: FUND, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
     ],
     balances: [{ key: FUND_TOTAL, label: 'Vanguard', base: 6000, baseManual: false, annualRate: 0 }],
   });
@@ -885,7 +1060,7 @@ describe('shiftLaterMonths', () => {
     const before = { ...month, month: '2026-11' }; // `nest` does not exist yet
     const after: MonthState = {
       ...before,
-      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Nest egg', kind: 'savings' }],
+      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Nest egg', kind: 'savings', currency: 'GBP' }],
       entries: [...before.entries, transfer(NEW_ACCOUNT, 0, MAIN, NEW_POT)],
       balances: [...before.balances, { key: NEW_POT, label: 'Nest egg', base: 250, baseManual: true, annualRate: 0 }],
     };
@@ -913,7 +1088,7 @@ describe('shiftLaterMonths', () => {
     const before = { ...month, month: '2026-11' }; // `nest` does not exist yet
     const after: MonthState = {
       ...before,
-      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Nest egg', kind: 'savings' }],
+      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Nest egg', kind: 'savings', currency: 'GBP' }],
       entries: [...before.entries, transfer(NEW_ACCOUNT, 0, MAIN, NEW_POT)],
       balances: [...before.balances, { key: NEW_POT, label: 'Nest egg', base: 250, baseManual: true, annualRate: 0 }],
     };
@@ -924,7 +1099,7 @@ describe('shiftLaterMonths', () => {
     const december = {
       ...structuredClone(month),
       month: '2026-12',
-      accounts: [...structuredClone(month).accounts, { id: OLD_ACCOUNT, name: 'nest egg', kind: 'savings' as const }],
+      accounts: [...structuredClone(month).accounts, { id: OLD_ACCOUNT, name: 'nest egg', kind: 'savings' as const, currency: 'GBP' as const }],
     };
 
     shiftLaterMonths([december], before, after);
@@ -933,7 +1108,7 @@ describe('shiftLaterMonths', () => {
     // appears just because it arrived in `after` under a new id.
     expect(december.accounts.filter((a) => a.name.trim().toLowerCase() === 'nest egg').length).toBe(1);
     expect(december.accounts.some((a) => a.id === NEW_ACCOUNT)).toBe(false);
-    expect(december.accounts.find((a) => a.id === OLD_ACCOUNT)).toEqual({ id: OLD_ACCOUNT, name: 'nest egg', kind: 'savings' });
+    expect(december.accounts.find((a) => a.id === OLD_ACCOUNT)).toEqual({ id: OLD_ACCOUNT, name: 'nest egg', kind: 'savings', currency: 'GBP' });
   });
 
   it("shifts a reducing pot (a credit-kind account) the opposite way to the payment", () => {
@@ -954,8 +1129,8 @@ describe('shiftLaterMonths', () => {
     const before: MonthState = {
       month: '2026-12',
       revision: 1,
-      accounts: [{ id: ACCOUNT, name: 'Revolut', kind: 'cash' }],
-      entries: [{ kind: 'income', key: 'topup', label: 'Top-up', amount: 100, accountId: ACCOUNT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null }],
+      accounts: [{ id: ACCOUNT, name: 'Revolut', kind: 'cash', currency: 'GBP' }],
+      entries: [{ kind: 'income', key: 'topup', label: 'Top-up', amount: 100, accountId: ACCOUNT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null }],
       balances: [{ key: POT_KEY, label: 'Revolut', base: 200, baseManual: false, annualRate: 0 }],
     };
     const after: MonthState = { ...before, entries: before.entries.map((e) => ({ ...e, amount: 150 })) }; // 50 more saved
@@ -971,7 +1146,7 @@ describe('shiftLaterMonths', () => {
     const before = { ...month, month: '2026-11' }; // `pocket` does not exist yet
     const after: MonthState = {
       ...before,
-      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Pocket money', kind: 'cash' }],
+      accounts: [...before.accounts, { id: NEW_ACCOUNT, name: 'Pocket money', kind: 'cash', currency: 'GBP' }],
       entries: [...before.entries, transfer(NEW_ACCOUNT, 300, MAIN, NEW_POT)],
       balances: [...before.balances, { key: NEW_POT, label: 'Pocket money', base: 50, baseManual: true, annualRate: 0 }],
     };
@@ -991,7 +1166,7 @@ describe('counts toward and typed starting balances', () => {
   const cardMonth = (base: number, payment: number, manual = false, annualRate = 0): MonthState => ({
     ...month,
     entries: [
-      { kind: 'expense', key: 'c_card1', label: 'credit card', amount: payment, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: null , sourceAccountId: null },
+      { kind: 'expense', key: 'c_card1', label: 'credit card', amount: payment, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
     ],
     balances: [{ key: CREDIT_POT, label: 'Credit card remaining', base, baseManual: manual, annualRate }],
   });
@@ -1053,7 +1228,7 @@ describe("an expense on an account's own pot moves it the opposite way from a De
     const state: MonthState = {
       ...month,
       entries: [
-        { kind: 'expense', key: 'c_boots', label: 'Boots', amount: 132, accountId: CREDIT, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: 'add', sourceAccountId: null },
+        { kind: 'expense', key: 'c_boots', label: 'Boots', amount: 132, accountId: CREDIT, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: 'add', sourceAccountId: null, destAmount: null, fxRateMicros: null },
       ],
       balances: [{ key: CREDIT_POT, label: 'Credit card remaining', base: 481, baseManual: false, annualRate: 0 }],
     };
@@ -1072,9 +1247,9 @@ describe("an expense on an account's own pot moves it the opposite way from a De
   it('spending straight out of a savings account shrinks it — the opposite of a Deposit, which builds it up', () => {
     const state: MonthState = {
       ...month,
-      accounts: [...month.accounts, { id: SAVINGS_ACCOUNT, name: 'Nest egg', kind: 'savings' }],
+      accounts: [...month.accounts, { id: SAVINGS_ACCOUNT, name: 'Nest egg', kind: 'savings', currency: 'GBP' }],
       entries: [
-        { kind: 'expense', key: 'c_withdrawal', label: 'Withdrawal', amount: 50, accountId: SAVINGS_ACCOUNT, isCustom: true, countsToward: SAVINGS_TOTAL, countsTowardDirection: 'subtract', sourceAccountId: null },
+        { kind: 'expense', key: 'c_withdrawal', label: 'Withdrawal', amount: 50, accountId: SAVINGS_ACCOUNT, isCustom: true, countsToward: SAVINGS_TOTAL, countsTowardDirection: 'subtract', sourceAccountId: null, destAmount: null, fxRateMicros: null },
       ],
       balances: [{ key: SAVINGS_TOTAL, label: 'Nest egg', base: 500, baseManual: false, annualRate: 0 }],
     };
@@ -1104,7 +1279,7 @@ describe('syncExpensePotLinks', () => {
     const state: MonthState = {
       ...month,
       entries: [
-        { kind: 'expense', key: 'c_boots', label: 'Boots', amount: 132, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+        { kind: 'expense', key: 'c_boots', label: 'Boots', amount: 132, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
       ],
     };
     syncExpensePotLinks(state);
@@ -1117,7 +1292,7 @@ describe('syncExpensePotLinks', () => {
     const state: MonthState = {
       ...month,
       entries: [
-        { kind: 'expense', key: 'c_boots', label: 'Boots', amount: 132, accountId: CREDIT, isCustom: true, countsToward: customPot, countsTowardDirection: null, sourceAccountId: null },
+        { kind: 'expense', key: 'c_boots', label: 'Boots', amount: 132, accountId: CREDIT, isCustom: true, countsToward: customPot, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
       ],
     };
     syncExpensePotLinks(state);
@@ -1129,7 +1304,7 @@ describe('syncExpensePotLinks', () => {
     const state: MonthState = {
       ...month,
       entries: [
-        { kind: 'expense', key: 'c_lunch', label: 'Lunch', amount: 10, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+        { kind: 'expense', key: 'c_lunch', label: 'Lunch', amount: 10, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
       ],
     };
     syncExpensePotLinks(state);
@@ -1142,7 +1317,7 @@ describe('a month that already exists keeps its own lines', () => {
   /** November with the Savings and Credit card expenses moved off the main account. */
   const rearranged = (): MonthState => {
     const next = structuredClone(month);
-    next.accounts.push({ id: SAVINGS, name: 'Savings', kind: 'savings'});
+    next.accounts.push({ id: SAVINGS, name: 'Savings', kind: 'savings', currency: 'GBP'});
     for (const e of next.entries) if (e.key === 'savings') e.accountId = SAVINGS;
     for (const e of next.entries) if (e.key === 'credit_card') e.accountId = CREDIT;
     return next;
@@ -1165,7 +1340,7 @@ describe('a month that already exists keeps its own lines', () => {
   it('gives it a line the source has, at zero, and leaves out one the source has dropped', () => {
     const source = structuredClone(month);
     source.entries = source.entries.filter((e) => e.key !== 'c_massage');
-    source.entries.push({ kind: 'expense', key: 'c_dentist', label: 'Dentist', amount: 90, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null });
+    source.entries.push({ kind: 'expense', key: 'c_dentist', label: 'Dentist', amount: 90, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null });
 
     const fresh = structuredClone({ ...month, month: '2026-12' });
     applyLayout(fresh, source);
@@ -1180,13 +1355,13 @@ describe('a month that already exists keeps its own lines', () => {
    */
   it('never has its lines replaced by another month, in either direction', () => {
     const december = structuredClone({ ...month, month: '2026-12' });
-    december.entries.push({ kind: 'expense', key: 'c_december_only', label: 'Christmas', amount: 300, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null });
+    december.entries.push({ kind: 'expense', key: 'c_december_only', label: 'Christmas', amount: 300, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null });
     const before = structuredClone(december);
 
     // Saving November is the only thing that used to rewrite December. Nothing does now, so the
     // only functions that copy lines are the ones the user asks for by name.
     const november = rearranged();
-    november.entries.push({ kind: 'expense', key: 'c_november_only', label: 'MOT', amount: 60, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null });
+    november.entries.push({ kind: 'expense', key: 'c_november_only', label: 'MOT', amount: 60, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null });
 
     expect(december).toEqual(before);
     expect(december.entries.find((e) => e.key === 'c_december_only')).toBeDefined();
@@ -1199,8 +1374,8 @@ describe('copy previous month', () => {
   const previous = (): MonthState => {
     const last = structuredClone({ ...month, month: '2026-10' });
     last.entries.push(
-      { kind: 'income', key: 'c_freelance1', label: 'Freelance', amount: 640, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-      { kind: 'expense', key: 'c_dentist1', label: 'Dentist', amount: 90, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+      { kind: 'income', key: 'c_freelance1', label: 'Freelance', amount: 640, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'expense', key: 'c_dentist1', label: 'Dentist', amount: 90, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
     );
     return last;
   };
@@ -1239,7 +1414,7 @@ describe('copy previous month', () => {
   it('adds an account last month used so a copied line has somewhere to sit', () => {
     const current = emptied();
     const last = previous();
-    last.accounts.push({ id: 'savings-account', name: 'Savings', kind: 'savings'});
+    last.accounts.push({ id: 'savings-account', name: 'Savings', kind: 'savings', currency: 'GBP'});
     last.entries.find((e) => e.key === 'savings')!.accountId = 'savings-account';
     current.accounts = current.accounts.filter((a) => a.id !== 'savings-account');
 
@@ -1254,7 +1429,7 @@ describe('copy previous month', () => {
     // the full resync below replaces accounts and entries outright with "last"'s, so the
     // freshly-minted id and its account do not stick around alongside the real one.
     const current = emptied();
-    current.accounts = [{ id: 'fresh-main-id', name: 'Main account', kind: 'current' }, ...current.accounts.filter((a) => a.id !== MAIN)];
+    current.accounts = [{ id: 'fresh-main-id', name: 'Main account', kind: 'current', currency: 'GBP' }, ...current.accounts.filter((a) => a.id !== MAIN)];
     for (const e of current.entries) if (e.accountId === MAIN) e.accountId = 'fresh-main-id';
 
     fillFromMonth(current, previous());
@@ -1268,7 +1443,7 @@ describe('copy previous month', () => {
     const current = emptied();
     // A stray account left over on this month — e.g. the bare default account "Reset month"
     // plants — that last month's save no longer uses at all.
-    current.accounts.push({ id: 'stray-account', name: 'Leftover default', kind: 'current' });
+    current.accounts.push({ id: 'stray-account', name: 'Leftover default', kind: 'current', currency: 'GBP' });
 
     const last = previous();
     fillFromMonth(current, last);
@@ -1279,7 +1454,7 @@ describe('copy previous month', () => {
 
   it('is a full resync, not a merge: drops a line only this month has, and reseeds the carried balances from what the previous month finishes at', () => {
     const current = emptied();
-    current.entries.push({ kind: 'income', key: 'c_bonus1', label: 'Bonus', amount: 250, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null });
+    current.entries.push({ kind: 'income', key: 'c_bonus1', label: 'Bonus', amount: 250, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null });
     current.balances = current.balances.map((b) => ({ ...b, base: 1234, baseManual: true }));
 
     const last = previous();
@@ -1308,7 +1483,7 @@ describe('copy previous month', () => {
   it('drops a box that this month only has because an earlier carry-forward planted it, once the previous month deletes and saves without it — the reported bug', () => {
     // This month already carries a stale "Netflix" box from before it was ever removed upstream.
     const current = emptied();
-    current.entries.push({ kind: 'expense', key: 'c_netflix1', label: 'Netflix', amount: 0, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null });
+    current.entries.push({ kind: 'expense', key: 'c_netflix1', label: 'Netflix', amount: 0, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null });
     // The previous month no longer has it: the user deleted it there and saved.
     const last = previous();
 
@@ -1320,7 +1495,7 @@ describe('copy previous month', () => {
 
 describe('income boxes that move a total', () => {
   const income = (key: string, amount: number, countsToward: Entry['countsToward'], countsTowardDirection: 'add' | 'subtract' | null) =>
-    ({ kind: 'income' as const, key, label: key, amount, accountId: MAIN, isCustom: true, countsToward, countsTowardDirection, sourceAccountId: null });
+    ({ kind: 'income' as const, key, label: key, amount, accountId: MAIN, isCustom: true, countsToward, countsTowardDirection, sourceAccountId: null, destAmount: null, fxRateMicros: null });
 
   /** Only the card pot, so the arithmetic is easy to read. Mirrors backend/tests/test_summary.py. */
   const withIncome = (...entries: ReturnType<typeof income>[]): MonthState => ({
@@ -1341,7 +1516,7 @@ describe('income boxes that move a total', () => {
     const plain = income('main_income', 3784, null, null);
     const earmarked = income('c_refunds', 195, CREDIT_POT, 'subtract');
     const withRent: MonthState = { ...withIncome(plain, earmarked) };
-    withRent.entries = [...withRent.entries, { kind: 'expense', key: 'rent', label: 'Rent', amount: 1000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null }];
+    withRent.entries = [...withRent.entries, { kind: 'expense', key: 'rent', label: 'Rent', amount: 1000, accountId: MAIN, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null }];
 
     const totals = calculateMonth(withRent);
     expect(totals.incomePence).toBe(378400 + 19500);
@@ -1362,13 +1537,13 @@ describe('income boxes that move a total', () => {
     const funded: MonthState = {
       ...month,
       accounts: [
-        { id: MAIN, name: 'Barclays', kind: 'current'},
-        { id: CREDIT, name: 'Revolut', kind: 'current'},
+        { id: MAIN, name: 'Barclays', kind: 'current', currency: 'GBP'},
+        { id: CREDIT, name: 'Revolut', kind: 'current', currency: 'GBP'},
       ],
       entries: [
         income('c_refunds', 347, CREDIT_POT, 'subtract'),
-        { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 1949, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
-        { kind: 'transfer', key: transferEntryKey(CREDIT), label: 'Deposit', amount: 1949, accountId: CREDIT, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null },
+        { kind: 'expense', key: 'c_bits', label: 'Bits', amount: 1949, accountId: CREDIT, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+        { kind: 'transfer', key: transferEntryKey(CREDIT), label: 'Deposit', amount: 1949, accountId: CREDIT, isCustom: false, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null },
       ],
       balances: [{ key: CREDIT_POT, label: 'Credit card remaining', base: 676, baseManual: false, annualRate: 0 }],
     };
@@ -1413,7 +1588,7 @@ describe('a custom pot made with "Create a pot"', () => {
   it('grows exactly like any other pot once an expense counts toward it', () => {
     const withPot: MonthState = {
       ...month,
-      entries: [{ kind: 'expense', key: 'c_holiday_fund', label: 'Holiday fund', amount: 150, accountId: MAIN, isCustom: true, countsToward: potKey, countsTowardDirection: null , sourceAccountId: null }],
+      entries: [{ kind: 'expense', key: 'c_holiday_fund', label: 'Holiday fund', amount: 150, accountId: MAIN, isCustom: true, countsToward: potKey, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null }],
       balances: [{ key: potKey, label: 'Holiday fund', base: 1000, baseManual: false, annualRate: 0 }],
     };
     const totals = calculateMonth(withPot);
@@ -1425,7 +1600,7 @@ describe('a custom pot made with "Create a pot"', () => {
   it('is not fed by an expense merely named or keyed the same — only its own countsToward does that', () => {
     const notLinked: MonthState = {
       ...month,
-      entries: [{ kind: 'expense', key: 'c_holiday_fund', label: 'Holidays', amount: 150, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null }],
+      entries: [{ kind: 'expense', key: 'c_holiday_fund', label: 'Holidays', amount: 150, accountId: MAIN, isCustom: true, countsToward: null, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null }],
       balances: [{ key: potKey, label: 'Holiday fund', base: 1000, baseManual: false, annualRate: 0 }],
     };
     expect(calculateMonth(notLinked).balancesDeltaPence[potKey]).toBe(0);
@@ -1438,7 +1613,7 @@ describe('syncCustomPotBalances', () => {
   it('leaves a pot alone while the expense that made it still exists', () => {
     const state: MonthState = {
       ...structuredClone(month),
-      entries: [...structuredClone(month.entries), { kind: 'expense', key: 'c_holiday_fund', label: 'Holiday fund', amount: 0, accountId: MAIN, isCustom: true, countsToward: potKey, countsTowardDirection: null , sourceAccountId: null }],
+      entries: [...structuredClone(month.entries), { kind: 'expense', key: 'c_holiday_fund', label: 'Holiday fund', amount: 0, accountId: MAIN, isCustom: true, countsToward: potKey, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null }],
       balances: [...structuredClone(month.balances), { key: potKey, label: 'Holiday fund', base: 500, baseManual: false, annualRate: 0 }],
     };
     expect(syncCustomPotBalances(state)).toBe(false);
@@ -1554,7 +1729,7 @@ describe('moving a Deposit line between accounts', () => {
   const CREDIT_TOTAL = depositBalanceKey(CREDIT);
   const withDeposits: MonthState = {
     ...month,
-    accounts: [...month.accounts, { id: SAVINGS, name: 'Trading 212', kind: 'savings' }],
+    accounts: [...month.accounts, { id: SAVINGS, name: 'Trading 212', kind: 'savings', currency: 'GBP' }],
     entries: [
       ...month.entries,
       transfer(CREDIT, 50, MAIN, CREDIT_TOTAL),
@@ -1611,7 +1786,7 @@ describe('moving an account', () => {
   const POT = 'pot';
   const withThree: MonthState = {
     ...month,
-    accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'savings' }],
+    accounts: [...month.accounts, { id: POT, name: 'Trading 212', kind: 'savings', currency: 'GBP' }],
   };
   const ids = (state: MonthState) => state.accounts.map((a) => a.id);
 
@@ -1671,6 +1846,8 @@ describe('what carries into next month', () => {
     countsToward: CREDIT_POT,
     countsTowardDirection: 'subtract',
     sourceAccountId: null,
+    destAmount: null,
+    fxRateMicros: null,
   };
 
   it('carries a salary, and no amount that moved a total', () => {
@@ -1726,12 +1903,12 @@ describe('every month starts where the one before it finished', () => {
   const card = (key: string, base: number, payment: number, refund: number, manual = false): MonthState => ({
     month: key,
     revision: 1,
-    accounts: [{ id: MAIN, name: 'Main account', kind: 'current'}],
+    accounts: [{ id: MAIN, name: 'Main account', kind: 'current', currency: 'GBP'}],
     entries: [
       // The direction is explicit here (the fixture has no credit-kind account to default
       // the reducing direction from), matching exactly how a card payment always behaves.
-      { kind: 'expense', key: 'credit_card', label: 'Credit card', amount: payment, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: 'subtract' , sourceAccountId: null },
-      { kind: 'income', key: 'c_refunds', label: 'Refunds', amount: refund, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: 'subtract' , sourceAccountId: null },
+      { kind: 'expense', key: 'credit_card', label: 'Credit card', amount: payment, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: 'subtract' , sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'income', key: 'c_refunds', label: 'Refunds', amount: refund, accountId: MAIN, isCustom: true, countsToward: CREDIT_POT, countsTowardDirection: 'subtract' , sourceAccountId: null, destAmount: null, fxRateMicros: null },
     ],
     balances: [{ key: CREDIT_POT, label: 'Credit card remaining', base, baseManual: manual, annualRate: 0 }],
   });
@@ -1783,8 +1960,8 @@ describe('interest on what is owed', () => {
   const MORTGAGE_ACCOUNT = 'mortgage-account';
   const MORTGAGE_TOTAL = depositBalanceKey(MORTGAGE_ACCOUNT);
   const mortgageAccounts = [
-    { id: MAIN, name: 'Main account', kind: 'current' as const },
-    { id: MORTGAGE_ACCOUNT, name: 'Mortgage', kind: 'mortgage' as const },
+    { id: MAIN, name: 'Main account', kind: 'current' as const, currency: 'GBP' as const },
+    { id: MORTGAGE_ACCOUNT, name: 'Mortgage', kind: 'mortgage' as const, currency: 'GBP' as const },
   ];
 
   const mortgage = (payment: number, rate = 2.91, base = 205733): MonthState => ({
@@ -1826,7 +2003,7 @@ describe('interest on what is owed', () => {
 
   it('charges the interest once, however many payments go in', () => {
     const state = mortgage(900);
-    state.entries.push({ kind: 'expense', key: 'c_overpay', label: 'Overpayment', amount: 100, accountId: MAIN, isCustom: true, countsToward: MORTGAGE_TOTAL, countsTowardDirection: null , sourceAccountId: null });
+    state.entries.push({ kind: 'expense', key: 'c_overpay', label: 'Overpayment', amount: 100, accountId: MAIN, isCustom: true, countsToward: MORTGAGE_TOTAL, countsTowardDirection: null , sourceAccountId: null, destAmount: null, fxRateMicros: null });
     expect(calculateMonth(state).balancesInterestPence[MORTGAGE_TOTAL]).toBe(49207);
     expect(calculateMonth(state).balancesFinalPence[MORTGAGE_TOTAL]).toBe(20573300 + 49207 - 100000);
   });
@@ -1914,23 +2091,23 @@ describe("pocket money remaining agrees with every spending account's own Remain
     month: '2026-11',
     revision: 1,
     accounts: [
-      { id: BARCLAYS, name: 'Barclays', kind: 'current' },
-      { id: REVOLUT, name: 'Revolut', kind: 'cash' },
-      { id: NATWEST, name: 'Natwest', kind: 'credit' },
-      { id: MORTGAGE, name: 'Mortgage', kind: 'mortgage' },
+      { id: BARCLAYS, name: 'Barclays', kind: 'current', currency: 'GBP' },
+      { id: REVOLUT, name: 'Revolut', kind: 'cash', currency: 'GBP' },
+      { id: NATWEST, name: 'Natwest', kind: 'credit', currency: 'GBP' },
+      { id: MORTGAGE, name: 'Mortgage', kind: 'mortgage', currency: 'GBP' },
     ],
     entries: [
-      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: BARCLAYS, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-      { kind: 'expense', key: 'rent', label: 'Rent', amount: 1000, accountId: BARCLAYS, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
-      { kind: 'expense', key: 'tax', label: 'TAX', amount: 200, accountId: REVOLUT, isCustom: true, countsToward: TAX_POT, countsTowardDirection: null, sourceAccountId: null },
-      { kind: 'expense', key: 'tunisia', label: 'TUNISIA', amount: 84, accountId: REVOLUT, isCustom: true, countsToward: TUNISIA_POT, countsTowardDirection: null, sourceAccountId: null },
-      { kind: 'expense', key: 'groceries', label: 'Groceries', amount: 50, accountId: REVOLUT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+      { kind: 'income', key: 'main_income', label: 'Main income', amount: 3000, accountId: BARCLAYS, isCustom: false, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'expense', key: 'rent', label: 'Rent', amount: 1000, accountId: BARCLAYS, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'expense', key: 'tax', label: 'TAX', amount: 200, accountId: REVOLUT, isCustom: true, countsToward: TAX_POT, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'expense', key: 'tunisia', label: 'TUNISIA', amount: 84, accountId: REVOLUT, isCustom: true, countsToward: TUNISIA_POT, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
+      { kind: 'expense', key: 'groceries', label: 'Groceries', amount: 50, accountId: REVOLUT, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
       // Barclays funding Revolut: a spending account feeding another spending account.
       transfer(REVOLUT, 500, BARCLAYS, depositBalanceKey(REVOLUT)),
       // Revolut funding the Natwest credit card: spending feeding a pot account.
       transfer(NATWEST, 100, REVOLUT, NATWEST_POT),
       // A purchase made directly on the card — never routed through anyone's Deposit.
-      { kind: 'expense', key: 'natwest_purchase', label: 'Purchase', amount: 345, accountId: NATWEST, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null },
+      { kind: 'expense', key: 'natwest_purchase', label: 'Purchase', amount: 345, accountId: NATWEST, isCustom: true, countsToward: null, countsTowardDirection: null, sourceAccountId: null, destAmount: null, fxRateMicros: null },
       // Barclays funding the Mortgage directly, without going through Revolut.
       transfer(MORTGAGE, 200, BARCLAYS, MORTGAGE_POT),
     ],

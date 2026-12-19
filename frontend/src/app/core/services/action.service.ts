@@ -2,7 +2,7 @@ import { Injectable, signal } from '@angular/core';
 
 import { environment } from '../../../environments/environment';
 import { MonthSavePayload } from '../../month/month-payload';
-import { Account, AccountKind, Balance, BalanceDirection, CustomPotKey, DepositBalanceKey, Entry, EntryKind, LegacyBalanceKey, MonthState, createEmptyMonth, isCustomPotBalance, isDepositBalance, newId } from '../../month/month.model';
+import { Account, AccountKind, Balance, BalanceDirection, Currency, CustomPotKey, DepositBalanceKey, Entry, EntryKind, LegacyBalanceKey, MonthState, createEmptyMonth, isCustomPotBalance, isDepositBalance, newId } from '../../month/month.model';
 import { LEGACY_BALANCE_KEYS } from '../../month/month-calc';
 
 export type CommandStatus = 'pending' | 'succeeded' | 'superseded' | 'failed';
@@ -17,7 +17,9 @@ interface ServerMonth {
   month: string;
   status: 'draft' | 'saved';
   revision: number;
-  accounts: { id: string; name: string; kind: AccountKind }[];
+  // `currency` is optional on the wire: a month saved before Phase 1 of multi-currency accounts
+  // carries no such field, and defaults to GBP the same way `toMonthState` below does.
+  accounts: { id: string; name: string; kind: AccountKind; currency?: Currency }[];
   entries: {
     kind: EntryKind;
     key: string;
@@ -27,6 +29,11 @@ interface ServerMonth {
     isCustom: boolean;
     meta?: Record<string, unknown>;
     sourceAccountId: string | null;
+    // Optional on the wire: a month saved before Phase 2 of multi-currency accounts carries
+    // neither field, and both default to null the same way `toMonthState` below handles any other
+    // optional field added over this session.
+    destAmountPence?: number | null;
+    fxRateMicros?: number | null;
   }[];
   balances: { key: string; label: string; basePence: number; baseIsManual?: boolean; annualRateBp?: number }[];
   fields: { kind: EntryKind; key: string; label: string; accountId: string | null }[];
@@ -168,7 +175,7 @@ export class ActionService {
 }
 
 function toMonthState(server: ServerMonth): MonthState {
-  const accounts: Account[] = server.accounts.map(({ id, name, kind }) => ({ id, name, kind }));
+  const accounts: Account[] = server.accounts.map(({ id, name, kind, currency }) => ({ id, name, kind, currency: currency ?? 'GBP' }));
   const fallbackAccount = accounts[0]?.id ?? newId();
 
   // Fallback for a draft stored before carry-forward wrote its lines: rebuild them from the catalogue.
@@ -187,6 +194,8 @@ function toMonthState(server: ServerMonth): MonthState {
         countsToward: e.kind === 'deposit' ? null : asCountsToward(e.meta?.['countsToward']),
         countsTowardDirection: e.kind === 'deposit' ? null : asDirection(e.meta?.['countsTowardDirection']),
         sourceAccountId: e.sourceAccountId,
+        destAmount: e.kind === 'transfer' && e.destAmountPence != null ? String(e.destAmountPence / 100) : null,
+        fxRateMicros: e.kind === 'transfer' ? e.fxRateMicros ?? null : null,
       }))
     : server.fields.map((f) => ({
         kind: f.kind,
@@ -198,6 +207,8 @@ function toMonthState(server: ServerMonth): MonthState {
         countsToward: null,
         countsTowardDirection: null,
         sourceAccountId: null,
+        destAmount: null,
+        fxRateMicros: null,
       }));
 
   // There are no fixed built-in pots any more: every balance the server holds is either an

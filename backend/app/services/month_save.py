@@ -208,6 +208,7 @@ def apply_month_save(
                 account_id=incoming.id,
                 name=incoming.name,
                 kind=incoming.kind,
+                currency=incoming.currency,
                 position=incoming.position,
             )
         )
@@ -294,6 +295,11 @@ def _month_entry(
         position=entry.position if position is None else position,
         meta=dict(entry.meta),
         source_account_id=entry.source_account_id,
+        # An overridden amount only ever happens when this line is being reset to a fresh, unpaid
+        # state (seeded into a later month at zero) — the destination figure and its reference
+        # rate belong to that reset amount, not to whatever this save's own line happened to hold.
+        dest_amount_pence=entry.dest_amount_pence if amount_pence is None else None,
+        fx_rate_micros=entry.fx_rate_micros if amount_pence is None else None,
     )
 
 
@@ -453,6 +459,7 @@ def _upsert_accounts(
         account = accounts[incoming.id]
         account.name = incoming.name
         account.kind = incoming.kind
+        account.currency = incoming.currency
         account.position = incoming.position
     db.flush()
 
@@ -616,6 +623,7 @@ def _seed_new_pots_into_later_months(
                     account_id=owning_account.id,
                     name=owning_account.name,
                     kind=owning_account.kind,
+                    currency=owning_account.currency,
                     position=next_position,
                 )
                 db.add(new_month_account)
@@ -637,7 +645,9 @@ def _seed_new_pots_into_later_months(
             # The line carried along above may already hold its own amount this month, so the
             # delta and final are worked out properly rather than assumed to be zero movement.
             lines = [
-                _Line(e.kind, e.key, e.amount_pence, e.account_id, dict(e.meta))
+                _Line(
+                    e.kind, e.key, e.amount_pence, e.account_id, dict(e.meta), e.dest_amount_pence
+                )
                 for e in month_entries
             ]
             pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in month_balances]
@@ -682,6 +692,12 @@ def _remove_deleted_accounts_from_later_months(
     pot goes too. The invariant above still holds — no entry is ever left naming an account absent
     from that month's own layout — it is just satisfied by cleanup rather than preservation now.
 
+    "Still uses it" is judged from the entries and balances themselves, not only from whether a
+    `MonthAccount` row for it exists: seeding a pot forward (`_seed_new_pots_into_later_months`)
+    can leave a later month with this account's carrier entry/balance but no `MonthAccount` row for
+    it, and a month in that state still needs the same cleanup — skipping it on the `MonthAccount`
+    row's absence alone would leave the orphaned entry/balance behind.
+
     That month's totals are then recomputed from what remains (same pattern
     `_seed_new_pots_into_later_months` uses to recompute a month it just seeded), and if that
     changed any of its balances, the change cascades into every month after THIS one via
@@ -704,7 +720,29 @@ def _remove_deleted_accounts_from_later_months(
             month_accounts = list(
                 db.scalars(select(MonthAccount).where(MonthAccount.month_id == month.id))
             )
-            if not any(a.account_id == account_id for a in month_accounts):
+            month_entries = list(
+                db.scalars(select(MonthEntry).where(MonthEntry.month_id == month.id))
+            )
+            month_balances = list(
+                db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id))
+            )
+            # A missing `MonthAccount` row is not proof this month never had the account: seeding
+            # a brand-new pot forward (`_seed_new_pots_into_later_months`) can plant this account's
+            # carrier `MonthEntry` and `deposits_<account>` `MonthBalance` into a later month that
+            # — through some ordering of edits/resaves — never got the matching `MonthAccount` row
+            # written there too, so an entry/balance naming the account can outlive it. Checking
+            # `month_accounts` alone would wrongly treat that as "nothing to clean up" and leave the
+            # orphan behind, 422ing the next resave of that month (`_check_integrity` rejects any
+            # entry naming an account absent from the month's own accounts list).
+            still_used = (
+                any(a.account_id == account_id for a in month_accounts)
+                or any(
+                    e.account_id == account_id or e.source_account_id == account_id
+                    for e in month_entries
+                )
+                or any(b.key == removed_key for b in month_balances)
+            )
+            if not still_used:
                 continue  # this later month never had it: nothing of its own to clean up
 
             remaining_accounts = sorted(
@@ -718,9 +756,6 @@ def _remove_deleted_accounts_from_later_months(
             # crashing the whole save over a case the UI itself cannot produce.
             fallback_id = remaining_accounts[0].account_id if remaining_accounts else None
 
-            month_entries = list(
-                db.scalars(select(MonthEntry).where(MonthEntry.month_id == month.id))
-            )
             to_delete_ids: list[uuid.UUID] = []
             remaining_entries = []
             for entry in month_entries:
@@ -736,9 +771,6 @@ def _remove_deleted_accounts_from_later_months(
             if to_delete_ids:
                 db.execute(delete(MonthEntry).where(MonthEntry.id.in_(to_delete_ids)))
 
-            month_balances = list(
-                db.scalars(select(MonthBalance).where(MonthBalance.month_id == month.id))
-            )
             remaining_balances = [b for b in month_balances if b.key != removed_key]
             if len(remaining_balances) != len(month_balances):
                 db.execute(
@@ -755,7 +787,9 @@ def _remove_deleted_accounts_from_later_months(
 
             account_kinds = [_AccountKind(a.account_id, a.kind) for a in remaining_accounts]
             lines = [
-                _Line(e.kind, e.key, e.amount_pence, e.account_id, dict(e.meta))
+                _Line(
+                    e.kind, e.key, e.amount_pence, e.account_id, dict(e.meta), e.dest_amount_pence
+                )
                 for e in remaining_entries
             ]
             pots = [_Pot(b.key, b.base_pence, b.annual_rate_bp) for b in remaining_balances]
@@ -845,14 +879,24 @@ def _carry_forward(
                 account_id=incoming.id,
                 name=incoming.name,
                 kind=incoming.kind,
+                currency=incoming.currency,
                 position=incoming.position,
             )
         )
 
     lines = []
     for entry in command.entries:
+        carries = _carries_over(entry)
         carried = entry.model_copy(
-            update={"amount_pence": entry.amount_pence if _carries_over(entry) else 0}
+            update={
+                "amount_pence": entry.amount_pence if carries else 0,
+                # Only plain income carries (see `_carries_over`), which can never hold either of
+                # these (`EntryIn` rejects them off a transfer) — so clearing them when it doesn't
+                # is the only live branch here, same reasoning as a carried transfer's amount
+                # itself starting back at zero.
+                "dest_amount_pence": entry.dest_amount_pence if carries else None,
+                "fx_rate_micros": entry.fx_rate_micros if carries else None,
+            }
         )
         db.add(_month_entry(following.id, carried))
         lines.append(carried)
@@ -907,6 +951,7 @@ class _Line:
     amount_pence: int
     account_id: object
     meta: dict[str, object]
+    dest_amount_pence: int | None = None
 
 
 @dataclass(frozen=True)

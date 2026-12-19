@@ -3,6 +3,7 @@ import {
   AccountKind,
   Balance,
   BalanceDirection,
+  Currency,
   Entry,
   MORTGAGE_DEFAULT_RATE,
   MonthState,
@@ -41,6 +42,20 @@ export function isKnownBalance(key: string): boolean {
 export function accountKindFor(key: Balance['key'], accounts: AccountLike[]): AccountKind | null {
   if (!isDepositBalance(key)) return null;
   return accounts.find((a) => depositBalanceKey(a.id) === key)?.kind ?? null;
+}
+
+type AccountCurrencyLike = Pick<Account, 'id' | 'currency'>;
+
+/**
+ * The currency of the account a per-account pot belongs to, or `'GBP'` for a custom pot (made
+ * with "Create a pot" on an expense, so it belongs to no account) or one whose account is gone.
+ * Mirror of `accountKindFor`'s own lookup, kept separate rather than widening `AccountLike` so
+ * every caller that only ever needed `kind` (e.g. `defaultExpenseLink`'s test fixtures) is
+ * unaffected.
+ */
+export function accountCurrencyFor(key: Balance['key'], accounts: AccountCurrencyLike[]): Currency {
+  if (!isDepositBalance(key)) return 'GBP';
+  return accounts.find((a) => depositBalanceKey(a.id) === key)?.currency ?? 'GBP';
 }
 
 /**
@@ -292,19 +307,27 @@ export function toRateBp(percent: number | null | undefined): number {
 /**
  * Pence as the page shows them: "£900" when it is whole pounds, "£498.90" when it is not. The
  * currency pipe's "1.0-2" prints £498.90 as "£498.9", which reads as a typo on a page of money.
+ *
+ * `currency` picks the symbol (GBP/EUR/USD), defaulting to GBP for a figure with no specific
+ * account behind it (e.g. a blended total across currencies). The `en-GB` locale stays fixed
+ * either way, for the same UK-style grouping/decimal punctuation on every amount regardless of
+ * whose currency it is in — Phase 1 of multi-currency accounts changes which symbol shows, never
+ * the number formatting around it.
  */
-export function formatMoney(pence: number): string {
+export function formatMoney(pence: number, currency: Currency = 'GBP'): string {
   const pounds = pence / 100;
   const digits = Number.isInteger(pounds) ? 0 : 2;
   return pounds.toLocaleString('en-GB', {
     style: 'currency',
-    currency: 'GBP',
+    currency,
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
 }
 
-export function toPence(pounds: number | null | undefined): number {
+/** `pounds` may be a plain string (e.g. `Entry.destAmount`, typed the same way `amount` is) as well
+ *  as a number — `Number()` coerces either the same way, so one function still serves both. */
+export function toPence(pounds: number | string | null | undefined): number {
   const value = Number(pounds);
   return Number.isFinite(value) && value > 0 ? Math.round(value * 100) : 0;
 }
@@ -313,6 +336,46 @@ export function toPence(pounds: number | null | undefined): number {
 export function toSignedPence(pounds: number | null | undefined): number {
   const value = Number(pounds);
   return Number.isFinite(value) ? Math.round(value * 100) : 0;
+}
+
+/** The two figures a cross-currency Deposit line types independently — see `Entry.destAmount`. */
+export type FxTransferAmounts = Pick<Entry, 'amount' | 'destAmount' | 'fxRateMicros'>;
+
+/**
+ * Recomputes the one of `amount`/`destAmount` the user did not just edit, after a cross-currency
+ * Deposit line's `amount`, `destAmount` or `fxRateMicros` changes — a UI-only convenience, never
+ * part of `calculateMonth` itself (see `Entry.destAmount`'s own doc comment: both amounts stay
+ * independently authoritative, a rate only ever pre-fills or displays). `amount` is always the
+ * anchor when the rate itself is what changed, same as when `amount` changed directly; editing
+ * `destAmount` instead treats that as the anchor and recomputes `amount` from it. With no rate set
+ * yet, neither figure is touched — there is nothing to convert by, so the user is free to type the
+ * second one in by hand without this fighting them on their next keystroke.
+ *
+ * Pure and side-effect free, so the component (`month-workspace.component.ts`) can unit-test it
+ * directly rather than through the DOM, and assigns the two fields it returns back onto the entry
+ * itself.
+ */
+export function applyFxEdit(
+  fields: FxTransferAmounts,
+  edited: 'amount' | 'destAmount' | 'fxRateMicros',
+): Pick<FxTransferAmounts, 'amount' | 'destAmount'> {
+  const rate = fields.fxRateMicros;
+  if (rate == null) return { amount: fields.amount, destAmount: fields.destAmount };
+  if (edited === 'destAmount') return { amount: amountFromRate(fields.destAmount, rate), destAmount: fields.destAmount };
+  return { amount: fields.amount, destAmount: destAmountFromRate(fields.amount, rate) };
+}
+
+/** `amount` converted at `fxRateMicros` (destination per 1 source, ×1,000,000), rounded to the nearest penny, as a pounds string — the same shape `Entry.destAmount` already holds. */
+function destAmountFromRate(amount: Entry['amount'], fxRateMicros: number): string {
+  const destPence = Math.round((toPence(amount) * fxRateMicros) / 1_000_000);
+  return String(destPence / 100);
+}
+
+/** The inverse of `destAmountFromRate`: a destination-currency figure converted back to the source currency at the same rate, rounded to the nearest penny. */
+function amountFromRate(destAmount: Entry['destAmount'], fxRateMicros: number): number {
+  if (fxRateMicros === 0) return 0;
+  const pence = Math.round((toPence(destAmount) * 1_000_000) / fxRateMicros);
+  return pence / 100;
 }
 
 /** The number of days in a `YYYY-MM` month, e.g. `'2026-02'` → 28 — `new Date(y, m, 0)` is the last day of month `m` (1-indexed), so this follows JS's own Gregorian leap-year rules. */
@@ -365,6 +428,13 @@ export function calculateMonth(state: MonthState): MonthTotals {
 
   for (const entry of state.entries) {
     const pence = toPence(entry.amount);
+    // A genuine cross-currency transfer types its destination-currency amount separately —
+    // `destAmount` — rather than converting `amount` for it; every other entry, and a same-currency
+    // transfer with no `destAmount` of its own, has no second figure, so `destPence` just falls
+    // back to `pence` and nothing below behaves any differently than before this existed.
+    const destPence = entry.kind === 'transfer' && entry.destAmount != null && entry.destAmount !== ''
+      ? toPence(entry.destAmount)
+      : pence;
     const linked = linkedBalance(entry);
     if (entry.kind === 'income') {
       income += pence;
@@ -386,8 +456,10 @@ export function calculateMonth(state: MonthState): MonthTotals {
       if (SPENDING_POT_KINDS.has(kindOf[entry.accountId])) outgoing += pence;
     } else if (entry.kind === 'transfer') {
       // Always shows as In on the account it was moved to, and as Out on the account named in its
-      // own `sourceAccountId` — a Deposit is a real expense of whichever account funds it.
-      bucket(entry.accountId).t += pence;
+      // own `sourceAccountId` — a Deposit is a real expense of whichever account funds it. In uses
+      // `destPence`, the destination-currency figure — what actually lands here; Out below stays
+      // `pence`, the source-currency figure — that account never sees the other currency's number.
+      bucket(entry.accountId).t += destPence;
       if (entry.sourceAccountId) bucket(entry.sourceAccountId).o += pence;
       // Money parked in savings or investments, or paid off a credit card or mortgage, is this
       // month's spending exactly like any other expense, so it also leaves pocket money. A
@@ -399,9 +471,12 @@ export function calculateMonth(state: MonthState): MonthTotals {
     // when the expense that moved it was paid, has since been split up. All it does is build up
     // the account's own total, which `linked` names.
     if (linked) {
-      balancesDeltaPence[linked] = (balancesDeltaPence[linked] ?? 0) + balanceDirection(entry, linked, state.accounts) * pence;
+      // `destPence` here too: a transfer's pot (almost always its own destination account's) is
+      // built from what actually lands in it, same reasoning as the `.t` bucket above — every
+      // other entry kind has no second figure, so this is `pence` for them, unchanged.
+      balancesDeltaPence[linked] = (balancesDeltaPence[linked] ?? 0) + balanceDirection(entry, linked, state.accounts) * destPence;
       // An empty box is a line waiting to be filled in, not a payment, so it charges no interest.
-      if (pence > 0) paid.add(linked);
+      if (destPence > 0) paid.add(linked);
     }
   }
 
@@ -470,6 +545,76 @@ export function calculateMonth(state: MonthState): MonthTotals {
       ]),
     ),
   };
+}
+
+export interface CurrencyTotals {
+  currency: Currency;
+  incomePence: number;
+  outgoingPence: number;
+  remainingPence: number;
+}
+
+/**
+ * `calculateMonth`'s income/outgoing/remaining split by each account's own currency, with no
+ * conversion anywhere (Phase 1 of multi-currency accounts — see `Currency` in month.model.ts):
+ * every entry only ever counts toward the group its own account already belongs to. Scoping
+ * `calculateMonth` itself to one currency's own accounts and entries, rather than re-deriving
+ * which entries/account kinds count as "outgoing" or build "remaining" a second time, keeps this
+ * in step with the blended figure's rules automatically. A currency with no activity this month
+ * (no accounts, or none that moved anything) is left out of the result — so a month whose
+ * accounts are all one currency, today's only case, comes back with exactly one entry, numerically
+ * identical to `calculateMonth(state)` itself.
+ *
+ * A genuine cross-currency transfer (Phase 2) complicates the "scope to this currency's own
+ * accounts and entries" trick above: the entry's own `accountId` is its *destination*, so the plain
+ * filter below would otherwise count it only there — in the source currency's amount, which is
+ * neither currency's own correct figure, and would double-count it if both ends tried to claim it.
+ * It belongs to the *source* currency's blended outgoing instead, since that is whose pocket money
+ * actually left (the destination's own pot balance already reflects it independently, via its own
+ * `destAmount`, entirely outside this blended income/outgoing/remaining figure) — worked out once,
+ * explicitly, below, rather than left to the per-currency filter to stumble onto by accident.
+ */
+export function calculateMonthByCurrency(state: MonthState): CurrencyTotals[] {
+  const currencyOf = new Map(state.accounts.map((a) => [a.id, a.currency ?? 'GBP']));
+  const kindOf = new Map(state.accounts.map((a) => [a.id, a.kind]));
+  const currencies = new Set(state.accounts.map((a) => a.currency ?? 'GBP'));
+
+  // Every transfer whose source and destination accounts are in different currencies, and — same
+  // rule `calculateMonth` itself uses for whether a Deposit leaves pocket money at all — whose
+  // destination is a pot-holding kind (savings, investments, credit, mortgage); a cross-currency
+  // Deposit between two spending accounts leaves this blended figure exactly as it already does
+  // today (nothing), so it needs no entry here.
+  const crossCurrencyKeys = new Set<string>();
+  const crossCurrencyOutgoing = new Map<Currency, number>();
+  for (const entry of state.entries) {
+    if (entry.kind !== 'transfer' || !entry.sourceAccountId) continue;
+    const sourceCurrency = currencyOf.get(entry.sourceAccountId);
+    const destCurrency = currencyOf.get(entry.accountId);
+    if (!sourceCurrency || !destCurrency || sourceCurrency === destCurrency) continue;
+    crossCurrencyKeys.add(entry.key);
+    if (!POT_ACCOUNT_KINDS.has(kindOf.get(entry.accountId)!)) continue;
+    crossCurrencyOutgoing.set(sourceCurrency, (crossCurrencyOutgoing.get(sourceCurrency) ?? 0) + toPence(entry.amount));
+  }
+
+  const groups: CurrencyTotals[] = [];
+  for (const currency of currencies) {
+    const accounts = state.accounts.filter((a) => (a.currency ?? 'GBP') === currency);
+    const accountIds = new Set(accounts.map((a) => a.id));
+    // A cross-currency transfer is dropped out of every currency's own scoped calculation here —
+    // its destination-side effects (In, its pot) are not part of this blended figure at all, and
+    // its source-side effect (outgoing) is added back in explicitly below, once, never twice.
+    const entries = state.entries.filter((e) => accountIds.has(e.accountId) && !crossCurrencyKeys.has(e.key));
+    const totals = calculateMonth({ ...state, accounts, entries });
+    const outgoingPence = totals.outgoingPence + (crossCurrencyOutgoing.get(currency) ?? 0);
+    if (totals.incomePence === 0 && outgoingPence === 0 && totals.remainingPence === 0) continue;
+    groups.push({
+      currency,
+      incomePence: totals.incomePence,
+      outgoingPence,
+      remainingPence: totals.remainingPence,
+    });
+  }
+  return groups;
 }
 
 /**

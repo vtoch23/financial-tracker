@@ -101,6 +101,8 @@ class _Entry(Protocol):
     def account_id(self) -> object: ...
     @property
     def meta(self) -> Mapping[str, object]: ...
+    @property
+    def dest_amount_pence(self) -> int | None: ...
 
 
 class _Balance(Protocol):
@@ -231,6 +233,15 @@ def calculate_month(
     paid: set[str] = set()
     for entry in entries:
         linked = linked_balance(entry)
+        # A cross-currency transfer's own pot is fed by what the destination side actually
+        # received, typed independently of `amount_pence` (the source side) — see
+        # `EntryIn.dest_amount_pence`. Every other line's `dest_pence` is just its own amount, so
+        # this substitution is a no-op everywhere else.
+        dest_pence = (
+            entry.dest_amount_pence
+            if entry.kind == "transfer" and entry.dest_amount_pence is not None
+            else entry.amount_pence
+        )
         if entry.kind == "income":
             income += entry.amount_pence
             if linked is not None:
@@ -243,11 +254,10 @@ def calculate_month(
         # month, and taking it off again here would count it twice. It still feeds its total.
         if linked:
             deltas[linked] = (
-                deltas.get(linked, 0)
-                + balance_direction(entry, linked, accounts) * entry.amount_pence
+                deltas.get(linked, 0) + balance_direction(entry, linked, accounts) * dest_pence
             )
             # An empty box is a line waiting to be filled in, not a payment: no interest.
-            if entry.amount_pence > 0:
+            if dest_pence > 0:
                 paid.add(linked)
 
     # Interest is added to what is owed, so a payment only comes off the debt by what is left of

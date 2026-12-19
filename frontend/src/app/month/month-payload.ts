@@ -6,7 +6,7 @@ export interface MonthSavePayload {
   month: string; // YYYY-MM-01
   revision: number;
   schemaVersion: 1;
-  accounts: { id: string; name: string; kind: string; position: number }[];
+  accounts: { id: string; name: string; kind: string; currency: string; position: number }[];
   entries: {
     kind: string;
     key: string;
@@ -17,6 +17,10 @@ export interface MonthSavePayload {
     position: number;
     meta: Record<string, string>;
     sourceAccountId: string | null;
+    // Only meaningful on a transfer whose source and destination currencies differ — see
+    // Entry.destAmount/fxRateMicros. Null (never omitted) on every other entry.
+    destAmountPence: number | null;
+    fxRateMicros: number | null;
   }[];
   balances: { key: string; label: string; basePence: number; baseIsManual: boolean; annualRateBp: number }[];
   clientTotals: { incomePence: number; outgoingPence: number; remainingPence: number };
@@ -28,10 +32,11 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
     month: `${state.month}-01`,
     revision: state.revision,
     schemaVersion: 1,
-    accounts: state.accounts.map(({ id, name, kind }, position) => ({
+    accounts: state.accounts.map(({ id, name, kind, currency }, position) => ({
       id,
       name: name.trim() || 'Account',
       kind,
+      currency,
       position,
     })),
     entries: state.entries.map((entry, position) => ({
@@ -49,6 +54,9 @@ export function buildMonthPayload(state: MonthState): MonthSavePayload {
           }
         : {}) as Record<string, string>,
       sourceAccountId: entry.kind === 'transfer' ? entry.sourceAccountId : null,
+      destAmountPence:
+        entry.kind === 'transfer' && entry.destAmount != null && entry.destAmount !== '' ? toPence(entry.destAmount) : null,
+      fxRateMicros: entry.kind === 'transfer' ? entry.fxRateMicros : null,
     })),
     // Only the carried-in base is sent; the server derives each movement from the linked expense.
     balances: state.balances.map((b) => ({

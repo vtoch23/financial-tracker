@@ -29,6 +29,8 @@ class Entry:
     meta: dict[str, object] = field(default_factory=dict)
     # Which account the line sits in. Only a money-in or transfer line reads it.
     account_id: str = MAIN
+    # Only a cross-currency transfer sets this (see EntryIn.dest_amount_pence).
+    dest_amount_pence: int | None = None
 
 
 @dataclass(frozen=True)
@@ -433,3 +435,56 @@ def test_a_transfer_naming_no_pot_moves_nothing_but_still_counts_as_spending() -
     assert totals.balances_final[CREDIT_TOTAL] == 90000
     # It feeds no pot, but the card is still a reducing-kind account: the money left all the same.
     assert totals.outgoing_pence == 15000
+
+
+# --- a cross-currency transfer feeds the destination pot with its own, independently typed figure
+def test_a_cross_currency_transfer_feeds_its_pot_with_the_destination_amount() -> None:
+    """£100 sent, 116.67 EUR received: the destination pot moves by the EUR figure, never the GBP
+    one — `fx_rate_micros` is reference only and never reaches the math."""
+    transfer = Entry(
+        "transfer",
+        "transfer_eur",
+        10000,
+        {"countsToward": CREDIT_TOTAL},
+        account_id=CREDIT.id,
+        dest_amount_pence=11667,
+    )
+    totals = calculate_month([transfer], [Balance(CREDIT_TOTAL, 90000)], MONTH_DATE, [CREDIT])
+    # Reducing: the card pot is paid down by what it actually received (11,667), not 10,000.
+    assert totals.balances_final[CREDIT_TOTAL] == 90000 - 11667
+    assert totals.balances_delta[CREDIT_TOTAL] == -11667
+
+
+def test_a_cross_currency_transfers_outgoing_and_income_still_use_the_source_amount() -> None:
+    """"Outgoing" tracks pocket money actually leaving the source account, in its own currency —
+    only the destination pot's own balance ever sees the destination-currency figure."""
+    transfer = Entry("transfer", "transfer_eur", 10000, account_id=CREDIT.id, dest_amount_pence=11667)
+    totals = calculate_month([transfer], [Balance(CREDIT_TOTAL, 90000)], MONTH_DATE, [CREDIT])
+    assert totals.outgoing_pence == 10000  # the source-currency figure, not 11,667
+
+
+def test_a_same_currency_transfer_without_a_destination_amount_is_unaffected() -> None:
+    """No `dest_amount_pence` set (the common case: both accounts share a currency) must behave
+    exactly as it always has — this is the no-op `calculate_month`'s docstring promises."""
+    with_dest = calculate_month(
+        [Entry("transfer", "t", 15000, {"countsToward": CREDIT_TOTAL}, account_id=CREDIT.id)],
+        [Balance(CREDIT_TOTAL, 90000)],
+        MONTH_DATE,
+        [CREDIT],
+    )
+    without_dest = calculate_month(
+        [
+            Entry(
+                "transfer",
+                "t",
+                15000,
+                {"countsToward": CREDIT_TOTAL},
+                account_id=CREDIT.id,
+                dest_amount_pence=None,
+            )
+        ],
+        [Balance(CREDIT_TOTAL, 90000)],
+        MONTH_DATE,
+        [CREDIT],
+    )
+    assert with_dest == without_dest
