@@ -339,6 +339,76 @@ def test_transfer_entry_on_a_savings_or_investments_account_feeds_its_total(db, 
     assert month.total_outgoing_pence == 183000 + 30000
 
 
+# --- cross-currency transfer (Phase 2 of multi-currency accounts) --------------------------
+def test_cross_currency_transfer_round_trips_dest_amount_and_fx_rate(db) -> None:
+    """Both figures the user typed are stored verbatim — the backend never derives, checks, or
+    recomputes either from the other."""
+    user_id = make_user(db)
+    euro_account = uuid.uuid4()
+    payload = month_payload()
+    payload["accounts"].append({"id": str(euro_account), "name": "N26", "currency": "EUR"})
+    payload["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_eur",
+            "label": "Deposit",
+            "amountPence": 10000,
+            "accountId": str(euro_account),
+            "sourceAccountId": str(MAIN),
+            "destAmountPence": 11667,
+            "fxRateMicros": 1166700,
+        }
+    )
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    saved = db.scalar(select(MonthEntry).where(MonthEntry.key == "transfer_eur"))
+    assert saved is not None
+    assert (saved.amount_pence, saved.dest_amount_pence, saved.fx_rate_micros) == (
+        10000,
+        11667,
+        1166700,
+    )
+
+
+def test_dest_amount_pence_is_rejected_on_a_non_transfer_entry() -> None:
+    payload = month_payload()
+    payload["entries"][0]["destAmountPence"] = 100
+    with pytest.raises(ValidationError, match="only valid on a transfer entry"):
+        MonthSavePayload.model_validate(payload)
+
+
+def test_fx_rate_micros_is_rejected_on_a_non_transfer_entry() -> None:
+    payload = month_payload()
+    payload["entries"][0]["fxRateMicros"] = 1000000
+    with pytest.raises(ValidationError, match="only valid on a transfer entry"):
+        MonthSavePayload.model_validate(payload)
+
+
+def test_cross_currency_transfer_missing_a_destination_amount_is_rejected() -> None:
+    euro_account = uuid.uuid4()
+    payload = month_payload()
+    payload["accounts"].append({"id": str(euro_account), "name": "N26", "currency": "EUR"})
+    payload["entries"].append(_deposit("transfer_eur", euro_account, MAIN, 10000))
+    with pytest.raises(ValidationError, match="cross-currency transfer needs a destination amount"):
+        MonthSavePayload.model_validate(payload)
+
+
+def test_same_currency_transfer_without_a_destination_amount_still_saves_fine(db) -> None:
+    """The common case — both accounts share a currency — is unchanged: no destination figure is
+    required, and none is stored."""
+    user_id = make_user(db)
+    payload = month_payload()
+    payload["entries"].append(_deposit("transfer_credit", CREDIT, MAIN, 5000))
+    key = submit_and_apply(db, user_id, payload)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=payload)
+    db.commit()
+
+    saved = db.scalar(select(MonthEntry).where(MonthEntry.key == "transfer_credit"))
+    assert saved is not None and saved.dest_amount_pence is None and saved.fx_rate_micros is None
+
+
 def test_swapping_two_accounts_names_does_not_collide_on_the_unique_constraint(db) -> None:
     """Renaming is in two passes precisely so this works: setting each account's new name in turn
     would try to give MAIN the name CREDIT still holds before CREDIT has been renamed away from it."""
@@ -871,6 +941,143 @@ def test_removing_an_account_nulls_a_transfer_entrys_funding_source_in_a_later_m
     )
     assert entry is not None  # the line itself survives...
     assert entry.source_account_id is None  # ...but its funding source is gone
+
+
+def test_removing_an_account_cleans_up_a_later_months_orphan_even_without_its_own_month_account_row(
+    db,
+) -> None:
+    """Regression: `_remove_deleted_accounts_from_later_months` used to decide a later month had
+    "nothing of its own to clean up" purely from the absence of a `MonthAccount` row for the
+    removed account there — but `_seed_new_pots_into_later_months` can leave a later month with
+    this account's carrier `MonthEntry`/`deposits_<account>` `MonthBalance` without ever adding the
+    matching `MonthAccount` row for it (observed live: `position: 10000`, `amount_pence: 0` carrier
+    entries for accounts missing their own `MonthAccount` row). That left the orphan behind, and
+    the next resave of that month 422'd ("entry references an unknown account") since
+    `MonthSavePayload._check_integrity` rejects any entry naming an account absent from the same
+    payload's own accounts list. This builds that exact inconsistent shape directly against the
+    test DB (bypassing the normal save flow, since the save flow itself no longer produces it) and
+    asserts a later removal cleans it up and leaves the month resavable."""
+    user_id = make_user(db)
+    pot_id = uuid.uuid4()
+    pot_key = deposit_balance_key(pot_id)
+
+    # November: the pot account funded from MAIN, same shape `_seed_new_pots_into_later_months`
+    # seeds forward.
+    november = month_payload()
+    november["accounts"].append({"id": str(pot_id), "name": "Pot", "kind": "savings"})
+    november["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_" + pot_id.hex,
+            "label": "Deposit",
+            "amountPence": 30000,
+            "accountId": str(pot_id),
+            "isCustom": False,
+            "meta": {"countsToward": pot_key},
+        }
+    )
+    november["balances"].append({"key": pot_key, "label": "Pot", "basePence": 0})
+    key = submit_and_apply(db, user_id, november)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november)
+    db.commit()
+
+    # December: saved with no knowledge of the pot account at all.
+    december = month_payload(month="2026-12-01", revision=1)
+    key = submit_and_apply(db, user_id, december)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=december)
+    db.commit()
+
+    # Directly build the inconsistent state the diagnostic found live: December gets the pot's
+    # carrier entry and its own balance, but no `MonthAccount` row for it.
+    dec_row = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    orphan_entry = MonthEntry(
+        month_id=dec_row.id,
+        kind="transfer",
+        key="transfer_" + pot_id.hex,
+        label="Deposit",
+        is_custom=False,
+        amount_pence=0,
+        account_id=pot_id,
+        position=10_000,
+        meta={"countsToward": pot_key},
+        source_account_id=MAIN,
+    )
+    orphan_balance = MonthBalance(
+        month_id=dec_row.id, key=pot_key, label="Pot", base_pence=30000, final_pence=30000
+    )
+    db.add_all([orphan_entry, orphan_balance])
+    db.commit()
+
+    assert db.scalar(
+        select(MonthEntry).where(
+            MonthEntry.month_id == dec_row.id, MonthEntry.key == "transfer_" + pot_id.hex
+        )
+    )
+    assert db.get(MonthBalance, (dec_row.id, pot_key)) is not None
+    assert not any(
+        a.account_id == pot_id
+        for a in db.scalars(select(MonthAccount).where(MonthAccount.month_id == dec_row.id))
+    )  # the exact inconsistent shape: entry + balance, but no MonthAccount row
+
+    # November is resaved, dropping the pot account from its own layout.
+    november_without_pot = month_payload(revision=2)
+    key = submit_and_apply(db, user_id, november_without_pot)
+    apply_month_save(db, message_id=key, user_id=user_id, payload=november_without_pot)
+    db.commit()
+
+    assert (
+        db.scalar(
+            select(MonthEntry).where(
+                MonthEntry.month_id == dec_row.id, MonthEntry.key == "transfer_" + pot_id.hex
+            )
+        )
+        is None
+    )
+    assert db.get(MonthBalance, (dec_row.id, pot_key)) is None
+
+    # December must now be resavable without the 422 `_check_integrity` used to raise.
+    december_entries = list(db.scalars(select(MonthEntry).where(MonthEntry.month_id == dec_row.id)))
+    december_accounts = list(
+        db.scalars(select(MonthAccount).where(MonthAccount.month_id == dec_row.id))
+    )
+    december_balances = list(
+        db.scalars(select(MonthBalance).where(MonthBalance.month_id == dec_row.id))
+    )
+    resave_payload = {
+        "month": "2026-12-01",
+        "revision": dec_row.revision + 1,
+        "schemaVersion": 1,
+        "accounts": [
+            {"id": str(a.account_id), "name": a.name, "kind": a.kind, "position": a.position}
+            for a in december_accounts
+        ],
+        "entries": [
+            {
+                "kind": e.kind,
+                "key": e.key,
+                "label": e.label,
+                "amountPence": e.amount_pence,
+                "accountId": str(e.account_id),
+                "isCustom": e.is_custom,
+                "position": e.position,
+                "meta": e.meta,
+                "sourceAccountId": str(e.source_account_id) if e.source_account_id else None,
+            }
+            for e in december_entries
+        ],
+        "balances": [
+            {
+                "key": b.key,
+                "label": b.label,
+                "basePence": b.base_pence,
+                "baseIsManual": b.base_is_manual,
+                "annualRateBp": b.annual_rate_bp,
+            }
+            for b in december_balances
+        ],
+    }
+    resave_key = submit_and_apply(db, user_id, resave_payload)
+    assert db.get(Command, resave_key).status == "succeeded"
 
 
 def test_reusing_an_orphaned_accounts_name_for_a_different_account_fails_cleanly(db) -> None:
@@ -2220,3 +2427,116 @@ def test_a_genuinely_new_pot_still_uses_a_later_months_own_frozen_account_kind(d
     # never mind that November's own payload calls the same account "current".
     assert seeded.delta_pence == -20000 + expected_interest
     assert seeded.final_pence == seeded.base_pence + seeded.delta_pence
+
+
+# --- account currency (Phase 1: a label only, no conversion math anywhere) ------------------
+
+
+def test_account_currency_round_trips_through_a_save_and_defaults_to_gbp(db) -> None:
+    """`currency` mirrors `kind`: a new account's currency reaches both the live catalogue and
+    this month's own frozen snapshot, and an account that never names one defaults to GBP."""
+    user_id = make_user(db)
+    euro_account = uuid.uuid4()
+    payload = month_payload()
+    payload["accounts"].append({"id": str(euro_account), "name": "N26", "currency": "EUR"})
+    _save_payload(db, user_id, payload)
+
+    assert db.get(Account, euro_account).currency == "EUR"
+    nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
+    month_account = db.scalar(
+        select(MonthAccount).where(
+            MonthAccount.month_id == nov.id, MonthAccount.account_id == euro_account
+        )
+    )
+    assert month_account is not None and month_account.currency == "EUR"
+    # MAIN and CREDIT never name a currency in `month_payload()`: both default to GBP.
+    assert db.get(Account, MAIN).currency == "GBP"
+    assert db.get(Account, CREDIT).currency == "GBP"
+
+
+def test_an_accounts_currency_is_frozen_per_month_like_kind(db) -> None:
+    """Changing an account's currency in a later save must not rewrite an earlier, already-saved
+    month's own frozen `MonthAccount.currency` — the same per-month freezing `kind` already has
+    (see `MonthAccount`'s docstring)."""
+    user_id = make_user(db)
+    multi_currency_account = uuid.uuid4()
+    november = month_payload(month="2026-11-01", revision=1)
+    november["accounts"].append(
+        {"id": str(multi_currency_account), "name": "N26", "currency": "EUR"}
+    )
+    _save_payload(db, user_id, november)
+
+    # December resaves the very same account naming USD instead.
+    december = month_payload(month="2026-12-01", revision=1)
+    december["accounts"].append(
+        {"id": str(multi_currency_account), "name": "N26", "currency": "USD"}
+    )
+    _save_payload(db, user_id, december)
+
+    assert db.get(Account, multi_currency_account).currency == "USD"  # live catalogue now says so
+    nov = db.scalar(select(Month).where(Month.month == date(2026, 11, 1)))
+    nov_account = db.scalar(
+        select(MonthAccount).where(
+            MonthAccount.month_id == nov.id, MonthAccount.account_id == multi_currency_account
+        )
+    )
+    assert nov_account.currency == "EUR"  # November's own frozen layout never changed
+
+
+def test_an_accounts_currency_carries_forward_into_the_next_draft_month(db) -> None:
+    """The account layout carries into the next month's draft the same way `kind` does (see
+    `_carry_forward`'s docstring), currency included."""
+    user_id = make_user(db)
+    euro_account = uuid.uuid4()
+    payload = month_payload()
+    payload["accounts"].append({"id": str(euro_account), "name": "N26", "currency": "EUR"})
+    _save_payload(db, user_id, payload)
+
+    december = db.scalar(select(Month).where(Month.month == date(2026, 12, 1)))
+    dec_account = db.scalar(
+        select(MonthAccount).where(
+            MonthAccount.month_id == december.id, MonthAccount.account_id == euro_account
+        )
+    )
+    assert dec_account is not None and dec_account.currency == "EUR"
+
+
+def test_seeding_a_new_accounts_pot_into_a_later_month_also_seeds_its_currency(db) -> None:
+    """Same fix as `test_a_brand_new_accounts_pot_also_seeds_its_own_month_account_row_in_a_later_
+    month`, extended to currency: the `MonthAccount` row `_seed_new_pots_into_later_months` plants
+    into an already-saved later month must carry the owning account's own currency too, not just
+    its name/kind/position."""
+    user_id = make_user(db)
+    jan = month_payload(month="2026-01-01", revision=1)  # no euro account yet
+    _save_payload(db, user_id, jan)
+
+    feb = month_payload(month="2026-02-01", revision=1)  # saved before the euro account exists
+    _save_payload(db, user_id, feb)
+
+    # Back in January: a new euro account is added, funded from MAIN, giving it its own pot.
+    euro_account = uuid.UUID("00000000-0000-0000-0000-0000000000a8")
+    euro_pot = deposit_balance_key(euro_account)
+    edited = month_payload(month="2026-01-01", revision=2)
+    edited["accounts"].append({"id": str(euro_account), "name": "N26", "currency": "EUR"})
+    edited["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_" + euro_account.hex,
+            "label": "Deposit",
+            "amountPence": 5000,
+            "accountId": str(euro_account),
+            "isCustom": False,
+            "meta": {"countsToward": euro_pot},
+        }
+    )
+    edited["balances"].append({"key": euro_pot, "label": "N26", "basePence": 0})
+    _save_payload(db, user_id, edited)
+
+    feb_month = db.scalar(select(Month).where(Month.month == date(2026, 2, 1)))
+    feb_account = db.scalar(
+        select(MonthAccount).where(
+            MonthAccount.month_id == feb_month.id, MonthAccount.account_id == euro_account
+        )
+    )
+    assert feb_account is not None
+    assert feb_account.currency == "EUR"

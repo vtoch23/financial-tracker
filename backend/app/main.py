@@ -285,6 +285,7 @@ def get_month(
                 "id": str(a.account_id),
                 "name": a.name,
                 "kind": a.kind,
+                "currency": a.currency,
             }
             for a in accounts
         ],
@@ -299,6 +300,8 @@ def get_month(
                 "position": e.position,
                 "meta": e.meta,
                 "sourceAccountId": as_str(e.source_account_id),
+                "destAmountPence": e.dest_amount_pence,
+                "fxRateMicros": e.fx_rate_micros,
             }
             for e in entries
         ],

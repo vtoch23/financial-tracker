@@ -32,6 +32,8 @@ class AccountIn(WireModel):
     kind: Literal["current", "savings", "credit", "cash", "investments", "mortgage"] = (
         "current"
     )
+    # Phase 1 of multi-currency accounts: no conversion math anywhere yet, just the label.
+    currency: Literal["GBP", "EUR", "USD"] = "GBP"
     position: int = Field(default=0, ge=0)
 
 
@@ -52,6 +54,14 @@ class EntryIn(WireModel):
     # Only meaningful on a transfer line: which account its Deposit money comes from. Null until
     # the user has picked one.
     source_account_id: UUID | None = None
+    # Only meaningful on a cross-currency transfer: what the destination account/pot is credited,
+    # in its own currency's minor units, typed directly by the user — never derived from
+    # `amount_pence` (the source-currency figure). Phase 2 of multi-currency accounts.
+    dest_amount_pence: int | None = Field(default=None, ge=0, le=MAX_PENCE)
+    # Purely informational, like `annual_rate_bp`: destination-currency units per 1 source-
+    # currency unit, x1,000,000 (1 GBP ~= 1.1667 EUR -> 1166700). Never read by any calculation —
+    # both amounts above are independently authoritative — only ever shown back to the user.
+    fx_rate_micros: int | None = Field(default=None, ge=1)
     # meta.countsToward names a total this line moves; meta.countsTowardDirection ("add" or
     # "subtract") says which way, overriding the total's own direction.
     meta: dict[str, str | int | bool | None] = Field(default_factory=dict)
@@ -66,6 +76,14 @@ class EntryIn(WireModel):
         if direction is not None and direction not in DIRECTIONS:
             raise ValueError("countsTowardDirection must be add or subtract")
         return meta
+
+    @model_validator(mode="after")
+    def _check_dest_fields_need_a_transfer(self) -> EntryIn:
+        if self.kind != "transfer" and (
+            self.dest_amount_pence is not None or self.fx_rate_micros is not None
+        ):
+            raise ValueError("destAmountPence/fxRateMicros are only valid on a transfer entry")
+        return self
 
 
 class BalanceIn(WireModel):
@@ -118,6 +136,7 @@ class MonthSavePayload(WireModel):
         # fine (the current account tops up the card, which tops up the savings pot): each line's
         # own figure is typed in independently. The one shape that cannot work is a loop, where
         # funding never bottoms out at an account that pays for itself.
+        account_by_id = {a.id: a for a in self.accounts}
         sources: dict[UUID, set[UUID]] = {}
         for e in self.entries:
             if e.kind != "transfer" or e.source_account_id is None:
@@ -127,6 +146,13 @@ class MonthSavePayload(WireModel):
             if e.source_account_id not in account_ids:
                 raise ValueError("funding account is not part of this month")
             sources.setdefault(e.account_id, set()).add(e.source_account_id)
+            # Phase 2 of multi-currency accounts: the two currencies are never converted for the
+            # user, so a cross-currency transfer only works once they have typed what the
+            # destination side actually received.
+            source_currency = account_by_id[e.source_account_id].currency
+            dest_currency = account_by_id[e.account_id].currency
+            if source_currency != dest_currency and e.dest_amount_pence is None:
+                raise ValueError("cross-currency transfer needs a destination amount")
         in_progress: set[UUID] = set()
         done: set[UUID] = set()
 

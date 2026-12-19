@@ -57,12 +57,16 @@ class Account(Base):
             "kind IN ('current','savings','credit','cash','investments','mortgage')",
             name="ck_accounts_kind",
         ),
+        CheckConstraint("currency IN ('GBP','EUR','USD')", name="ck_accounts_currency"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)  # client-generated
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="current")
+    # No conversion arithmetic reads this yet (Phase 1) — every amount on the account stays in its
+    # own currency until a later phase adds a user-entered rate for a cross-currency transfer.
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="GBP")
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
@@ -111,6 +115,13 @@ class MonthEntry(Base):
             "kind IN ('income','expense','deposit','transfer')", name="ck_month_entries_kind"
         ),
         CheckConstraint("amount_pence >= 0", name="ck_month_entries_amount"),
+        CheckConstraint(
+            "dest_amount_pence IS NULL OR dest_amount_pence >= 0",
+            name="ck_month_entries_dest_amount",
+        ),
+        CheckConstraint(
+            "fx_rate_micros IS NULL OR fx_rate_micros >= 1", name="ck_month_entries_fx_rate"
+        ),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -130,6 +141,13 @@ class MonthEntry(Base):
     source_account_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("accounts.id"), nullable=True
     )
+    # Phase 2 of multi-currency accounts: only set on a cross-currency transfer, where the user
+    # types both sides directly rather than one being derived from the other (see
+    # `EntryIn.dest_amount_pence`). Null on every other line, and on a same-currency transfer.
+    dest_amount_pence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Reference-only exchange rate, never read by `calculate_month` or anything else — see
+    # `EntryIn.fx_rate_micros` for the scale.
+    fx_rate_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class MonthBalance(Base):
@@ -167,10 +185,10 @@ class MonthAccount(Base):
     `Account` is the live, global catalogue a user picks from when building the *current* or a
     future draft month; once a month is saved, this table is what a GET of it reads from, so a
     later rename, reorder, or removal of the global row — any of which can happen while editing a
-    later month — can never change what an already-saved month showed. `name`/`kind` are copied in
-    rather than read live through `account_id`, the same reason `MonthBalance` keeps its own
-    `label` rather than pointing at `UserField`: the identity this row names may not mean the same
-    thing, or exist at all, by the time someone looks at this month again.
+    later month — can never change what an already-saved month showed. `name`/`kind`/`currency` are
+    copied in rather than read live through `account_id`, the same reason `MonthBalance` keeps its
+    own `label` rather than pointing at `UserField`: the identity this row names may not mean the
+    same thing, or exist at all, by the time someone looks at this month again.
     """
 
     __tablename__ = "month_accounts"
@@ -180,6 +198,7 @@ class MonthAccount(Base):
             "kind IN ('current','savings','credit','cash','investments','mortgage')",
             name="ck_month_accounts_kind",
         ),
+        CheckConstraint("currency IN ('GBP','EUR','USD')", name="ck_month_accounts_currency"),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -189,6 +208,7 @@ class MonthAccount(Base):
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="current")
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="GBP")
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 

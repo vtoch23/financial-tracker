@@ -193,7 +193,7 @@ def test_get_month_returns_its_own_frozen_accounts_not_the_live_catalogue(client
     """The reported bug (FIT-16): GET used to read the *live* global account list, so removing an
     account from a later month's layout made it vanish from an earlier, already-saved month's
     response too. November's own saved snapshot must still show "Monzo" after December's save
-    drops it — and the JSON shape (`id`/`name`/`kind`, in array order) is unchanged."""
+    drops it — and the JSON shape (`id`/`name`/`kind`/`currency`, in array order) is unchanged."""
     headers = auth(client)
     monzo_id = str(uuid.uuid4())
     november = month_payload()
@@ -213,14 +213,51 @@ def test_get_month_returns_its_own_frozen_accounts_not_the_live_catalogue(client
 
     nov_accounts = client.get("/api/months/2026-11", headers=headers).json()["accounts"]
     assert {a["id"] for a in nov_accounts} == {a["id"] for a in november["accounts"]}
-    assert all(set(a) == {"id", "name", "kind"} for a in nov_accounts)  # shape unchanged
+    assert all(set(a) == {"id", "name", "kind", "currency"} for a in nov_accounts)  # shape
     assert any(
-        a["id"] == monzo_id and a["name"] == "Monzo" and a["kind"] == "current"
+        a["id"] == monzo_id
+        and a["name"] == "Monzo"
+        and a["kind"] == "current"
+        and a["currency"] == "GBP"
         for a in nov_accounts
     )
 
     dec_accounts = client.get("/api/months/2026-12", headers=headers).json()["accounts"]
     assert all(a["id"] != monzo_id for a in dec_accounts)  # December never had it
+
+
+def test_cross_currency_transfer_fields_round_trip_through_save_and_get(client) -> None:
+    """A reopened month must show back the destination amount and reference rate the user typed,
+    not lose them — the frontend's whole point in storing them (Phase 2 of multi-currency
+    accounts)."""
+    headers = auth(client)
+    euro_account = str(uuid.uuid4())
+    payload = month_payload()
+    payload["accounts"].append({"id": euro_account, "name": "N26", "currency": "EUR"})
+    payload["entries"].append(
+        {
+            "kind": "transfer",
+            "key": "transfer_eur",
+            "label": "Deposit",
+            "amountPence": 10000,
+            "accountId": euro_account,
+            "sourceAccountId": payload["accounts"][0]["id"],
+            "destAmountPence": 11667,
+            "fxRateMicros": 1166700,
+        }
+    )
+    client.post(
+        "/api/months/2026-11/save",
+        json=payload,
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+
+    entries = client.get("/api/months/2026-11", headers=headers).json()["entries"]
+    transfer = next(e for e in entries if e["key"] == "transfer_eur")
+    assert (transfer["destAmountPence"], transfer["fxRateMicros"]) == (11667, 1166700)
+    # Every other line never set either, and must read back null, not a missing key.
+    other = next(e for e in entries if e["key"] != "transfer_eur")
+    assert (other["destAmountPence"], other["fxRateMicros"]) == (None, None)
 
 
 def test_refresh_issues_new_tokens(client) -> None:

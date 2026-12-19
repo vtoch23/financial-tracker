@@ -9,11 +9,15 @@ import { MobileNavComponent } from './mobile-nav.component';
 import { MonthOption } from './month-picker-dropdown.component';
 import { SaveStatusPopoverComponent } from './save-status-popover.component';
 import {
+  CurrencyTotals,
   MonthTotals,
+  accountCurrencyFor,
   accountTotals,
+  applyFxEdit,
   applyLayout,
   balanceDirection,
   calculateMonth,
+  calculateMonthByCurrency,
   carriesToNextMonth,
   defaultExpenseLink,
   ensureAccountPot,
@@ -43,6 +47,8 @@ import {
   AccountKind,
   Balance,
   BalanceDirection,
+  CURRENCIES,
+  Currency,
   DEPOSIT_ACCOUNT_KINDS,
   Entry,
   EntryKind,
@@ -326,9 +332,20 @@ class DragReorder<TId> {
                   <app-info-hint #potsHint [groups]="potsBoxHints()" />
                   <div class="border-b border-indigo-200 px-3 py-2"><p class="text-[10px] font-bold uppercase tracking-[0.16em] text-indigo-500">Monthly total pots</p></div>
                   <dl class="px-3 pb-2.5">
+                    <!-- One blended line each, same as always, for the ordinary month where every
+                         account shares a currency; a genuinely multi-currency month (more than one
+                         currency with activity — see calculateMonthByCurrency) gets one line per
+                         currency instead, since nothing here converts between them to blend. -->
                     <div class="divide-y divide-slate-100">
-                      <div class="flex items-center justify-between py-2" title="Every income box, across every account."><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-base font-black text-slate-950">{{ money(totals.incomePence) }}</dd></div>
-                      <div class="flex items-center justify-between py-2" title="Every expense line, across every account, plus any income earmarked for a total — that counts once in and once back out. Money moved between your own accounts with Deposit is never in this figure; see In, Out and Remaining on the accounts instead."><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-base font-black text-slate-950">{{ money(totals.outgoingPence) }}</dd></div>
+                      @if (currencyTotals.length <= 1) {
+                        <div class="flex items-center justify-between py-2" title="Every income box, across every account."><dt class="text-xs font-semibold text-slate-500">Total income</dt><dd class="text-base font-black text-slate-950">{{ money(totals.incomePence) }}</dd></div>
+                        <div class="flex items-center justify-between py-2" title="Every expense line, across every account, plus any income earmarked for a total — that counts once in and once back out. Money moved between your own accounts with Deposit is never in this figure; see In, Out and Remaining on the accounts instead."><dt class="text-xs font-semibold text-slate-500">Total outgoing</dt><dd class="text-base font-black text-slate-950">{{ money(totals.outgoingPence) }}</dd></div>
+                      } @else {
+                        @for (ct of currencyTotals; track ct.currency) {
+                          <div class="flex items-center justify-between py-2" title="Every income box on a {{ ct.currency }} account."><dt class="text-xs font-semibold text-slate-500">Total income ({{ ct.currency }})</dt><dd class="text-base font-black text-slate-950">{{ money(ct.incomePence, ct.currency) }}</dd></div>
+                          <div class="flex items-center justify-between py-2" title="Every expense line on a {{ ct.currency }} account, plus any income earmarked for a total. Money moved between your own accounts with Deposit is never in this figure; see In, Out and Remaining on the accounts instead."><dt class="text-xs font-semibold text-slate-500">Total outgoing ({{ ct.currency }})</dt><dd class="text-base font-black text-slate-950">{{ money(ct.outgoingPence, ct.currency) }}</dd></div>
+                        }
+                      }
                     </div>
 
                     <div class="mt-2 space-y-1.5">
@@ -345,7 +362,7 @@ class DragReorder<TId> {
                         </div>
                         <dd class="mt-1 text-right text-base font-black" [class]="totalColour(b)">
                           @if (isDepositTotal(b) || !isEditing(b)) {
-                            {{ money(finalOf(b)) }}
+                            {{ money(finalOf(b), potCurrency(b)) }}
                           } @else {
                             <span class="mr-1 text-sm">£</span>
                             <input class="w-24 border-b border-slate-300 bg-transparent text-right text-base font-black outline-none" type="number" step="0.01" [(ngModel)]="draft" (keyup.enter)="saveEdit(b)" (keyup.escape)="cancelEdit()" [attr.aria-label]="'New starting ' + totalLabel(b)" />
@@ -354,7 +371,7 @@ class DragReorder<TId> {
                           }
                         </dd>
                         <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-400" data-testid="starts-at">
-                          Previous month {{ money(startOf(b)) }}
+                          Previous month {{ money(startOf(b), potCurrency(b)) }}
                           @if (!isDepositTotal(b) && b.baseManual) {
                             · set by you
                             <button type="button" class="font-bold text-indigo-600 hover:underline" (click)="useCarriedForward(b)" title="Go back to starting from last month's total">use last month's total</button>
@@ -363,16 +380,16 @@ class DragReorder<TId> {
 
                         <!-- What this month's Deposit, or an accumulating expense, added to the total -->
                         @if (addedDisplayOf(b) !== 0) {
-                          <p class="mt-0.5 text-right text-[10px] font-semibold text-emerald-700" data-testid="deposit-added">{{ money(addedDisplayOf(b)) }} in this month</p>
+                          <p class="mt-0.5 text-right text-[10px] font-semibold text-emerald-700" data-testid="deposit-added">{{ money(addedDisplayOf(b), potCurrency(b)) }} in this month</p>
                         }
 
                         <!-- What a payment actually took off, once the month's interest is covered -->
                         @if (interestOf(b) > 0) {
                           <p class="mt-0.5 text-right text-[10px] font-semibold text-slate-500" data-testid="interest-split">
-                            <span class="text-amber-700">interest {{ money(interestOf(b)) }}</span>
+                            <span class="text-amber-700">interest {{ money(interestOf(b), potCurrency(b)) }}</span>
                             ·
-                            <span [class]="capitalOf(b) > 0 ? 'text-emerald-700' : 'text-rose-600'">{{ money(capitalOf(b)) }} off</span>
-                            of {{ money(paidOf(b)) }} paid
+                            <span [class]="capitalOf(b) > 0 ? 'text-emerald-700' : 'text-rose-600'">{{ money(capitalOf(b), potCurrency(b)) }} off</span>
+                            of {{ money(paidOf(b), potCurrency(b)) }} paid
                           </p>
                         }
 
@@ -402,6 +419,9 @@ class DragReorder<TId> {
                     <input class="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1 text-sm font-black text-slate-900 outline-none hover:border-slate-200 focus:border-indigo-400" [(ngModel)]="account.name" (ngModelChange)="markChanged()" [attr.aria-label]="'Account name'" />
                     <select class="h-6 min-w-0 rounded-lg border border-slate-200 bg-white px-1 text-[11px] font-semibold text-slate-600" [(ngModel)]="account.kind" (ngModelChange)="onAccountKindChange(account)" aria-label="Account type" title="Which kind of account this is, within its own panel — to move an account to Spending, Savings/Investments or Credit, remove it and add a new one from that panel instead.">
                       @for (k of kindOptionsFor(account); track k.value) { <option [ngValue]="k.value">{{ k.label }}</option> }
+                    </select>
+                    <select class="h-6 min-w-0 rounded-lg border border-slate-200 bg-white px-1 text-[11px] font-semibold text-slate-600" [(ngModel)]="account.currency" (ngModelChange)="markChanged()" aria-label="Account currency" title="Which currency this account's own money is in. Every amount on it stays in this currency — nothing here converts between accounts of different currencies.">
+                      @for (c of currencies; track c.value) { <option [ngValue]="c.value">{{ c.label }}</option> }
                     </select>
                     @if (state.accounts.length > 1) {
                       <button type="button" class="h-6 w-6 shrink-0 rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600" (click)="removeAccount(account.id)" [attr.aria-label]="'Remove ' + account.name" [attr.title]="removeAccountHint(account)">×</button>
@@ -443,8 +463,17 @@ class DragReorder<TId> {
                               <option [ngValue]="null">From account…</option>
                               @for (o of fundingOptions(account); track o.id) { <option [ngValue]="o.id">{{ o.name }}</option> }
                             </select>
-                            <span class="shrink-0 text-sm font-bold text-indigo-400">£</span>
-                            <input class="w-16 min-w-0 border-0 bg-transparent text-right text-sm font-black text-indigo-900 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="transfer.amount" (ngModelChange)="markChanged()" [attr.aria-label]="'Deposit into ' + account.name" data-testid="transfer-in" />
+                            @if (showFx(account, transfer)) {
+                              <span class="shrink-0 text-sm font-bold text-indigo-400">{{ currencySymbol(fxSourceCurrency(transfer)) }}</span>
+                              <input class="w-14 min-w-0 border-0 bg-transparent text-right text-sm font-black text-indigo-900 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [ngModel]="transfer.amount" (ngModelChange)="setTransferAmount(transfer, $event)" [attr.aria-label]="'Deposit into ' + account.name + ', in ' + fxSourceCurrency(transfer)" title="How much leaves the funding account, in its own currency." data-testid="transfer-in" />
+                              <span class="shrink-0 text-[10px] font-semibold text-indigo-300" title="How much of the destination currency one unit of the source currency converts to — a convenience pre-fill/display only; both amounts you type here are what actually count, never this rate.">&#64;</span>
+                              <input class="w-14 min-w-0 border-0 bg-transparent text-right text-[11px] font-bold text-indigo-700 outline-none" type="number" min="0" step="0.0001" inputmode="decimal" [ngModel]="fxRateOf(transfer)" (ngModelChange)="setFxRate(transfer, $event)" [attr.aria-label]="'Exchange rate for the Deposit into ' + account.name" title="How much of the destination currency one unit of the source currency converts to — a convenience pre-fill/display only; both amounts you type here are what actually count, never this rate." />
+                              <span class="shrink-0 text-sm font-bold text-indigo-400">{{ currencySymbol(account.currency) }}</span>
+                              <input class="w-14 min-w-0 border-0 bg-transparent text-right text-sm font-black text-indigo-900 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [ngModel]="transfer.destAmount" (ngModelChange)="setDestAmount(transfer, $event)" [attr.aria-label]="'Deposit into ' + account.name + ', in ' + account.currency" title="How much lands in this account, in its own currency." data-testid="transfer-dest" />
+                            } @else {
+                              <span class="shrink-0 text-sm font-bold text-indigo-400">£</span>
+                              <input class="w-16 min-w-0 border-0 bg-transparent text-right text-sm font-black text-indigo-900 outline-none" type="number" min="0" step="0.01" inputmode="decimal" [(ngModel)]="transfer.amount" (ngModelChange)="markChanged()" [attr.aria-label]="'Deposit into ' + account.name" data-testid="transfer-in" />
+                            }
                             <button type="button" class="h-5 w-5 shrink-0 rounded-md text-indigo-400 hover:bg-white hover:text-rose-600" (click)="removeDepositLine(transfer.key)" aria-label="Remove this Deposit line">×</button>
                           </div>
                         </div>
@@ -506,17 +535,17 @@ class DragReorder<TId> {
                        wrapping onto a second line (which staggers its value below the others) or
                        bleeding into its neighbour (the actual overlap this is meant to prevent). -->
                   <dl class="mt-auto grid grid-cols-4 gap-x-1 gap-y-1 sm:gap-x-0.5 lg:gap-x-2 border-t border-slate-100 pt-1.5 text-center">
-                    <div class="min-w-0" [attr.title]="inOfHint(account)"><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">In</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id)) }}</dd></div>
-                    <div class="min-w-0" title="This account's own expense lines this month, plus anything moved on via Deposit to a savings, investments, credit or mortgage account — not including a Deposit to another current or cash account, which is just money moved."><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">Expenses</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black text-slate-900" data-testid="account-expenses">{{ money(expensesOf(account.id)) }}</dd></div>
-                    <div class="min-w-0" [attr.title]="outOfHint(account)"><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">Total out</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black text-slate-900" data-testid="account-out">{{ money(accountTotals(account.id).outgoingPence) }}</dd></div>
-                    <div class="min-w-0" [attr.title]="remainingOfHint(account)"><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">Remaining</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black" [class]="remainingOf(account.id) < 0 ? 'text-rose-600' : 'text-slate-900'" data-testid="account-remaining">{{ money(remainingOf(account.id)) }}</dd></div>
+                    <div class="min-w-0" [attr.title]="inOfHint(account)"><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">In</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black text-emerald-700" data-testid="account-in">{{ money(inOf(account.id), account.currency) }}</dd></div>
+                    <div class="min-w-0" title="This account's own expense lines this month, plus anything moved on via Deposit to a savings, investments, credit or mortgage account — not including a Deposit to another current or cash account, which is just money moved."><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">Expenses</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black text-slate-900" data-testid="account-expenses">{{ money(expensesOf(account.id), account.currency) }}</dd></div>
+                    <div class="min-w-0" [attr.title]="outOfHint(account)"><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">Total out</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black text-slate-900" data-testid="account-out">{{ money(accountTotals(account.id).outgoingPence, account.currency) }}</dd></div>
+                    <div class="min-w-0" [attr.title]="remainingOfHint(account)"><dt class="overflow-hidden text-ellipsis whitespace-nowrap text-[10px] sm:text-[8px] lg:text-[10px] font-bold uppercase tracking-normal sm:tracking-tighter lg:tracking-normal text-slate-400">Remaining</dt><dd class="overflow-hidden text-ellipsis whitespace-nowrap text-xs sm:text-[9px] lg:text-xs font-black" [class]="remainingOf(account.id) < 0 ? 'text-rose-600' : 'text-slate-900'" data-testid="account-remaining">{{ money(remainingOf(account.id), account.currency) }}</dd></div>
                   </dl>
                   }
 
                   @if (!isSpendingAccount(account)) {
                   <div class="mt-auto flex items-center justify-between border-t border-slate-100 pt-1.5" [attr.title]="'How much this month’s Deposit lines moved into ' + account.name + ' — its starting balance isn’t counted here.'">
                     <dt class="text-[10px] font-bold uppercase text-slate-400">Total in this month</dt>
-                    <dd class="text-xs font-black text-emerald-700" data-testid="account-deposit-total">{{ money(accountTotals(account.id).transferInPence) }}</dd>
+                    <dd class="text-xs font-black text-emerald-700" data-testid="account-deposit-total">{{ money(accountTotals(account.id).transferInPence, account.currency) }}</dd>
                   </div>
                   }
           </article>
@@ -565,6 +594,9 @@ class DragReorder<TId> {
 })
 export class MonthWorkspaceComponent implements DoCheck {
   private readonly api = inject(ActionService);
+
+  /** The currencies offered on an account's own currency dropdown — the fixed list, unfiltered. */
+  protected readonly currencies = CURRENCIES;
 
   /**
    * The kinds offered on an account's own type dropdown — only the ones sharing its panel, so
@@ -636,6 +668,9 @@ export class MonthWorkspaceComponent implements DoCheck {
    * per change-detection pass (before the template reads them) instead of on every template read.
    */
   protected totals: MonthTotals = calculateMonth(this.state);
+  /** The same income/outgoing/remaining, split by currency — see `calculateMonthByCurrency`. Has
+   *  exactly one entry, matching `totals` itself, for the ordinary single-currency month. */
+  protected currencyTotals: CurrencyTotals[] = calculateMonthByCurrency(this.state);
 
   ngDoCheck(): void {
     // An account's own total appears and goes with its money-in lines, and is named after
@@ -644,7 +679,9 @@ export class MonthWorkspaceComponent implements DoCheck {
     syncDepositBalances(this.state);
     syncCustomPotBalances(this.state);
     syncExpensePotLinks(this.state);
+    this.syncFxRatePrefills();
     this.totals = calculateMonth(this.state);
+    this.currencyTotals = calculateMonthByCurrency(this.state);
   }
 
   protected get label(): string {
@@ -689,9 +726,15 @@ export class MonthWorkspaceComponent implements DoCheck {
     return this.state.entries.some((e) => toPence(e.amount) > 0);
   }
 
-  /** Every amount on the page goes through here, so they all read the same way. */
-  protected money(pence: number): string {
-    return formatMoney(pence);
+  /** Every amount on the page goes through here, so they all read the same way. `currency`
+   *  defaults to GBP, for a figure with no specific account behind it (e.g. a blended total). */
+  protected money(pence: number, currency: Currency = 'GBP'): string {
+    return formatMoney(pence, currency);
+  }
+
+  /** An account's own total's currency, for `money()` — see `accountCurrencyFor`. */
+  protected potCurrency(b: Balance): Currency {
+    return accountCurrencyFor(b.key, this.state.accounts);
   }
 
   /** What reached the account: what was paid into it, plus any top-up it was sent. */
@@ -755,10 +798,10 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected inOfHint(account: Account): string {
     const t = this.accountTotals(account.id);
     if (!this.depositLinesFor(account).length) return `Every income box paid into ${account.name} this month.`;
-    const moved = `the ${this.money(t.transferInPence)} typed into Deposit`;
+    const moved = `the ${this.money(t.transferInPence, account.currency)} typed into Deposit`;
     return t.incomePence === 0
       ? `In is just ${moved}.`
-      : `${this.money(t.incomePence)} paid straight into ${account.name}, plus ${moved}.`;
+      : `${this.money(t.incomePence, account.currency)} paid straight into ${account.name}, plus ${moved}.`;
   }
 
   /**
@@ -774,7 +817,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     const sentOut = sentLines.reduce((sum, e) => sum + toPence(e.amount), 0);
     if (sentOut === 0) return `Every expense line on ${account.name} this month.`;
     const names = MonthWorkspaceComponent.listNames(this.fundedAccounts(account).map((c) => c.name));
-    return `${this.money(t.outgoingPence - sentOut)} of ${account.name}'s own expenses, plus the ${this.money(sentOut)} moved to ${names} via Deposit.`;
+    return `${this.money(t.outgoingPence - sentOut, account.currency)} of ${account.name}'s own expenses, plus the ${this.money(sentOut, account.currency)} moved to ${names} via Deposit.`;
   }
 
   /**
@@ -786,7 +829,7 @@ export class MonthWorkspaceComponent implements DoCheck {
     const t = this.accountTotals(account.id);
     const earmarked = t.incomePence + t.transferInPence - t.outgoingPence - t.availablePence;
     if (earmarked === 0) return 'In minus Out.';
-    return `In minus Out, minus the ${this.money(earmarked)} paid in here that already counts toward a total elsewhere.`;
+    return `In minus Out, minus the ${this.money(earmarked, account.currency)} paid in here that already counts toward a total elsewhere.`;
   }
 
   /**
@@ -852,6 +895,102 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   /**
+   * Whether a Deposit line's own account and its named source end up in different currencies — the
+   * one case that types a destination-currency amount of its own alongside the usual one (see
+   * `Entry.destAmount`'s own doc comment). A same-currency Deposit, today's only case before this,
+   * renders exactly as it always has: no source picked yet reads as "not different" too, so a fresh
+   * line stays plain until a source is actually chosen.
+   */
+  protected showFx(account: Account, transfer: Entry): boolean {
+    const source = this.state.accounts.find((a) => a.id === transfer.sourceAccountId);
+    return !!source && source.currency !== account.currency;
+  }
+
+  /** The currency a Deposit line's own typed `amount` is in — its named source's, not its own account's. */
+  protected fxSourceCurrency(transfer: Entry): Currency {
+    return this.state.accounts.find((a) => a.id === transfer.sourceAccountId)?.currency ?? 'GBP';
+  }
+
+  protected currencySymbol(currency: Currency): string {
+    return CURRENCIES.find((c) => c.value === currency)?.symbol ?? '£';
+  }
+
+  /** The rate as a plain decimal for the input (e.g. `1.1667`) — `fxRateMicros` ÷ 1,000,000, or null while unset. */
+  protected fxRateOf(transfer: Entry): number | null {
+    return transfer.fxRateMicros != null ? transfer.fxRateMicros / 1_000_000 : null;
+  }
+
+  protected setFxRate(transfer: Entry, rate: number | null): void {
+    transfer.fxRateMicros = rate != null && Number.isFinite(rate) && rate > 0 ? Math.round(rate * 1_000_000) : null;
+    this.onFxEdit(transfer, 'fxRateMicros');
+  }
+
+  protected setTransferAmount(transfer: Entry, amount: number): void {
+    transfer.amount = amount;
+    this.onFxEdit(transfer, 'amount');
+  }
+
+  protected setDestAmount(transfer: Entry, destAmount: string | null): void {
+    transfer.destAmount = destAmount;
+    this.onFxEdit(transfer, 'destAmount');
+  }
+
+  /**
+   * After any direct edit to a cross-currency Deposit's `amount`, `destAmount` or `fxRateMicros`,
+   * recompute the one figure the user did not just type — see `applyFxEdit` in month-calc.ts for
+   * the interaction model this follows (never fighting the field the user is actively editing).
+   */
+  private onFxEdit(transfer: Entry, edited: 'amount' | 'destAmount' | 'fxRateMicros'): void {
+    const next = applyFxEdit(transfer, edited);
+    transfer.amount = next.amount;
+    transfer.destAmount = next.destAmount;
+    this.markChanged();
+  }
+
+  /** Every Deposit line a rate pre-fill has already been tried for, successfully or not — tried
+   *  only once each (see `syncFxRatePrefills`), the same "deleted stays deleted" caution
+   *  `ensureAccountPot` takes with a pot a user has removed. Keyed by the line's own `key`. */
+  private readonly fxPrefillAttempted = new Set<string>();
+
+  /**
+   * The first time a Deposit line's own account and its named source end up in different
+   * currencies with no rate of its own yet, fetch one reference rate from frankfurter.dev to
+   * pre-fill `fxRateMicros` and an initial `destAmount` — a convenience only, never authoritative
+   * (see `Entry.destAmount`'s own doc comment): on any failure the fields are simply left blank for
+   * the user to type by hand, and the line is not retried. Runs every change-detection pass, the
+   * same as `syncDepositBalances` below, so it catches every way a mismatch can appear: picking a
+   * source, changing either account's currency, or a month freshly loaded from the server that
+   * already has one with no rate fetched yet.
+   */
+  private syncFxRatePrefills(): void {
+    for (const transfer of this.state.entries) {
+      if (transfer.kind !== 'transfer' || !transfer.sourceAccountId || transfer.fxRateMicros != null) continue;
+      if (this.fxPrefillAttempted.has(transfer.key)) continue;
+      const dest = this.state.accounts.find((a) => a.id === transfer.accountId);
+      const source = this.state.accounts.find((a) => a.id === transfer.sourceAccountId);
+      if (!dest || !source || dest.currency === source.currency) continue;
+      this.fxPrefillAttempted.add(transfer.key);
+      void this.fetchFxRate(transfer, source.currency, dest.currency);
+    }
+  }
+
+  /** Keyless, free, CORS-friendly — called directly from the browser, no backend involvement. */
+  private async fetchFxRate(transfer: Entry, source: Currency, dest: Currency): Promise<void> {
+    try {
+      const response = await fetch(`https://api.frankfurter.dev/v2/rate/${source.toLowerCase()}/${dest.toLowerCase()}`);
+      if (!response.ok) return;
+      const body: { rate?: number } = await response.json();
+      const rate = Number(body?.rate);
+      if (!Number.isFinite(rate) || rate <= 0) return;
+      transfer.fxRateMicros = Math.round(rate * 1_000_000);
+      this.onFxEdit(transfer, 'fxRateMicros');
+    } catch {
+      // Best-effort only — see this method's own doc comment: any network failure just leaves the
+      // rate/destAmount fields blank for manual entry, same as if frankfurter.dev were never asked.
+    }
+  }
+
+  /**
    * Adds a new, independent Deposit line to this account, defaulting to the first valid source.
    * Links it to the account's own pot straight away — an account may carry several Deposit lines
    * at once, and every one of them has to count toward the same pot, not just the first ever added
@@ -869,6 +1008,8 @@ export class MonthWorkspaceComponent implements DoCheck {
       countsToward: depositBalanceKey(account.id),
       countsTowardDirection: null,
       sourceAccountId: source,
+      destAmount: null,
+      fxRateMicros: null,
     });
     ensureAccountPot(this.state, account); // unforced: see ensureAccountPot's doc comment
     this.markChanged();
@@ -1339,7 +1480,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   protected addAccount(kind: AccountKind = 'current'): void {
     let n = this.state.accounts.length + 1;
     while (this.state.accounts.some((a) => a.name.toLowerCase() === `account ${n}`)) n++;
-    const account: Account = { id: newId(), name: `Account ${n}`, kind };
+    const account: Account = { id: newId(), name: `Account ${n}`, kind, currency: 'GBP' };
     this.state.accounts.push(account);
     // A new Savings or Credit account starts with one Deposit line already shown, so Money in
     // appears straight away instead of needing + Deposit clicked by hand first — but with no
@@ -1356,6 +1497,8 @@ export class MonthWorkspaceComponent implements DoCheck {
         countsToward: null,
         countsTowardDirection: null,
         sourceAccountId: null,
+        destAmount: null,
+        fxRateMicros: null,
       });
     }
     // Forced: every account gets a pot the moment it exists, regardless of kind or whether a
@@ -1479,6 +1622,8 @@ export class MonthWorkspaceComponent implements DoCheck {
       countsToward: link.countsToward,
       countsTowardDirection: link.countsTowardDirection,
       sourceAccountId: null,
+      destAmount: null,
+      fxRateMicros: null,
     });
     this.markChanged();
   }
@@ -1720,7 +1865,7 @@ export class MonthWorkspaceComponent implements DoCheck {
   }
 
   protected rateHint(b: Balance): string {
-    const monthly = this.money(monthlyInterestPence(b, this.state.accounts, this.state.month));
+    const monthly = this.money(monthlyInterestPence(b, this.state.accounts, this.state.month), this.potCurrency(b));
     return b.annualRate > 0
       ? `${b.annualRate}% a year on ${this.totalLabel(b)}, which is ${monthly} of interest this month on what it starts at. A payment covers that first, and only the rest comes off the debt. Change it on the account card.`
       : `${this.totalLabel(b)} has no interest rate yet, so the whole payment comes off it. Give it one on the account card, and a payment will come off it by what is left once the month's interest is covered — the capital.`;
